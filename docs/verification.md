@@ -45,6 +45,10 @@ Project `project-c8f3baec-98c4-44c8-90d`, region `us-central1`, public service `
 * Initial deployment attempts encountered API propagation and automatic source restaging. The deployment was adjusted to submit the exact restricted GCS object. Its generated temporary source files were removed. Cloud Build recorded one successful build, `75957713-9102-4544-819c-29251599bcf8`.
 * Stored data, images, active requests and model calls remain usage-metered. No dollar amount or remaining promotional balance was inferred. [Resource inventory](resources.json)
 
+## Public source verification
+
+GitHub confirmed public visibility under `shanmukamahith-oss/vylkor-desk`. A fresh HTTPS clone reproduced the release commit and tree. An independent anonymous GitHub Trees API read matched all 62 tracked paths, file modes and blob hashes. All 66 Python tests passed from that checkout. Gitleaks 8.30.1 reported zero findings in both the staged release and its Git history. Separate checks verified exclusion of the actual operator key, local environment and credential files.
+
 ## Reproduce
 
 Run the README’s local test commands and `infra/smoke.py` against the chosen URL. A private native-voice check uses `.venv/bin/python infra/verify_voice.py https://vylkor-desk-491565698054.us-central1.run.app` on the operator machine. It sends one short spoken greeting. Keep the operator key, OAuth credentials and session capabilities outside source control.

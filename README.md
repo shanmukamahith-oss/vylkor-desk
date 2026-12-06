@@ -4,6 +4,8 @@
 
 Vylkor Desk helps customers troubleshoot appliances, arrange a technical specialist visit, and track an existing complaint by voice or text. Genz Innovators built the service for Build with Google Gemini, PS 03.
 
+The submission report includes the judge walkthrough, verified customer journeys and telephone transfer evidence. [Submission readiness report](docs/submission-readiness.md)
+
 ![Vylkor Desk customer sign-in and supported appliances](docs/customer-portal.png)
 
 ## Getting service
@@ -11,7 +13,7 @@ Vylkor Desk helps customers troubleshoot appliances, arrange a technical special
 1. Open the customer portal and choose **Sign in with Google**. The customer client uses basic Google identity. Enter your service phone number and address. **Detect my location** adds a navigation pin and suggests an address for you to review. You can also preview your typed address in Maps.
 2. Start a call or type an issue. The representative uses your profile and recent service records, asks diagnostic questions and offers safe checks. If a specialist visit is appropriate, confirm the address and requested slot. For a previous complaint, ask about its ticket ID or your latest booking.
 3. A confirmed visit creates a Firestore ticket, a linked Zendesk ticket, a Calendar appointment, a Google Doc and a service-ledger row. It also refreshes the weekly operations deck. The customer’s confirmation includes a calendar invite, a service summary attachment and proof links. An unscheduled complaint receives a complaint summary with its visit status. Customer mail goes to the verified account and copies the service owner and Zendesk support. Dispatch staff receive the job details separately.
-4. A high-value refund, safety issue, sustained anger or request for a human routes to the appropriate supervisor. The customer can continue speaking in standby. If the connection breaks while waiting, the signed-in customer can reopen the same case from **My tickets & bookings**. An authorized supervisor can accept the call and reply through the console. Ticket and booking history is private to the signed-in customer.
+4. A high-value refund, safety issue, sustained anger or request for a human opens a handoff. Choose a technical specialist, the appropriate supervisor, or continued help from Vylkor. The customer can continue speaking in standby. If the connection breaks while waiting, the signed-in customer can reopen the same case from **My tickets & bookings**. An authorized supervisor can accept the call and reply through the console. Ticket and booking history is private to the signed-in customer.
 
 Calls use Gemini Live’s Kore voice throughout. The browser streams 20 ms, 16 kHz microphone frames and schedules 24 kHz playback. The voice panel shows end-of-speech to first Gemini PCM, the measured playback cutoff after an interruption, and parallel booking-tool duration. Audibly playing a verified reply also takes network and verification time. A prepared audio cue uses the same call’s Kore voice while booking runs.
 
@@ -84,7 +86,7 @@ The service uses request-based CPU, zero minimum instances, a maximum of two ins
 
 ### Zendesk and connected devices
 
-In Zendesk Admin Center, open **Apps and integrations → APIs → OAuth clients** and create a **Confidential** client named **Vylkor Desk** under an active support agent or administrator. Allow `tickets:read tickets:write users:read users:write` for customer and ticket operations and `groups:read` for group lookup. The connector looks up **Billing & Refund Supervisor**, **Safety & Field Emergency Supervisor** or **Frontline Escalation Supervisor** by exact group name. [Zendesk OAuth grants](https://developer.zendesk.com/api-reference/ticketing/oauth/grant_type_tokens/) · [Zendesk group lookup](https://developer.zendesk.com/api-reference/ticketing/groups/groups/#autocomplete-groups)
+In Zendesk Admin Center, open **Apps and integrations → APIs → OAuth clients** and create a **Confidential** client named **Vylkor Desk** under an active support agent or administrator. Allow `tickets:read tickets:write users:read users:write` for customer and ticket operations and `groups:read` for group lookup. The connector looks up **Technical Specialist Live Transfer**, **Billing & Refund Supervisor**, **Safety & Field Emergency Supervisor** and **Frontline Escalation Supervisor** by exact group name. [Zendesk OAuth grants](https://developer.zendesk.com/api-reference/ticketing/oauth/grant_type_tokens/) · [Zendesk group lookup](https://developer.zendesk.com/api-reference/ticketing/groups/groups/#autocomplete-groups)
 
 Store the tenant prefix, client identifier and one-time client secret directly in Secret Manager as `ZENDESK_SUBDOMAIN`, `ZENDESK_OAUTH_CLIENT_ID` and `ZENDESK_OAUTH_CLIENT_SECRET`. With enabled versions of all three, `infra/deploy.sh apply` binds them to Cloud Run and removes the legacy authentication bindings. The connector sends a JSON `client_credentials` request to the tenant's `/oauth/tokens` endpoint with a space-delimited `scope` string. It requests a separate token for group lookup and keeps the bearer tokens in memory.
 
@@ -92,6 +94,6 @@ To link a real Nest thermostat, supply `SDM_PROJECT_ID`, `SDM_CLIENT_ID`, `SDM_C
 
 ### Telephone deployment
 
-In the `us` multi-region, **Vylkor Desk Telephony Agent → Deploy → Vylkor Desk Phone** identifies Google deployment `04086a37-27ab-4e38-a756-be1c35c43f2a` and version **Vylkor telephone service a6a541a5ea** (`vylkor-a6a541a5ea`). The console showed Standard PSTN, DTMF keypad input and caller interruptions enabled. Set `VYLKOR_US_HOTLINE=+12182709087` when binding the issued number on Cloud Run. The portal reads it from `/api/phone`. [Google Telephony Platform guide](https://docs.cloud.google.com/gemini-enterprise-cx/cx-agent-studio/deploy/google-telephony-platform)
+In the `us` multi-region, **Vylkor Desk Telephony Agent → Deploy → Vylkor Desk Phone** identifies Google deployment `04086a37-27ab-4e38-a756-be1c35c43f2a` on the published version **vylkor-94c5015678**. The active Standard PSTN deployment has DTMF keypad input and caller interruptions enabled. Its native transfer reads the private destinations from the pinned `TECHNICAL_SPECIALIST_FORWARD_NUMBER` and `SUPERVISOR_FORWARD_NUMBER` secrets. Set `VYLKOR_US_HOTLINE=+12182709087` when binding the issued number on Cloud Run. The portal reads it from `/api/phone`. To publish a later version to this existing phone deployment, pass both `--phone-deployment` and `--phone-number` to the `infra/cx_agent.py version` command. [Google Telephony Platform guide](https://docs.cloud.google.com/gemini-enterprise-cx/cx-agent-studio/deploy/google-telephony-platform)
 
 The customer portal features a kitchen photograph by Max Vakhtbovych. [Photograph](https://www.pexels.com/photo/interior-of-modern-minimalist-kitchen-with-glossy-cabinets-7061668/) · [Pexels license](https://www.pexels.com/license/)

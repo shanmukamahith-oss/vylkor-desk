@@ -24,6 +24,9 @@ async def upsert_service_ticket(store: Store, context: Doc, case: Doc) -> Doc:
     key = "VKT-" + fingerprint(sid, "technical-handoff" if case.get("independent") else "case")[:14].upper()
     owner = context.get("customerUid", "")
     def update(row: Doc) -> None:
+        if (row and row.get("sessionId") == sid and row.get("customerUid") == "" and owner
+                and context.get("sourceChannel") == "google-cx" and case.get("pairedAfterCreation") and verified_profile(context)):
+            row["customerUid"] = owner
         if row and (row.get("sessionId") != sid or row.get("customerUid") != owner):
             raise ToolError("Service ticket ownership differs from the caller.")
         if not row:
@@ -45,3 +48,18 @@ async def upsert_service_ticket(store: Store, context: Doc, case: Doc) -> Doc:
 def verified_profile(doc: Doc) -> bool:
     profile = doc.get("customerProfile") or {}
     return bool(doc.get("customerUid") and profile.get("uid") == doc["customerUid"] and profile.get("email"))
+
+
+def final_email_due(doc: Doc, case: Doc) -> bool:
+    key = case["reference"] + "/" + case["reason"]
+    if doc.get("_finalMailClaim") not in {None, key}:
+        return False
+    previous = doc.get("finalConfirmation") or {}
+    if previous.get("status") == "accepted":
+        return False
+    if case["reason"] == "SERVICE_COMPLETE":
+        return True
+    forward = doc.get("forwarding") or {}
+    if forward:
+        return bool(forward["queue"] == case["route"])
+    return bool(doc.get("_customerWorkflowEnded") or doc.get("_phoneEnded") or doc["status"] == "resolved")

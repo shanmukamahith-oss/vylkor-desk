@@ -618,3 +618,23 @@ async def test_partial_spoken_number_does_not_request_a_transfer(bridge):
     bridge.service.input_text.assert_not_awaited()
     bridge.service.select_menu.assert_not_awaited()
     bridge.channel.output.assert_not_awaited()
+
+
+async def test_option_four_explicit_sensor_lookup_cannot_consume_the_next_troubleshooting_turn(bridge):
+    bridge.menu_diagnostics = True
+    bridge.execute_intent = AsyncMock()
+    async def complete(text):
+        await bridge.begin_caller_turn()
+        bridge.caller = text
+        bridge.input_version += 1
+        bridge.service.input_text.return_value = {"status": "active", "revision": bridge.turn + 7,
+            "transcript": [{"speaker": "caller", "text": text}]}
+        await bridge.finalize_input(bridge.turn, bridge.input_version, settled=True)
+        await asyncio.gather(*list(bridge.jobs))
+    await complete("Please check the sensor readings on my AC.")
+    bridge.execute_intent.assert_awaited_once_with(bridge.turn, "diagnose_or_reset_appliance",
+                                                   {"appliance": "AC", "operation": "diagnose"})
+    assert not bridge.menu_diagnostics
+    await complete("My air conditioner is not cooling. I would like to try a quick external check with you.")
+    assert bridge.execute_intent.await_count == 1
+    assert "quick checks" in bridge.safe_question

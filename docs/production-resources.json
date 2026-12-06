@@ -1,15 +1,15 @@
 {
-  "observedAtUtc": "2026-12-06T12:28:18.805744+00:00",
+  "observedAtUtc": "2026-12-06T14:53:42.086591+00:00",
   "project": "project-c8f3baec-98c4-44c8-90d",
   "region": "us-central1",
   "cloudRun": {
-    "readyRevision": "vylkor-desk-00015-zwh",
+    "readyRevision": "vylkor-desk-00022-2fz",
     "revisions": [
-      "vylkor-desk-00015-zwh"
+      "vylkor-desk-00022-2fz"
     ],
     "traffic": [
       {
-        "revision": "vylkor-desk-00015-zwh",
+        "revision": "vylkor-desk-00022-2fz",
         "percent": 100
       }
     ],
@@ -33,7 +33,9 @@
       "VYLKOR_MCP_TOKEN": "vylkor-cx-mcp-token",
       "ZENDESK_SUBDOMAIN": "ZENDESK_SUBDOMAIN",
       "ZENDESK_OAUTH_CLIENT_ID": "ZENDESK_OAUTH_CLIENT_ID",
-      "ZENDESK_OAUTH_CLIENT_SECRET": "ZENDESK_OAUTH_CLIENT_SECRET"
+      "ZENDESK_OAUTH_CLIENT_SECRET": "ZENDESK_OAUTH_CLIENT_SECRET",
+      "TECHNICAL_SPECIALIST_FORWARD_NUMBER": "TECHNICAL_SPECIALIST_FORWARD_NUMBER",
+      "SUPERVISOR_FORWARD_NUMBER": "SUPERVISOR_FORWARD_NUMBER"
     },
     "secretVersions": {
       "GOOGLE_SUPERVISOR_EMAIL": "1",
@@ -46,7 +48,9 @@
       "VYLKOR_MCP_TOKEN": "1",
       "ZENDESK_SUBDOMAIN": "1",
       "ZENDESK_OAUTH_CLIENT_ID": "1",
-      "ZENDESK_OAUTH_CLIENT_SECRET": "1"
+      "ZENDESK_OAUTH_CLIENT_SECRET": "1",
+      "TECHNICAL_SPECIALIST_FORWARD_NUMBER": "1",
+      "SUPERVISOR_FORWARD_NUMBER": "1"
     }
   },
   "firestore": {
@@ -67,7 +71,7 @@
     "firestore.googleapis.com/Database": 1
   },
   "artifactDigests": [
-    "sha256:ef962a0cc98ee9610c772a453060665dc383264da13664d6b3bbeebb94150c93"
+    "sha256:9809e9d9e0cf3c4945aa89d7c8277bc6f262fd2788e9964b31671f65cfb05c02"
   ],
   "projectBuckets": 0,
   "regionalProvisionedCapacity": {
@@ -76,6 +80,26 @@
     "vertexIndexes": 0,
     "bigQueryReservations": 0,
     "bigQueryCapacityCommitments": 0
+  },
+  "firstContactReceiptQueue": {
+    "queue": "vylkor-fcr-receipts",
+    "location": "us-central1",
+    "state": "RUNNING",
+    "rateLimits": {
+      "maxDispatchesPerSecond": 0.2,
+      "maxBurstSize": 10,
+      "maxConcurrentDispatches": 1
+    },
+    "retryConfig": {
+      "maxAttempts": 12,
+      "maxRetryDuration": "86400s",
+      "minBackoff": "45s",
+      "maxBackoff": "3600s",
+      "maxDoublings": 7
+    },
+    "queuedTasksAtReadback": 0,
+    "readAtUtc": "2026-12-06T14:53:38.417192+00:00",
+    "runtimeHasQueueEnqueuerRole": true
   },
   "projectApis": {
     "compute": false,
@@ -96,15 +120,16 @@
     "drive": true,
     "ces": true,
     "dialogflow": true,
-    "smartdevicemanagement": false
+    "smartdevicemanagement": false,
+    "cloudtasks": true,
+    "cloudscheduler": false
   },
   "scope": "Regional Cloud Run, Vertex, BigQuery capacity and Vylkor images. Project-wide Cloud Asset Inventory search, API enablement and buckets. Asset search is eventually consistent.",
   "releaseVerification": {
-    "routeReadyAtUtc": "2026-12-06T12:22:17.495045+00:00",
-    "priorRevisionRetired": "vylkor-desk-00014-rht",
-    "imageFilesMatched": 41,
-    "publicPortalFilesMatched": 4,
-    "phoneAndConnectorCheckedAtUtc": "2026-12-06T12:28:10.502734+00:00",
+    "routeReadyAtUtc": "2026-12-06T14:47:56.647894+00:00",
+    "imageFilesMatched": 52,
+    "publicPortalFilesMatched": 10,
+    "portalPhoneAndConnectorCheckedAtUtc": "2026-12-06T14:48:24.775882+00:00",
     "httpConnectorReadbacks": {
       "calendar": "verified",
       "sheets": "verified",
@@ -118,27 +143,117 @@
       "telemetry": "verified"
     },
     "dailyCallStartLimit": 24,
-    "priorRevisionRetiredAtUtc": "2026-12-06T12:27:59.600298+00:00",
-    "secondsDrainedBeforeCleanup": 309,
-    "http5xxSeenDuringDrain": 0
+    "priorRevisionsRetired": [
+      "vylkor-desk-00021-b75"
+    ],
+    "priorRevisionsRetiredAtUtc": "2026-12-06T14:53:25.992632+00:00",
+    "secondsDrainedBeforeCleanup": 301,
+    "http5xxSeenDuringDrain": 0,
+    "drainRequestErrors": {
+      "fromUtc": "2026-12-06T14:47:56.647894+00:00",
+      "beforeUtc": "2026-12-06T14:53:05.227508+00:00",
+      "totalHttp5xx": 0,
+      "receiptCallbackHttp5xx": 0,
+      "receiptCallback503FromCloudTasksUserAgent": 0,
+      "otherHttp5xx": 0
+    },
+    "postRetirementHostedChecksAtUtc": "2026-12-06T14:53:31.181608+00:00",
+    "guestAndIdentityChecks": {
+      "checkedAtUtc": "2026-12-06T14:48:23.201123+00:00",
+      "verifiedGuestRestrictedRoutes": 5,
+      "serviceIdentityFlow": "Google Identity Services ID credential with nonce",
+      "clientRequestsWorkspaceApiScopes": false,
+      "deviceNode": true,
+      "unauthenticatedSessionStartDenied": true,
+      "privateMcpRequiresCredential": true,
+      "visitTimeZone": "Asia/Kolkata"
+    },
+    "cloudBuildId": "7847bd03-6e15-48ed-abf7-5a20f61fa392",
+    "cloudBuildCompletedAtUtc": "2026-12-06T14:46:57.246988Z",
+    "hostedResourcesWithObservedMediaTypes": 14,
+    "observedStaticContentTypesByExtension": {
+      ".js": "text/javascript",
+      ".css": "text/css",
+      ".woff2": "application/octet-stream",
+      ".html": "text/html",
+      ".jpg": "image/jpeg",
+      ".svg": "image/svg+xml"
+    },
+    "observedRouteContentTypes": {
+      "/device-node": "text/html",
+      "/api/connectors": "application/json",
+      "/api/health": "application/json",
+      "/api/phone": "application/json"
+    },
+    "packagedAudioLanguages": [
+      "en",
+      "hi",
+      "ta",
+      "te"
+    ],
+    "servedSpecialistHandoffBanner": true,
+    "existingServiceConfigurationPreserved": true,
+    "buildValidation": {
+      "sourceFilesMatchedToGitIndex": 77,
+      "testsPassed": 245,
+      "strictMypySourceFiles": 37,
+      "frontendTypeScriptBuildPassed": true,
+      "frontendEslintPassed": true,
+      "verifiedAtUtc": "2026-12-06T14:45:33.461987+00:00"
+    },
+    "deviceReadback": {
+      "hostedCompanionPageReachable": true,
+      "guestDeviceRouteStatus": 401,
+      "telemetryConnectorReportedStatus": "verified",
+      "smartDeviceManagementApiEnabled": false,
+      "smartDeviceManagementCredentialsBound": false
+    },
+    "receiptQueueBinding": {
+      "environmentVariable": "VYLKOR_FCR_TASK_QUEUE",
+      "queueName": "vylkor-fcr-receipts",
+      "preCutoverDepth": 0,
+      "preCutoverReadAtUtc": "2026-12-06T14:47:33.015023+00:00",
+      "guestCallbackHttpStatus": 403,
+      "guestProbeChangedQueueDepth": false,
+      "guestProbeChangedCallQuota": false,
+      "guestProbeAtUtc": "2026-12-06T14:48:02.075546+00:00"
+    },
+    "postWorkflowReadback": {
+      "readAtUtc": "2026-12-06T14:50:39.982560+00:00",
+      "healthyConnectorCount": 10,
+      "queueDepth": 0,
+      "availableCallStartsAtRead": 8,
+      "dailyCallLimit": 24,
+      "quotaDayUtc": "2026-12-06",
+      "httpErrorsFromCutover": {
+        "fromUtc": "2026-12-06T14:47:56.647894Z",
+        "beforeUtc": "2026-12-06T14:50:36.750203+00:00",
+        "totalHttp5xx": 0,
+        "receiptCallbackHttp5xx": 0,
+        "receiptCallback503FromCloudTasksUserAgent": 0,
+        "otherHttp5xx": 0
+      }
+    }
   },
   "googleTelephony": {
     "standardPstnInventoryCount": 1,
     "publicNumber": "+12182709087",
     "lifecycleState": "ACTIVE",
     "deploymentId": "04086a37-27ab-4e38-a756-be1c35c43f2a",
-    "version": "vylkor-a6a541a5ea",
+    "version": "vylkor-94c5015678",
     "dtmfEnabled": true,
-    "callerInterruptionsEnabled": true
+    "callerInterruptionsEnabled": true,
+    "verifiedAtUtc": "2026-12-06T14:53:29.849384+00:00",
+    "channelUpdatedAtUtc": "2026-12-06T14:02:16.141980Z"
   },
   "costInventory": {
-    "observedAtUtc": "2026-12-06T12:28:10.408953+00:00",
-    "activeSecretVersionLocations": 12,
+    "observedAtUtc": "2026-12-06T14:53:31.046920+00:00",
+    "activeSecretVersionLocations": 14,
     "secretVersionStates": {
-      "ENABLED": 11,
+      "ENABLED": 13,
       "DISABLED": 1
     },
-    "artifactRepositoryReportedBytes": 559217214,
+    "artifactRepositoryReportedBytes": 819662726,
     "activeStorageBuckets": 0,
     "softDeletedBucketCount": 1,
     "softDeletedBucketHardDeleteTimesUtc": [
@@ -191,7 +306,15 @@
         "https://cloud.google.com/artifact-registry/pricing",
         "https://cloud.google.com/secret-manager/pricing",
         "https://cloud.google.com/firestore/pricing"
-      ]
+      ],
+      "pricingCheckedAtUtc": "2026-12-06T14:53:31.046920+00:00",
+      "cloudTasks": {
+        "monthlyFreeOperationUnits": 1000000,
+        "usdPerMillionThroughFiveBillion": 0.4,
+        "unitSizeKB": 32,
+        "meter": "API calls and push delivery attempts",
+        "sourceUrl": "https://cloud.google.com/tasks/pricing"
+      }
     }
   }
 }

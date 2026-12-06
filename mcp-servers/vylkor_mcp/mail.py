@@ -9,6 +9,7 @@ from html import escape
 from urllib.parse import quote, urlencode
 
 from .common import ToolError, configured, fingerprint, public_ref, slot_time
+from .first_contact import receipt_html_proof
 from .http import Gateway, required_id, resource_id
 from .schema import JSON
 
@@ -277,7 +278,7 @@ async def send_customer_escalation(gateway: Gateway, session: str, case: JSON, c
     closing = case["reason"] == "SERVICE_COMPLETE"
     rows = customer_details(profile) + conversation_details(context) + [
         ("Service reference" if closing else "Handoff reference", case["reference"]),
-        ("Service team", case["route"]), ("Zendesk ticket", "#ZD-" + thread.number)]
+        (("Service team" if closing else "Requested team"), case["route"]), ("Zendesk ticket", "#ZD-" + thread.number)]
     tid = outputs.get("ticket", {}).get("ticketId") or (proof["zendeskExternalId"] if proof["zendeskExternalId"].startswith("VKT-") else "")
     if tid:
         rows.append(("Firestore ticket", tid))
@@ -302,8 +303,18 @@ async def send_customer_escalation(gateway: Gateway, session: str, case: JSON, c
         msg["Importance"] = "high"
         msg["X-Priority"] = "1"
     intro = (f"Hello {profile['name']}, thank you for calling Vylkor Desk. Here is your service summary."
-             if closing else f"Hello {profile['name']}, I’m sorry for the trouble. Your case has been routed to our {case['route']}.")
+             if closing else f"Hello {profile['name']}, I’m sorry for the trouble. We’ve recorded your handoff request for our {case['route']}.")
+    receipt_proof: JSON = {}
+    if closing and context.get("_fixed"):
+        marker = "VD-RCPT-" + fingerprint(session, "first-contact-customer-receipt", {"reference": case["reference"]})
+        rows.append(("Service receipt ID", marker))
+        receipt_proof["receiptMarker"] = marker
     text = format_receipt(msg, intro, rows, links, thread)
+    if receipt_proof:
+        html = msg.get_body(preferencelist=("html",))
+        if html is None:
+            raise ToolError("First-contact receipt HTML could not be verified.")
+        receipt_proof["receiptHtmlSha256"] = receipt_html_proof(str(html.get_content()))
     msg.add_attachment(text, subtype="plain", charset="utf-8", filename=case["reference"]+"-service-summary.txt")
     if visit := booking.get("book_dispatch"):
         if visit.get("slot"):
@@ -311,4 +322,4 @@ async def send_customer_escalation(gateway: Gateway, session: str, case: JSON, c
             msg.add_attachment(calendar_file(public_ref(session), start, start + timedelta(hours=1), "Vylkor Desk specialist visit",
                                              service_address(profile), "Confirmed visit · " + visit.get("ticketId", "")),
                                maintype="text", subtype="calendar", filename=public_ref(session)+".ics")
-    return {**await send_message(gateway, msg), "priority": "normal" if closing else "high", "zendeskTicketId": thread.number}
+    return {**await send_message(gateway, msg), **receipt_proof, "priority": "normal" if closing else "high", "zendeskTicketId": thread.number}

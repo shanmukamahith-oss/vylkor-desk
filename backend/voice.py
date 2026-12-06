@@ -960,9 +960,13 @@ class Bridge:
         self.reply_due = time.monotonic()
         name, args, clarification, pending = intent(state, self.caller)
         appliance = caller_appliance(self.caller, state)
-        if self.menu_diagnostics and appliance and not name:
-            name, args = "diagnose_or_reset_appliance", {"appliance": appliance, "operation": "diagnose"}
+        if self.menu_diagnostics and (name or pending or appliance or CANCEL.search(self.caller)):
+            # The menu asks which device to inspect once. A fully specified request
+            # can already select diagnostics through intent(), or choose a different workflow.
             self.menu_diagnostics = False
+            declined = re.search(r"\b(?:don't|do not|skip|without|stop)\b.{0,24}\b(?:check|diagnos|inspect|sensor)", self.caller, re.I)
+            if appliance and not name and not pending and not declined and not CANCEL.search(self.caller):
+                name, args = "diagnose_or_reset_appliance", {"appliance": appliance, "operation": "diagnose"}
         if name in {"prepare_service_visit", "book_service_visit", "get_ticket_status", "record_first_contact_fix",
                     "diagnose_or_reset_appliance", "create_ticket", "get_warranty", "search_sop"}:
             assert name is not None

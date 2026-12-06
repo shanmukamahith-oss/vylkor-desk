@@ -268,3 +268,35 @@ async def test_real_keypad_challenge_pairs_account_without_becoming_a_menu_choic
     doc = await desk.store.get(phone.sid)
     assert doc["customerUid"] == uid and result["firstName"] == "Sam" and result["verifiedAccount"]
     assert digits not in str(doc) and "selectedOption" not in result
+
+
+@pytest.mark.parametrize(("choice", "target"), [
+    ("Could you connect me to a technical specialist now?", "specialist"),
+    ("Please transfer my call to the supervisor.", "supervisor"),
+])
+async def test_complete_spoken_human_choice_is_consent_not_an_offer(choice, target):
+    from backend.phone import PhoneCall
+    from backend.service import Desk, DeskError
+
+    desk = Desk(MemoryStore())
+    phone = PhoneCall(desk, "spoken-" + target, "", "1")
+    offer = await phone.caller_turn("I already tried those checks and it still doesn't work.", "")
+    assert offer["offerHumanChoice"] and "prepareTransfer" not in offer
+    with pytest.raises(DeskError, match="choose"):
+        await phone.prepare_transfer()
+    phone.turn = "2"
+    result = await phone.caller_turn(choice, "Would you like a technical specialist or a supervisor?")
+    assert result["prepareTransfer"] == target
+
+
+async def test_model_cannot_open_an_unsolicited_supervisor_case_from_a_reference_label():
+    from backend.phone import PhoneCall
+    from backend.service import Desk, DeskError
+
+    desk = Desk(MemoryStore())
+    phone = PhoneCall(desk, "case-label", "", "1")
+    result = await phone.caller_turn("My previous test was labeled supervisor. What are the menu options?", "")
+    assert "queue" not in result
+    with pytest.raises(DeskError, match="Ask the caller"):
+        await phone.action("escalate_to_supervisor", {"reason": "MANUAL_REQUEST"})
+    assert not (await desk.store.get(phone.sid)).get("escalation")

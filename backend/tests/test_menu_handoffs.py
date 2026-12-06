@@ -77,6 +77,8 @@ async def test_safety_case_requires_separate_transport_consent_and_keeps_priorit
     chosen = await desk.request_forward(sid, "specialist")
     assert chosen["forwarding"]["queue"] == "Technical Specialist Live Transfer"
     assert chosen["escalation"]["route"] == state["escalation"]["route"]
+    await desk.end_voice(sid)
+    assert calls[("TECHNICAL_SPECIALIST", "customer_email")] == 1 and calls[("SAFETY_HAZARD", "customer_email")] == 0
     assert calls[("TECHNICAL_SPECIALIST", "zendesk")] == calls[("SAFETY_HAZARD", "zendesk")] == 1
 
 
@@ -109,3 +111,42 @@ async def test_uncertain_final_delivery_is_preserved_for_review(workflow, monkey
     await desk.end_voice(sid)
     assert (await desk.end_voice(sid))["finalConfirmation"]["status"] == "review_needed"
     assert attempts == ["customer_email"]
+
+
+async def test_late_phone_pairing_keeps_existing_ticket_and_only_sends_one_new_customer_confirmation(workflow, monkeypatch):
+    desk, calls = workflow
+    sid = (await desk.create())["id"]
+    await desk.store.update(sid, lambda row: row.update(sourceChannel="google-cx"))
+    first = await desk.input_text(sid, "I need a human agent.")
+    case = first["escalation"]
+    assert case["customerUid"] == "" and calls[(case["reason"], "customer_email")] == 0
+    ticket = next(r["data"]["ticketId"] for r in case["dispatches"] if r["name"] == "ticket")
+    before = desk.store.resources["tickets", ticket].copy()
+    original = Desk._notify
+    async def pair(self, channel, doc):
+        if channel == "pairing":
+            calls[(case["reason"], channel)] += 1
+            assert doc["escalation"]["customerUid"] == PROFILE["uid"] and doc["escalation"]["pairedAfterCreation"]
+            await upsert_service_ticket(self.store, doc, doc["escalation"])
+            return {"externalId": "ZD-82", "requesterVerified": True, "routingVerified": True}
+        return await original(self, channel, doc)
+    monkeypatch.setattr(Desk, "_notify", pair)
+    # PhoneCall.lookup alone supplies this identity after successful proof of control.
+    await desk.store.update(sid, lambda row: row.update(customerUid=PROFILE["uid"], customerProfile=PROFILE.copy()))
+    await asyncio.gather(desk.reconcile_phone_pairing(sid), Desk(desk.store).reconcile_phone_pairing(sid))
+    assert calls[(case["reason"], "customer_email")] == 0
+    await desk.select_menu(sid, 0)
+    assert (await desk.get(sid))["serviceMenu"]["option"] == "0"
+    after = desk.store.resources["tickets", ticket]
+    assert after["sessionId"] == sid and after["customerUid"] == PROFILE["uid"] and after["priority"] == "high"
+    assert before["customerUid"] == "" and after["zendeskTicketId"] == before["zendeskTicketId"]
+    for channel in ("gmail","customer_email","pairing","zendesk","ledger","document"):
+        assert calls[(case["reason"],channel)] == 1
+
+async def test_safety_unanswered_choice_still_emails_once_at_end(workflow):
+    desk,calls=workflow
+    sid=(await desk.create(customer_profile=PROFILE))["id"]
+    await desk.input_text(sid,"The fridge is producing smoke")
+    assert calls[("SAFETY_HAZARD","gmail")]==1 and calls[("SAFETY_HAZARD","customer_email")]==0
+    await asyncio.gather(desk.end_voice(sid),Desk(desk.store).end_voice(sid))
+    assert calls[("SAFETY_HAZARD","customer_email")]==1

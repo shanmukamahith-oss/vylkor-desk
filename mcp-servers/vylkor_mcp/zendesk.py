@@ -11,7 +11,8 @@ from typing import Any
 import httpx
 
 from .common import ToolError, fingerprint, slot_time
-from .mail import ZendeskThread, action_proofs, customer_details, customer_profile, maps_link, workspace_links
+from .first_contact import changes_to, only_status_repair, service_solve, support_copy
+from .mail import OPERATIONS_CC, ZendeskThread, action_proofs, customer_details, customer_profile, maps_link, workspace_links
 from .schema import JSON
 
 SECRET_NAMES = ("ZENDESK_SUBDOMAIN", "ZENDESK_OAUTH_CLIENT_ID", "ZENDESK_OAUTH_CLIENT_SECRET")
@@ -205,12 +206,17 @@ class Zendesk:
                                       key=fingerprint(reference, "zendesk-create"))).get("ticket") or {}
         return await self._ticket(numeric_id(created.get("id")), reference)
 
-    async def _update(self, binding: JSON, fields: JSON, tags: list[str], email: str | None) -> JSON:
+    async def _update(self, binding: JSON, fields: JSON, tags: list[str], email: str | None,
+                      *, previous_requester: str | None = None, previous_group: int | None = None) -> JSON:
         if binding.get("zendeskTenant") != self.tenant:
             raise ToolError("The linked Zendesk tenant differs from the configured tenant.")
         number, reference = numeric_id(binding["zendeskTicketId"]), binding["zendeskExternalId"]
         for attempt in range(2):
             row = await self._ticket(number, reference)
+            if previous_requester and numeric_id(row["requester_id"]) != previous_requester:
+                raise ToolError("Requester changed during phone verification; operator review required.")
+            if previous_group is not None and row.get("group_id") != previous_group:
+                raise ToolError("Assigned group changed during phone verification; operator review required.")
             if email:
                 await self._verify_requester(row, email)
             if not row.get("updated_at"):
@@ -276,6 +282,133 @@ class Zendesk:
                 "tags": ["vylkor-desk", "technical-specialist-visit"]})
         await self._verify_requester(row, profile["email"])
         return self._receipt(row)
+
+    async def _restore_pairing_group(self, row: JSON, group: int, email: str) -> JSON:
+        """Restore only a group reset caused by our verified-requester update."""
+        await self._verify_requester(row, email)
+        if row.get("group_id") == group and row.get("priority") == "urgent":
+            return row
+        number = numeric_id(row["id"])
+        audits = (await self._request("GET", f"tickets/{number}/audits.json",
+                                      params={"sort_order": "desc", "per_page": "100"})).get("audits", [])
+        changed = next(((a, e) for a in sorted(audits, key=lambda x: (x.get("created_at", ""), int(x["id"])), reverse=True)
+                        for e in reversed(a.get("events", [])) if e.get("field_name") == "group_id"), None)
+        if not changed:
+            raise ToolError("The assigned Zendesk group needs operator review.")
+        audit, change = changed
+        verified_note = any(e.get("type") == "Comment" and not e.get("public") and
+                            "Phone verification: Customer paired to this existing call." in str(e.get("body", ""))
+                            for e in audit.get("events", []))
+        reassigned = any(e.get("field_name") == "requester_id" and str(e.get("value")) == str(row["requester_id"])
+                         for e in audit.get("events", []))
+        if (not verified_note or not reassigned or (audit.get("via") or {}).get("channel") != "api"
+                or str(change.get("previous_value")) != str(group) or str(change.get("value")) != str(row.get("group_id"))
+                or not row.get("updated_at")):
+            raise ToolError("Zendesk assignment changed outside the phone verification update. Operator review required.")
+        await self._request("PUT", f"tickets/{number}.json", body={"ticket": {
+            "group_id": group, "priority": "urgent", "safe_update": True, "updated_stamp": row["updated_at"]}})
+        return await self._ticket(number, row["external_id"])
+
+    async def bind_phone_customer(self, binding: JSON, case: JSON, context: JSON) -> JSON:
+        profile = customer_profile(context)
+        email = profile["email"]
+        if binding.get("zendeskTenant") != self.tenant or binding.get("zendeskExternalId") != case["reference"]:
+            raise ToolError("Anonymous Zendesk ticket differs from this phone case.")
+        row = await self._ticket(binding["zendeskTicketId"], case["reference"])
+        groups = (await self._request("GET", "groups/autocomplete.json", params={"name": case["route"]}, scope=GROUP_SCOPE)).get("groups", [])
+        matches = [numeric_id(g.get("id")) for g in groups if g.get("name") == case["route"] and not g.get("deleted")]
+        if matches != [str(binding.get("groupId"))] or not binding.get("routingVerified"):
+            raise ToolError("The original phone handoff queue could not be verified.")
+        group = int(matches[0])
+        requester = numeric_id(row["requester_id"])
+        original = (await self._request("GET", "users/" + requester + ".json"))["user"]
+        if str(original.get("email", "")).casefold() != email.casefold():
+            if row.get("group_id") != group:
+                raise ToolError("Zendesk assignment changed before phone verification. Operator review required.")
+            service_user = (await self._request("GET", "users/me.json"))["user"]
+            if requester != numeric_id(service_user["id"]) or requester != numeric_id(row.get("submitter_id")):
+                raise ToolError("The anonymous ticket has a different requester. Operator review required.")
+            users = (await self._request("GET", "users/search.json", params={"query": email})).get("users", [])
+            customer_matches = [u for u in users if str(u.get("email", "")).casefold() == email.casefold()]
+            if len(customer_matches) > 1:
+                raise ToolError("Ambiguous Zendesk requester; operator review required.")
+            user = customer_matches[0] if customer_matches else (await self._request("POST", "users.json",
+                body={"user": {"name": profile["name"], "email": email, "role": "end-user"}}))["user"]
+            if str(user.get("email", "")).casefold() != email.casefold():
+                raise ToolError("Zendesk user readback differs from the verified customer.")
+            note = "\n".join(f"{label}: {value}" for label, value in
+                             [("Phone verification", "Customer paired to this existing call."), *customer_details(profile), ("Directions", maps_link(profile))])
+            row = await self._update(binding, {"requester_id": int(numeric_id(user["id"])), "priority": "urgent", "group_id": group,
+                                     "comment": {"body": note, "public": False}}, ["verified-phone-requester"],
+                                     None, previous_requester=requester, previous_group=group)
+        await self._verify_requester(row, email)
+        row = await self._restore_pairing_group(row, group, email)
+        await self._verify_requester(row, email)
+        if row.get("group_id") != group or row.get("priority") != "urgent":
+            raise ToolError("Zendesk requester and group assignment need operator review.")
+        return {**self._receipt(row), "requesterVerified": True, "routingVerified": True, "groupId": group}
+
+    async def reconcile_first_contact(self, binding: JSON, customer_email: str, reference: str,
+                                      expected_proof: JSON, *, dry_run: bool = False) -> JSON:
+        """Restore only a service receipt's native reopening of our verified first-contact solve."""
+        protected = {"state": "protected_external_edit"}
+        waiting = {"state": "waiting_for_support_copy"}
+        if (not customer_email or binding.get("zendeskTenant") != self.tenant or
+                binding.get("zendeskExternalId") != reference or not re.fullmatch(r"VKT-[A-F0-9]{14}", reference) or
+                expected_proof.get("delivery") != "accepted-by-gmail" or not expected_proof.get("messageId") or
+                str(expected_proof.get("zendeskTicketId")) != str(binding.get("zendeskTicketId")) or
+                not (expected_proof.get("rfcMessageIdSha256") or expected_proof.get("receiptHtmlSha256"))):
+            return protected
+        number = numeric_id(binding["zendeskTicketId"])
+        row = await self._ticket(number, reference)
+        requester = numeric_id(row.get("requester_id"))
+        user = (await self._request("GET", "users/" + requester + ".json")).get("user") or {}
+        if (str(user.get("id")) != requester or str(user.get("email", "")).casefold() != customer_email.casefold() or
+                not {"first-contact-fix", "vylkor-desk", "service-call-completed"} <= set(row.get("tags") or [])):
+            return protected
+        actor = (await self._request("GET", "users/me.json")).get("user") or {}
+        if actor.get("role") not in {"agent", "admin"}:
+            return protected
+        integration_id = numeric_id(actor.get("id"))
+        page = await self._request("GET", f"tickets/{number}/audits.json", params={"sort_order": "desc", "page[size]": "100"})
+        # Only the latest business writes can qualify. Never walk older pages to justify overwriting a newer edit.
+        audits = sorted((a for a in page.get("audits", []) if any(e.get("type") not in
+                        {"Notification", "NotificationWithCcs"} for e in a.get("events", []))),
+                        key=lambda a: (str(a.get("created_at", "")), int(numeric_id(a.get("id")))), reverse=True)
+        if not audits:
+            return waiting
+        if any(str(a.get("ticket_id")) != number for a in audits):
+            return protected
+        solve = next((i for i, a in enumerate(audits) if service_solve(a, reference, integration_id)), None)
+        if solve is None:
+            return protected
+        if solve == 0:
+            return waiting if row.get("status") == "solved" else protected
+        if solve > 2:
+            return protected
+        copy = audits[solve - 1]
+        if not support_copy(copy, reference, expected_proof):
+            return protected
+        sender_id = numeric_id(copy.get("author_id"))
+        sender = (await self._request("GET", "users/" + sender_id + ".json")).get("user") or {}
+        if str(sender.get("id")) != sender_id or str(sender.get("email", "")).casefold() != OPERATIONS_CC.casefold():
+            return protected
+        if solve == 2 and not only_status_repair(audits[0], integration_id):
+            return protected
+        receipt = {"zendeskTicketId": number, "supportCopyAuditId": str(copy["id"])}
+        if row.get("status") == "solved":
+            return {"state": "solved", **receipt}
+        if solve != 1 or row.get("status") != "open" or not changes_to(copy, "solved", "open") or not row.get("updated_at"):
+            return protected
+        if dry_run:
+            return {"state": "would_restore", **receipt}
+        # A conflict must restart the entire audit check. Never replay the PUT against a newer timestamp.
+        await self._request("PUT", f"tickets/{number}.json", body={"ticket": {
+            "status": "solved", "safe_update": True, "updated_stamp": row["updated_at"]}})
+        readback = await self._ticket(number, reference)
+        if readback.get("status") != "solved" or str(readback.get("requester_id")) != requester:
+            return protected
+        return {"state": "solved", **receipt}
 
     async def close_call(self, case: JSON, context: JSON) -> JSON:
         profile = customer_profile(context)

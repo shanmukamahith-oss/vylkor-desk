@@ -15,6 +15,7 @@ from starlette.middleware.base import RequestResponseEndpoint
 
 from starlette.routing import Route
 
+from .fcr_receipts import receipt_router
 from .devices import device_bearer_request, device_router
 from .phone import phone_router
 from .phone_mcp import phone_mcp
@@ -53,6 +54,7 @@ def create_app(store: Store | None = None) -> FastAPI:
     api = FastAPI(title="Vylkor Desk", version="2.1.0", lifespan=lifespan)
     for path in ("/mcp", "/mcp/"):
         api.router.routes.append(Route(path, endpoint=mcp_endpoint))
+    api.include_router(receipt_router(desk.store))
     api.state.desk = desk
     connector_status = ConnectorStatus(desk.store)
 

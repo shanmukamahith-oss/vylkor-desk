@@ -71,9 +71,9 @@ def main():
     inputs = []
     config = {"deployment": dep, "timeZone": "Asia/Kolkata", "useToolFakes": False,
               "outputAudioConfig": {"audioEncoding": "LINEAR16", "sampleRateHertz": 24000}}
+    if private.get("ani"):
+        inputs.append({"variables": {"telephony-caller-id": private["ani"]}})
     if args.welcome:
-        if private.get("ani"):
-            inputs.append({"variables": {"telephony-caller-id": private["ani"]}})
         inputs.append({"event": {"event": "welcome"}})
     elif args.pair:
         code = private.get("code", "")
@@ -104,12 +104,20 @@ def main():
     try:
         res = ces.http.post(app + "/sessions/" + args.session + ":runSession", json={"config": config, "inputs": inputs}, timeout=150)
         receipt["httpStatus"] = res.status_code
+        if not res.is_success:
+            error = res.json().get("error", {})
+            message = str(error.get("message", ""))
+            for value in [*private.values(), destination]:
+                if isinstance(value, str) and value:
+                    message = message.replace(value, "[private]")
+            receipt["providerError"] = re.sub(r"\+?\d[\d ().-]{4,}\d", "[number]", message)[:800]
         res.raise_for_status()
         outputs = res.json().get("outputs", [])
         audio = b"".join(base64.b64decode(out["audio"]) for out in outputs if out.get("audio"))
         ends = [out["endSession"].get("metadata", {}) for out in outputs if "endSession" in out]
         tools = []
         details = []
+        verified_names = []
         for node in nodes(outputs):
             for key in ("toolCall", "toolResponse"):
                 tool = node.get(key)
@@ -119,11 +127,16 @@ def main():
                 tools.append([key, name])
                 if key == "toolResponse":
                     for candidate in nodes(tool):
+                        if candidate.get("pairing") and candidate.get("verifiedAccount") and candidate.get("firstName"):
+                            verified_names.append(str(candidate["firstName"]))
                         details += [{k: candidate[k] for k in ("selectedOption","verifiedAccount","transferStatus","prepareTransfer",
                                      "reference","queue","pairing","offerHumanChoice","target") if k in candidate}]
         receipt.update(audioBytes=len(audio), nonSilentAudio=bool(any(audio)), endSession=bool(ends), tools=tools,
                        turnIndices=sorted({out["turnIndex"] for out in outputs if "turnIndex" in out}),
                        providerFields=[d for d in details if d])
+        if args.pair and verified_names:
+            reply = " ".join(out.get("text", "") for out in outputs).casefold()
+            receipt["pairedGreetingUsedFirstName"] = any(name.casefold() in reply for name in verified_names)
         if args.expect_target:
             receipt["expectedTarget"] = args.expect_target
             receipt["destinationMatched"] = any(node.get("phoneNumber", node.get("phone_number")) == destination for node in nodes(ends))

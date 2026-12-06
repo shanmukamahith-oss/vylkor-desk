@@ -12,6 +12,34 @@ import httpx
 from workspace_auth import Vault
 
 
+def receipt_queue_inventory(project: str, region: str, runtime: str, headers: dict[str, str]) -> dict | None:
+    queue = "vylkor-fcr-receipts"
+    url = f"https://cloudtasks.googleapis.com/v2/projects/{project}/locations/{region}/queues/{queue}"
+    with httpx.Client(headers={**headers, "X-Goog-User-Project": project}, timeout=25) as client:
+        response = client.get(url, params={"fields": "state,rateLimits,retryConfig"})
+        if response.status_code == 404:
+            return None
+        config = response.raise_for_status().json()
+        policy = client.post(url + ":getIamPolicy", json={}).raise_for_status().json()
+        task_count = 0
+        params = {"fields": "nextPageToken,tasks(scheduleTime)", "pageSize": "1000"}
+        while True:
+            page = client.get(url + "/tasks", params=params).raise_for_status().json()
+            task_count += len(page.get("tasks", []))
+            if not page.get("nextPageToken"):
+                break
+            params["pageToken"] = page["nextPageToken"]
+    return {
+        "queue": queue, "location": region, "state": config["state"],
+        "rateLimits": config["rateLimits"], "retryConfig": config["retryConfig"],
+        "queuedTasksAtReadback": task_count, "readAtUtc": datetime.now(UTC).isoformat(),
+        "runtimeHasQueueEnqueuerRole": any(
+            row["role"] == "roles/cloudtasks.enqueuer" and f"serviceAccount:{runtime}" in row["members"]
+            for row in policy.get("bindings", [])
+        ),
+    }
+
+
 def inventory(project: str, account: str, region: str) -> dict:
     vault = Vault(project, account)
     def cli(*args: str) -> list | dict:
@@ -54,6 +82,7 @@ def inventory(project: str, account: str, region: str) -> dict:
                 if "secretKeyRef" in item.get("valueFrom", {})}
     secrets = {env: ref["name"] for env, ref in bindings.items()}
     versions = {env: ref["key"] for env, ref in bindings.items()}
+    queue = receipt_queue_inventory(project, region, spec["spec"]["serviceAccountName"], header) if "cloudtasks.googleapis.com" in enabled else None
     asset_types = {}
     if "cloudasset.googleapis.com" in enabled:
         data = vault.run(["asset","search-all-resources","--scope=projects/"+project,"--format=value(assetType)"])
@@ -73,8 +102,9 @@ def inventory(project: str, account: str, region: str) -> dict:
             "secretReferences":secrets, "secretVersions":versions},
           "firestore":{k:database.get(k) for k in ("type","locationId","databaseEdition","freeTier")},
           "assetSearchAcrossProject":asset_types, "artifactDigests":image_digests,"projectBuckets":bucket_count,"regionalProvisionedCapacity":resources,
+          "firstContactReceiptQueue":queue,
           "projectApis":{a:a+".googleapis.com" in enabled for a in ["compute","container","sqladmin","alloydb","discoveryengine",
-             "aiplatform","run","bigquery","firestore","secretmanager","gmail","calendar-json","sheets","slides","docs","drive","ces","dialogflow","smartdevicemanagement"]},
+             "aiplatform","run","bigquery","firestore","secretmanager","gmail","calendar-json","sheets","slides","docs","drive","ces","dialogflow","smartdevicemanagement","cloudtasks","cloudscheduler"]},
           "scope":"Regional Cloud Run, Vertex, BigQuery capacity and Vylkor images. Project-wide Cloud Asset Inventory search, API enablement and buckets. Asset search is eventually consistent."}
 
 

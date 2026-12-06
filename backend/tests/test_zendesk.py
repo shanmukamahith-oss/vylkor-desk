@@ -447,3 +447,37 @@ async def test_existing_booking_is_updated_in_exact_frontline_queue_for_sustaine
     assert case["zendeskTicketId"] == "381" and tenant.ticket["group_id"] == tenant.group_id
     assert tenant.requests["POST", "tickets.json"] == tenant.requests["PUT", "tickets/381.json"] == 1
     assert tenant.ticket["priority"] == "urgent" and {"high-anger", "technical-specialist-visit"} <= set(tenant.ticket["tags"])
+
+
+@pytest.mark.parametrize("our_pairing", [True,False])
+async def test_only_exact_phone_requester_audit_can_restore_prior_queue(desk, tenant, monkeypatch, our_pairing):
+    provider=Zendesk(httpx.AsyncClient())
+    row={"id": 72, "group_id": 31, "requester_id": 88, "updated_at": "2026-12-06T01:00:00Z",
+         "external_id": "ESC-TEST", "priority": "urgent"}
+    events=[{"type":"Change","field_name":"group_id","previous_value":"77","value":"31"},
+            {"type":"Change","field_name":"requester_id","previous_value":"7","value":"88"},
+            {"type":"Comment","public":False,"body":"Phone verification: Customer paired to this existing call." if our_pairing else "Reassigned by an operator."}]
+    writes=[]
+    async def request(method,path,**kw):
+        if path=="tickets/72/audits.json":
+            return {"audits":[{"id": 57,"created_at":row["updated_at"],"via":{"channel":"api"},"events":events}]}
+        if path=="tickets/72.json" and method=="PUT":
+            update=kw["body"]["ticket"]
+            assert update["safe_update"] and update["updated_stamp"]==row["updated_at"]
+            writes.append(update)
+            return {"ticket":row}
+        if path=="tickets/72.json":
+            return {"ticket":{**row,"group_id":77}}
+        assert path=="users/88.json"
+        return {"user":{"id":88,"email":PROFILE["email"]}}
+    monkeypatch.setattr(provider,"_request",request)
+    try:
+        if our_pairing:
+            assert (await provider._restore_pairing_group(row,77,PROFILE["email"]))["group_id"]==77
+            assert len(writes)==1
+        else:
+            with pytest.raises(ToolError,match="outside"):
+                await provider._restore_pairing_group(row,77,PROFILE["email"])
+            assert writes==[]
+    finally:
+        await provider.client.aclose()

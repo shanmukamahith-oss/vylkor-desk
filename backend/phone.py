@@ -255,6 +255,7 @@ class PhoneCall:
     async def lookup(self, verification_code: str) -> Doc:
         doc = await self.start()
         if doc.get("customerUid"):
+            await self.desk.reconcile_phone_pairing(self.sid)
             return {"recognized": True, "verified": True, "firstName": str(doc["customerProfile"].get("name", "")).split(" ")[0]}
         profile = await find_profile(self.desk.store, self.ani)
         owner = str(profile.get("uid", ""))
@@ -300,6 +301,7 @@ class PhoneCall:
             state.update(customerUid=owner, customerProfile=profile)
 
         await self.desk.store.update(self.sid, bind)
+        await self.desk.reconcile_phone_pairing(self.sid)
         return {"recognized": True, "verified": True, "firstName": str(profile.get("name", "")).split(" ")[0]}
 
     async def caller_turn(self, utterance: str, previous_agent_reply: str) -> Doc:
@@ -448,7 +450,11 @@ class PhoneCall:
             t["speaker"] == "caller" and t["id"] == "cx-" + self.turn for t in doc["transcript"]
         ):
             raise DeskError("Record the current caller turn before using service tools.", 409)
-        if name == "escalate_to_supervisor" and doc.get("escalation"):
+        if name == "escalate_to_supervisor":
+            # Real caller risk or an explicit target is already routed by caller_turn.
+            # An inferred tool argument alone must not generate a second or unsolicited alert.
+            if not doc.get("escalation"):
+                raise DeskError("Ask the caller whether they want a technical specialist or a supervisor.", 422)
             case = doc["escalation"]
             return {
                 "reference": case["reference"],

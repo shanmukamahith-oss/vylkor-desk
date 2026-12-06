@@ -174,3 +174,11 @@ The final inventory for `project-c8f3baec-98c4-44c8-90d` under `shanmukamahith@g
 The temporary regional caller used the public service URL. Its short-lived QA secret, private evidence bucket and temporary cloud objects were removed. The dedicated test sign-in was revoked and the server rejected the revoked credential. The public source includes the application and verification report. Raw emails, phone and address data, audio, authentication state and private test reports remain outside Git.
 
 A staged-content and full-history Gitleaks scan found zero leaks. A separate check compared enabled private credentials with the release and historical Git blobs and searched the tracked names for credential files. It found zero exact credential matches and zero credential filenames.
+
+## First-contact receipt reconciliation
+
+The `vylkor-fcr-receipts` Cloud Tasks queue in `us-central1` delivers one-off receipt checks to the existing Cloud Run service. The runtime service account holds `roles/cloudtasks.enqueuer` on this queue. The deployment script sets `VYLKOR_FCR_TASK_QUEUE` to the queue name. Use `infra/deploy.sh receipt-queue` with the deployment project and account to provision the queue independently of an image release.
+
+The queue allows one simultaneous delivery at 0.2 dispatches per second. Its retry configuration specifies 12 attempts, a one-day retry duration and exponential backoff from 45 seconds to one hour. A successful callback acknowledgment completes the task immediately. For persistent delivery errors, Google combines the attempt and duration thresholds. [Cloud Tasks retry configuration](https://cloud.google.com/tasks/docs/configuring-queues#retry)
+
+Google meters API operations and push attempts in 32 KB units. The first million monthly operations are free, followed by US$0.40 per million through five billion. Google lists no idle queue fee. Callback execution uses the existing request-billed Cloud Run service. [Cloud Tasks pricing](https://cloud.google.com/tasks/pricing)

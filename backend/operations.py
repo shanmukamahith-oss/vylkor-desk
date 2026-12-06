@@ -13,11 +13,11 @@ ROUTES = {
     "SAFETY_HAZARD": ("Safety & Field Emergency Supervisor", "critical"),
     "HIGH_VALUE_REFUND": ("Billing & Refund Supervisor", "high"),
     "CUSTOMER_ANGER": ("Frontline Escalation Supervisor", "high"),
-    "MANUAL_REQUEST": ("Frontline Escalation Supervisor", "normal"),
+    "MANUAL_REQUEST": ("Frontline Escalation Supervisor", "high"),
     "TECHNICAL_SPECIALIST": ("Technical Specialist Live Transfer", "high"),
 }
 REASON = {"safety": "SAFETY_HAZARD", "refund": "HIGH_VALUE_REFUND", "anger": "CUSTOMER_ANGER", "manual": "MANUAL_REQUEST"}
-CHANNELS = {"document": "Google Docs", "ticket": "Firestore ticketing", "gmail": "Gmail", "customer_email": "Gmail customer confirmation", "ledger": "Google Sheets", "calendar": "Google Calendar", "zendesk": "Zendesk Support"}
+CHANNELS = {"pairing": "Zendesk verified caller", "document": "Google Docs", "ticket": "Firestore ticketing", "gmail": "Gmail", "customer_email": "Gmail customer confirmation", "ledger": "Google Sheets", "calendar": "Google Calendar", "zendesk": "Zendesk Support"}
 
 
 def is_connected(doc: Doc) -> bool:

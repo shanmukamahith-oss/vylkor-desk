@@ -13,11 +13,11 @@ from typing import Any
 from urllib.parse import quote
 from uuid import uuid4
 
-import google.auth
-from google.auth.transport.requests import Request
+from google.auth.exceptions import GoogleAuthError
 import httpx
 from dotenv import load_dotenv
 
+from .cloud_auth import adc_token
 from .storage import FIELDS, FirestoreStore
 
 Json = dict[str, Any]
@@ -43,14 +43,6 @@ def aggregate(values: Json) -> dict[str, int]:
             or result["knownOutcomes"] > result["calls"] or (not result["latencyCount"] and result["latencySum"])):
         raise ValueError("Inconsistent session counters.")
     return result
-
-
-def adc_token() -> str:
-    credentials, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/cloud-platform"])
-    credentials.refresh(Request())  # type: ignore[no-untyped-call]
-    if not credentials.token:
-        raise ValueError("Application Default Credentials did not issue an access token.")
-    return str(credentials.token)
 
 
 async def weekly_query(client: httpx.AsyncClient, project: str, headers: dict[str, str], day: date,
@@ -144,7 +136,7 @@ async def main() -> None:
     async with httpx.AsyncClient(timeout=15, follow_redirects=False) as client:
         try:
             result = await export(client, day=args.through, source=args.source, mode=args.call_mode, publish=args.publish)
-        except (ValueError, httpx.HTTPError, google.auth.exceptions.GoogleAuthError) as exc:
+        except (ValueError, httpx.HTTPError, GoogleAuthError) as exc:
             parser.exit(1, f"Analytics export failed. {exc}\n")
     print(json.dumps(result, indent=2))
 

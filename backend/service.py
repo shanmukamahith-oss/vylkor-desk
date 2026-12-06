@@ -31,9 +31,10 @@ from vylkor_mcp.zendesk import Zendesk, enabled as zendesk_enabled
 from .operations import CHANNELS, ROUTES, attach_escalation, durable_resource, handoff_phrase, is_connected, normalized, safe_failure
 
 from .call_menu import OFFER, OPTIONS, TARGETS, forwarding_phone, selected_option
-from .call_outcomes import final_case, public_outcome, upsert_service_ticket, verified_profile
+from .call_outcomes import final_case, final_email_due, public_outcome, upsert_service_ticket, verified_profile
 from .customer_auth import read as read_user_resource
 from .devices import diagnose_or_reset
+from .fcr_receipts import ensure_queued
 from .guardrails import evaluate
 from .storage import Doc, Store, now
 from .text_intent import APPLIANCES, CANCEL, confirmed, intent, resolved_text
@@ -213,12 +214,17 @@ class Desk:
             case = doc["_specialistCase"]
         else:
             case = attach_escalation(doc, reason)
+        if target == "supervisor" and case["severity"] == "normal":
+            case["severity"] = "high"
         if not verified_profile(doc) and doc.get("sourceChannel") == "google-cx" and re.fullmatch(r"\+[1-9]\d{7,14}", str(doc.get("_phoneCallback", ""))):
             case["callbackPhone"] = doc["_phoneCallback"]
-        if (doc.get("forwarding") or {}).get("target") != target:
+        if ((doc.get("forwarding") or {}).get("target") != target
+                or (doc.get("forwarding") or {}).get("queue") != case["route"]):
             doc["forwarding"] = {"target": target, "status": "requested" if doc.get("sourceChannel") == "google-cx" else
                                  ("direct_dial" if forwarding_phone(target) else "requested"),
                                  "ticketId": case["reference"], "queue": case["route"], "zendeskTicketId": case.get("zendeskTicketId")}
+        if not any(r["name"] == "customer_email" and r["reason"] == case["reason"] for r in case["dispatches"]):
+            case["routingStatus"] = "pending"
         doc["handoffOffer"] = {"active": False, "reason": ""}
 
     async def select_menu(self, sid: str, option: str | int, *, appliance: str = "", turn_id: str | None = None,
@@ -248,6 +254,33 @@ class Desk:
         if target not in TARGETS.values():
             raise DeskError("Choose a technical specialist or supervisor.", 422)
         return await self.select_menu(sid, "5" if target == "specialist" else "0", turn_id=turn_id, wait_dispatch=wait_dispatch)
+
+    async def reconcile_phone_pairing(self, sid: str) -> Doc:
+        def link(doc: Doc) -> None:
+            if doc.get("sourceChannel") != "google-cx":
+                raise DeskError("A telephone session is required.", 403)
+            if not verified_profile(doc):
+                return
+            for key in ("escalation", "_specialistCase"):
+                case = doc.get(key) or {}
+                if not case or case.get("customerUid") not in {"", doc["customerUid"]}:
+                    continue
+                if not case.get("customerUid"):
+                    case.update(customerUid=doc["customerUid"], pairedAfterCreation=True, routingStatus="pending", updatedAt=now())
+                    if case["severity"] == "normal":
+                        case["severity"] = "high"
+                if case.get("pairedAfterCreation"):
+                    for item in case["dispatches"]:
+                        if item["name"] == "pairing" and item.get("success") and not item.get("data", {}).get("routingVerified"):
+                            item["name"] = "pairing_before_group_readback"
+                            case["routingStatus"] = "pending"
+                        # A requester-validation failure preceded any Gmail write. Other outcomes must be reconciled.
+                        if (item["name"] == "customer_email" and item.get("error") ==
+                                "The current Zendesk requester does not match this customer."):
+                            item["name"] = "customer_email_before_pairing"
+                            case["routingStatus"] = "pending"
+        doc = await self.store.update(sid, link)
+        return await self._after_input(doc, True)
 
     async def note_transfer(self, sid: str, target: str, status: str) -> Doc:
         if status not in {"transfer_requested", "callback_requested"}:
@@ -408,6 +441,7 @@ class Desk:
         def done(doc: Doc) -> None:
             if token and not hmac.compare_digest(doc["_token"], hashlib.sha256(token.encode()).hexdigest()):
                 return
+            doc["_customerWorkflowEnded"] = True
             if doc.get("sourceChannel") == "google-cx":
                 doc["_phoneEnded"] = True
                 if doc["status"] == "ready":
@@ -435,7 +469,14 @@ class Desk:
             if (not verified_profile(doc) or not is_connected(doc) or self.store.name != "firestore"
                     or not zendesk_enabled() or not any(t["speaker"] == "caller" for t in doc["transcript"])):
                 return
-            if doc.get("escalation") or doc.get("_closingCase"):
+            if doc.get("escalation"):
+                for key in ("escalation", "_specialistCase"):
+                    case = doc.get(key) or {}
+                    if case and final_email_due(doc, case) and not any(
+                            r["name"] == "customer_email" and r["reason"] == case["reason"] for r in case["dispatches"]):
+                        case["routingStatus"] = "pending"
+                return
+            if doc.get("_closingCase"):
                 return
             receipts = action_proofs(doc)
             previous = receipts.get("send_receipt") or (receipts.get("send_complaint_receipt") if not doc.get("_fixed") else None)
@@ -450,11 +491,10 @@ class Desk:
                 return
             doc["_closingCase"] = final_case(doc)
         doc = await self.store.update(sid, reserve)
+        await ensure_queued(self.store, doc)
         if (doc.get("_closingCase") or {}).get("routingStatus") == "pending":
             return await asyncio.shield(self._schedule_dispatch(sid, "_closingCase"))
-        if (doc.get("escalation") or {}).get("routingStatus") == "pending":
-            return await asyncio.shield(self._schedule_dispatch(sid))
-        return await self.snapshot(doc)
+        return await self._after_input(doc, True)
 
     async def takeover(self, sid: str) -> Doc:
         def take(doc: Doc) -> None:
@@ -510,6 +550,12 @@ class Desk:
             return await upsert_service_ticket(self.store, doc, case)
         async with httpx.AsyncClient(timeout=12, follow_redirects=False) as client:
             live = LiveTools(client, doc["id"], doc)
+            if channel == "pairing":
+                binding = next((r.get("data") or {} for r in reversed(case["dispatches"]) if r["name"] == "zendesk" and r.get("success")), {})
+                if not binding:
+                    raise ToolError("Zendesk requester binding awaits a verified handoff ticket.")
+                await upsert_service_ticket(self.store, doc, case)
+                return await Zendesk(client).bind_phone_customer(binding, case, doc)
             if channel == "document":
                 return await live.create_service_document({}, service_outcome=public_outcome(case))
             details = {**doc, "_forwardPhone": forwarding_phone((doc.get("forwarding") or {}).get("target", "")),
@@ -529,7 +575,8 @@ class Desk:
             channels.extend(("ticket", "document"))
         if case.get("callbackRequested"):
             channels.append("calendar")
-        confirm_customer = zendesk_enabled() and verified_profile(doc)
+        identified = zendesk_enabled() and verified_profile(doc)
+        confirm_customer = identified and final_email_due(doc, case)
         async def send(channel: str) -> None:
             attempt = uid()
             def reserve(current: Doc) -> None:
@@ -547,12 +594,18 @@ class Desk:
                     # A concurrent dispatcher still owns the ticket readback for this reason.
                     return
                 required = {"document", "ticket", "ledger"} if channel in {"zendesk", "customer_email"} else set()
-                if channel == "customer_email" or specialist and channel == "gmail" and zendesk_enabled():
+                if channel == "customer_email" and record.get("pairedAfterCreation"):
+                    required.add("pairing")
+                if channel == "pairing" or channel == "customer_email" or specialist and channel == "gmail" and zendesk_enabled():
                     required.add("zendesk")
                 for dependency in required:
                     receipt: Doc = next((r for r in record["dispatches"] if r["name"] == dependency and r.get("reason") == route_reason), {})
                     if not receipt or receipt.get("status") == "running":
                         return
+                if channel == "customer_email":
+                    if not final_email_due(current, record):
+                        return
+                    current["_finalMailClaim"] = record["reference"] + "/" + route_reason
                 stamp = now()
                 record["dispatches"].append({"id": attempt, "name": channel, "reason": route_reason,
                     "provider": CHANNELS[channel], "status": "running", "success": False,
@@ -601,6 +654,9 @@ class Desk:
         if zendesk_enabled():
             channels.append("zendesk")
             await send("zendesk")
+        if identified and case.get("pairedAfterCreation"):
+            channels.append("pairing")
+            await send("pairing")
         if specialist:
             channels.append("gmail")
             await send("gmail")
@@ -611,8 +667,11 @@ class Desk:
             record = current[case_key]
             if record["reason"] != route_reason:
                 return
-            current_routes = [r for r in record["dispatches"] if r["reason"] == route_reason]
-            if any(r["status"] == "running" for r in current_routes) or len(current_routes) < len(channels):
+            expected = set(channels)
+            if not final_email_due(current, record):
+                expected.discard("customer_email")
+            current_routes = [r for r in record["dispatches"] if r["reason"] == route_reason and r["name"] in expected]
+            if any(r["status"] == "running" for r in current_routes) or {r["name"] for r in current_routes} != expected:
                 return
             record["routingStatus"] = "verified" if all(r["success"] for r in current_routes) else "partial"
             accepted = any(r["name"] == "gmail" and r["success"] for r in current_routes)
@@ -631,6 +690,10 @@ class Desk:
                 receipt = self._handoff_result({**current, "escalation": record})
                 self._finish_action(action, receipt, "Escalated" if receipt["success"] else "Review needed")
         settled = await self.store.update(sid, settle)
+        if identified and not confirm_customer and final_email_due(settled, settled[case_key]):
+            return await self._dispatch_routes(sid, case_key)
+        if (settled[case_key].get("pairedAfterCreation") and "pairing" not in channels and zendesk_enabled() and verified_profile(settled)):
+            return await self._dispatch_routes(sid, case_key)
         if settled[case_key]["reason"] != route_reason or (
                 settled[case_key].get("callbackRequested") and "calendar" not in channels):
             return await self._dispatch_routes(sid, case_key)
@@ -731,6 +794,16 @@ class Desk:
         related = [r for r in rows if r is selected or
                    (selected.get("reference") and r.get("reference") == selected["reference"]) or
                    (selected.get("ticketId") and r.get("ticketId") == selected["ticketId"])]
+        fixed = next((r for r in related if r["kind"] == "ticket" and r.get("status") == "resolved"), None)
+        if fixed and os.getenv("VYLKOR_FCR_TASK_QUEUE"):
+            record = await read_user_resource(self.store, "tickets", fixed["ticketId"])
+            if record.get("customerUid") == owner and record.get("sessionId"):
+                try:
+                    source = await self.store.get(record["sessionId"])
+                except KeyError:
+                    source = {}
+                if source.get("customerUid") == owner:
+                    await ensure_queued(self.store, source)
         latest = related[0]
         booked = next((r for r in related if r["kind"] == "booking"), selected) if selected["kind"] != "escalation" else selected
         identity = booked.get("ticketId") or booked["reference"]

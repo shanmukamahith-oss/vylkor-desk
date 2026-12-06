@@ -9,10 +9,21 @@ project="$VYLKOR_PROJECT"
 account="$VYLKOR_ACCOUNT"
 service=vylkor-desk
 repo=vylkor-desk
+receipt_queue=vylkor-fcr-receipts
 runtime="vylkor-runtime@${project}.iam.gserviceaccount.com"
 builder="vylkor-builder@${project}.iam.gserviceaccount.com"
-apis=(ces.googleapis.com dialogflow.googleapis.com run.googleapis.com cloudbuild.googleapis.com artifactregistry.googleapis.com firestore.googleapis.com aiplatform.googleapis.com secretmanager.googleapis.com calendar-json.googleapis.com gmail.googleapis.com sheets.googleapis.com drive.googleapis.com docs.googleapis.com slides.googleapis.com bigquery.googleapis.com geocoding-backend.googleapis.com)
+apis=(ces.googleapis.com dialogflow.googleapis.com run.googleapis.com cloudbuild.googleapis.com artifactregistry.googleapis.com firestore.googleapis.com aiplatform.googleapis.com secretmanager.googleapis.com calendar-json.googleapis.com gmail.googleapis.com sheets.googleapis.com drive.googleapis.com docs.googleapis.com slides.googleapis.com bigquery.googleapis.com geocoding-backend.googleapis.com cloudtasks.googleapis.com)
 cloud() { gcloud --quiet --account="$account" --project="$project" "$@"; }
+ensure_receipt_queue() {
+  local names action=create
+  names="$(cloud tasks queues list --location="$region" --format='value(name.basename())')"
+  if grep -Fxq "$receipt_queue" <<< "$names"; then action=update; fi
+  cloud tasks queues "$action" "$receipt_queue" --location="$region" \
+    --max-concurrent-dispatches=1 --max-dispatches-per-second=0.2 \
+    --max-attempts=12 --max-retry-duration=86400s --min-backoff=45s --max-backoff=3600s --max-doublings=7
+  cloud tasks queues add-iam-policy-binding "$receipt_queue" --location="$region" \
+    --member="serviceAccount:$runtime" --role=roles/cloudtasks.enqueuer --format=none
+}
 number="$(cloud projects describe "$project" --format='value(projectNumber)')"
 bucket="gs://vylkor-build-${number}-${region}${VYLKOR_STAGE_SUFFIX:-}"
 cat <<PLAN
@@ -21,6 +32,7 @@ APIs: ${apis[*]}
 Resources: Cloud Run $service (authenticated customer service, request billing, service/revision min 0 and max 2, 1 vCPU, 512Mi, concurrency 40, timeout 300s)
 Firestore Native Standard (default); sessions, registries, queue, device state, receipts and quota; Artifact Registry $repo with one-image retention
 One on-demand Cloud Build; temporary restricted source bucket $bucket and one source archive
+One on-demand Cloud Tasks queue ($receipt_queue) for first-contact receipt reconciliation, with one concurrent delivery
 Runtime and build service accounts with scoped IAM; Cloud Logging build output
 Vertex uses the Cloud Run service identity. Customer calls share a daily allowance.
 Workspace uses dedicated resources and pinned Secret Manager versions. The team inbox requires an authorized Google account.
@@ -28,8 +40,13 @@ Zero minimum compute instances. Stored images/data, builds, active requests and 
 PLAN
 case "${1:-plan}" in
   plan) exit 0 ;;
+  receipt-queue)
+    cloud iam service-accounts describe "$runtime" --format=none
+    cloud services enable cloudtasks.googleapis.com
+    ensure_receipt_queue
+    exit 0 ;;
   build|apply) ;;
-  *) echo "Use plan, build or apply." >&2; exit 2 ;;
+  *) echo "Use plan, build, apply, or receipt-queue." >&2; exit 2 ;;
 esac
 if [[ "$1" = apply ]]; then
   [[ -r .local/workspace-resources.json ]] || { echo "Complete infra/provision_workspace.py before deploying." >&2; exit 1; }
@@ -124,11 +141,12 @@ if [[ "$1" = build ]]; then
   echo "Ready image: $image"
   exit 0
 fi
+ensure_receipt_queue
 if [[ -z "${VYLKOR_US_HOTLINE:-}" ]] && grep -Fxq "$service" <<< "$services"; then
   VYLKOR_US_HOTLINE="$(cloud run services describe "$service" --region="$region" --format=json | python3 -c 'import json,sys; e=json.load(sys.stdin)["spec"]["template"]["spec"]["containers"][0].get("env",[]); print(next((v.get("value","") for v in e if v["name"]=="VYLKOR_US_HOTLINE"),""))')"
   export VYLKOR_US_HOTLINE
 fi
-python3 - "$tmpdir/env.json" "$project" "$region" "$number" "$account" <<'PYENV'
+python3 - "$tmpdir/env.json" "$project" "$region" "$number" "$account" "$receipt_queue" <<'PYENV'
 import json
 import os
 import re
@@ -142,7 +160,7 @@ if set(env) != allowed or not all(isinstance(v,str) and v for v in env.values())
     raise SystemExit("Incomplete or unexpected workspace resource manifest.")
 env.update({"VYLKOR_STORAGE":"firestore","VYLKOR_SUPERVISOR_ACCOUNT":sys.argv[5],"GOOGLE_CLOUD_PROJECT":sys.argv[2],"GOOGLE_CLOUD_LOCATION":sys.argv[3],
             "GOOGLE_GENAI_USE_VERTEXAI":"true","VYLKOR_CONNECTORS":"live",
-            "VYLKOR_CALLS_PER_DAY":"24",
+            "VYLKOR_CALLS_PER_DAY":"24","VYLKOR_FCR_TASK_QUEUE":sys.argv[6],
             "PUBLIC_BASE_URL":f"https://vylkor-desk-{sys.argv[4]}.{sys.argv[3]}.run.app",
             "GEMINI_LIVE_MODEL":os.getenv("GEMINI_LIVE_MODEL") or "gemini-3.8-live"})
 if hotline := os.environ.get("VYLKOR_US_HOTLINE"):

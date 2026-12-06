@@ -9,6 +9,7 @@ import os
 import re
 import secrets
 import time
+import unicodedata
 from datetime import UTC, datetime
 from typing import Any, cast
 
@@ -16,6 +17,10 @@ from fastapi import APIRouter, HTTPException, Request
 from google.cloud import firestore
 from google.cloud.firestore_v1.base_query import FieldFilter
 
+from vylkor_mcp.common import IST
+
+from .call_menu import TARGETS, forwarding_phone, selected_option
+from .text_intent import confirmed, visit_slot
 from .customer_auth import identity_from_connection, is_supervisor, mac, read
 from .service import Desk, DeskError, line, new_call_document
 from .storage import Doc, FirestoreStore, MemoryStore, Store, now
@@ -26,7 +31,67 @@ CODE = re.compile(r"\d{6}", re.ASCII)
 REDACT_CODE = re.compile(r"(?<!\d)(?:\d[ -]?){5}\d(?!\d)")
 CODE_CONTEXT = re.compile(r"code|digits|\bpin\b|verification|otp|कोड|குறியீடு|கோடு", re.I)
 MONEY_CONTEXT = re.compile(r"refund|rupees?|रुप|ரூபாய்|₹|Rs\.?\s*\d", re.I)
+KEYPAD = re.compile(r"<context>user pressed ([0-9*#]+) on keypad\.</context>", re.I)
 CALL_WINDOW = 2 * 3600
+
+
+# Match the entire utterance so "thanks, but my AC still leaks" stays on the line.
+CLOSING_PART = re.compile(
+    r"(?:thank(?:s| you)(?: (?:so|very) much)?(?: for (?:the |your )?(?:help|assistance|support|time))?"
+    r"|(?:i |we )?(?:really )?appreciate (?:it|(?:your |the )?(?:help|support))"
+    r"|that(?:'s| is|s) all(?: (?:i need|for (?:today|now)))?|nothing else(?: (?:today|thanks))?"
+    r"|i(?:'m| am) (?:all set|done)|no (?:more (?:questions|help)|thanks)|all (?:set|done)"
+    r"|good ?bye|bye(?: bye)?|have a (?:good|nice|wonderful) day|take care"
+    r"|(?:please )?(?:end (?:the|this|my) call|hang up|disconnect(?: (?:the|this) call)?)"
+    r"|dhanya[wv]a+d|shukriya|alvida|namaste ji bye|nandri|nanri|vanakkam bye"
+    r"|dhanyavadalu|dhanyavaadaalu|dhanyavaadagalu|nanni|ధన్యవాదాలు|ధన్యవాదములు|ಧನ್ಯವಾದಗಳು|നന്ദി|ধন্যবাদ"
+    r"|धन्यवाद|शुक्रिया|अलविदा|बस इतना ही|நன்றி|மிக்க நன்றி|அவ்வளவுதான்)"
+)
+COMPLAINT_REQUEST = re.compile(
+    r"\b(?:open|create|file|raise|log|register|lodge|record|submit|make)\b.{0,38}\b(?:ticket|complaint|case)\b"
+    r"|\b(?:ticket|complaint) (?:register|open|file|pannu|karo|kar do)\b|शिकायत.{0,18}दर्ज|புகார்.{0,18}பதிவு", re.I
+)
+DECLINE_COMPLAINT = re.compile(r"\b(?:not|no need|never|don['’]?t|do not|without|cancel)\b.{0,25}\b(?:open|creat|rais|fil|log|register|lodge|ticket|complaint)", re.I)
+COMPLAINT_INFORMATION = re.compile(r"\b(?:how|when|why|where|whether|what happens if|tell me (?:about|if))\b.{0,55}\b(?:open|create|raise|file|log|register|lodge|submit|ticket|complaint)\b", re.I)
+
+
+def finished_caller(utterance: str) -> bool:
+    words = unicodedata.normalize("NFKC", utterance).casefold().replace("’", "'")
+    words = " ".join("".join(c if c.isalnum() or c == "'" or unicodedata.category(c).startswith("M") else " "
+                             for c in words).split())
+    words = re.sub(r"^(?:okay |ok |alright |no (?=nothing else|thank))+", "", words)
+    match = CLOSING_PART.match(words)
+    while match:
+        words = words[match.end():].strip()
+        if not words:
+            return True
+        words = words.removeprefix("and ").strip()
+        match = CLOSING_PART.match(words)
+    return False
+
+
+def closing_words(utterance: str, state: Doc) -> str:
+    emailed = any(a.get("tool") == "send_receipt" and a.get("success") for a in state.get("actions", []))
+    if re.search(r"dhanyava+a?da+lu|[\u0c00-\u0c7f]", utterance, re.I):
+        return "విల్కర్ డెస్క్‌కు కాల్ చేసినందుకు ధన్యవాదాలు. మీ రోజు బాగుండాలి!"
+    if re.search(r"dhanyavaadagalu|[\u0c80-\u0cff]", utterance, re.I):
+        return "ವಿಲ್ಕರ್ ಡೆಸ್ಕ್‌ಗೆ ಕರೆ ಮಾಡಿದ್ದಕ್ಕಾಗಿ ಧನ್ಯವಾದಗಳು. ಶುಭ ದಿನ!"
+    if re.search(r"dhany|shukriya|alvida|[\u0900-\u097f]", utterance, re.I):
+        return "Vylkor Desk se sampark karne ke liye dhanyavaad. Aapka din shubh ho, alvida!"
+    if re.search(r"nandri|nanri|[\u0b80-\u0bff]", utterance, re.I):
+        return "Vylkor Desk-ai thodarbu kondadharku nandri. Ungal naal inidhaaga amaiyattum, vanakkam!"
+    receipt = " Your visit details are in your confirmation email." if emailed else ""
+    return "Thank you for contacting Vylkor Desk!" + receipt + " Have a wonderful day. Goodbye!"
+
+
+def phone_confirmation(case: Doc, transcript: list[Doc]) -> str:
+    sample = " ".join(str(t["text"]) for t in transcript[-6:] if t["speaker"] == "caller").casefold()
+    ref, team = case["reference"], case["route"]
+    if re.search(r"chahiye|mujhe|[\u0900-\u097f]", sample):
+        return f"Aapko hui pareshani ke liye maaf kijiye. Aapka case {ref} {team} ke paas hai. Kya main aur madad kar sakta hoon?"
+    if re.search(r"venum|enakku|[\u0b80-\u0bff]", sample):
+        return f"Ungalukku erpatta siramathukku mannikkavum. Ungal case {ref}, {team} kuzhuvidam ulladhu. Veru udhavi venduma?"
+    return f"I’m sorry for the trouble. Your case {ref} is with the {team}. Is there anything else I can help you with today?"
 
 
 def private_transcript(text: str, prompt: str = "") -> str:
@@ -190,14 +255,16 @@ class PhoneCall:
     async def lookup(self, verification_code: str) -> Doc:
         doc = await self.start()
         if doc.get("customerUid"):
-            return {"recognized": True, "verified": True}
+            return {"recognized": True, "verified": True, "firstName": str(doc["customerProfile"].get("name", "")).split(" ")[0]}
         profile = await find_profile(self.desk.store, self.ani)
         owner = str(profile.get("uid", ""))
         if not owner or not CODE.fullmatch(verification_code):
             return {
                 "recognized": bool(owner),
                 "verified": False,
-                "message": "For private service, call from your saved number and use the six-digit code from your signed-in portal.",
+                "message": ("Please enter the six-digit code from Verify phone call in your signed-in Vylkor portal." if owner else
+                            "Which email would you like to use for service? Sign in to the Vylkor portal with it, save this calling "
+                            "number and your service address, then request a six-digit code. I can help you troubleshoot while you do that."),
             }
         digest = mac("phone-code", owner + "|" + self.ani + "|" + verification_code)
 
@@ -238,8 +305,18 @@ class PhoneCall:
     async def caller_turn(self, utterance: str, previous_agent_reply: str) -> Doc:
         if not self.turn:
             raise DeskError("A platform turn index is required.", 422)
-        await self.start()
+        initial = await self.start()
         turn_key = "cx-" + self.turn
+        keyed = KEYPAD.fullmatch(utterance.strip())
+        if keyed:
+            utterance = keyed[1].removesuffix("#")
+        pair_code = ""
+        if CODE.fullmatch(utterance) and (keyed or CODE_CONTEXT.search(previous_agent_reply)):
+            pair_code = utterance
+        elif CODE_CONTEXT.search(utterance):
+            code = re.search(r"(?<!\d)([0-9]{6})(?!\d)", utterance)
+            if code and CODE_CONTEXT.search(utterance[max(0, code.start() - 65):code.start()]):
+                pair_code = code[1]
         utterance = private_transcript(utterance, previous_agent_reply)
         if not utterance:
             raise DeskError("A caller utterance is required.", 422)
@@ -255,8 +332,43 @@ class PhoneCall:
 
         if previous_agent_reply:
             await self.desk.store.update(self.sid, prior)
-        state = await self.desk.input_text(self.sid, utterance, turn_key)
-        return self.handoff_view(state)
+        # Google also wraps keypad sequences as text in model callbacks. Give only a single
+        # complete digit menu semantics; the six-digit account challenge stays independent.
+        digit = re.fullmatch(r"(?:<dtmf>|DTMF[: ]+)?([0-5])#?(?:</dtmf>)?", utterance, re.I)
+        selection = selected_option(digit[1] if digit else utterance,
+                                    offered=bool((initial.get("handoffOffer") or {}).get("active")))
+        if selection in TARGETS and self.ani:
+            await self.desk.store.update(self.sid, lambda doc: doc.update(_phoneCallback=self.ani))
+        if digit:
+            state = await self.desk.select_menu(self.sid, digit[1], turn_id=turn_key)
+        else:
+            state = await self.desk.input_text(self.sid, utterance, turn_key)
+        result = self.handoff_view(state)
+        if pair_code:
+            pairing = await self.lookup(pair_code)
+            result.update(pairing=True, verifiedAccount=pairing.get("verified", False),
+                          firstName=pairing.get("firstName", ""), pairingMessage=pairing.get("message", ""))
+        if selection and selection != "continue":
+            result["selectedOption"] = selection
+        result["offerHumanChoice"] = bool((state.get("handoffOffer") or {}).get("active"))
+        target = TARGETS.get(selection, "")
+        if target and (state.get("forwarding") or {}).get("target") == target:
+            def authorize_transfer(doc: Doc) -> None:
+                doc["_phoneForwardConsent"] = {"turn": self.turn, "target": target}
+            await self.desk.store.update(self.sid, authorize_transfer)
+            result["prepareTransfer"] = target
+        previous_case = initial.get("escalation") or {}
+        if (result.get("queue") and previous_case.get("route") == result["queue"]
+                and not any(t["id"] == turn_key for t in initial["transcript"])):
+            result.pop("confirmation", None)
+        local_now = datetime.now(IST)
+        result["serviceTimeIST"] = local_now.isoformat(timespec="minutes")
+        if slot := visit_slot(utterance, local_now.date()):
+            result["requestedSlotIST"] = slot
+        if finished_caller(utterance):
+            ended = await self.desk.end_voice(self.sid)
+            result.update(endRequested=True, farewell=closing_words(utterance, ended))
+        return result
 
     @staticmethod
     def handoff_view(state: Doc) -> Doc:
@@ -267,7 +379,8 @@ class PhoneCall:
                 reference=case.get("reference"),
                 queue=case.get("route"),
                 routing=case.get("routingStatus"),
-                confirmation=case.get("confirmation"),
+                confirmation=phone_confirmation(case, state["transcript"]),
+                supervisorAlertAccepted=case.get("alertAccepted"),
                 callerConnected=case.get("callerConnected", True),
             )
         if state["status"] == "supervisor":
@@ -275,6 +388,39 @@ class PhoneCall:
             if latest:
                 result.update(supervisorMessage=latest["text"], supervisorMessageId=latest["id"])
         return result
+
+    async def prepare_transfer(self) -> Doc:
+        """Finalize the service leg before asking GTP to bridge an explicit, recorded choice."""
+        doc = await self.desk.store.get(self.sid)
+        self.check_origin(doc)
+        consent = doc.get("_phoneForwardConsent") or {}
+        target = consent.get("target", "")
+        if (not self.turn or consent.get("turn") != self.turn or target not in TARGETS.values()
+                or (doc.get("forwarding") or {}).get("target") != target):
+            raise DeskError("Please choose the technical specialist or supervisor before transferring.", 409)
+        number = forwarding_phone(target)
+        # GTP ends the virtual-agent leg on transfer. Queue the case and read out the
+        # backup number before leaving that leg, as no failed-bridge callback is guaranteed.
+        forwarding = doc.get("forwarding") or {}
+        role = "Technical Specialist" if target == "specialist" else "Supervisor"
+        reference = str(forwarding.get("ticketId") or (doc.get("escalation") or {}).get("reference") or "")
+        ticket = " Your service reference is " + reference + "." if reference else ""
+        callback = bool(self.ani or (doc.get("customerProfile") or {}).get("phone"))
+        if callback:
+            await self.desk.note_transfer(self.sid, target, "callback_requested")
+        if not number:
+            return {"transferStatus": "callback_requested" if callback else "console_handoff", "confirmation":
+                    "The direct line is unavailable. Your handoff is in our service console." + ticket +
+                    (" We have your callback number." if callback else " You can stay on the line while we follow up.")}
+        await self.desk.note_transfer(self.sid, target, "transfer_requested")
+        await self.desk.end_voice(self.sid)
+        # Use words for each digit so phone TTS cannot read it as an amount.
+        digit_names = "zero one two three four five six seven eight nine".split()
+        direct = "plus " + " ".join(digit_names[int(d)] for d in number[1:])
+        message = ("I’m putting you through to our " + role + "." + ticket +
+                   " If we get disconnected, their direct number is " + direct + ".")
+        return {"transferStatus": "transfer_requested", "destination": number,
+                "target": target, "confirmation": message, "reference": reference}
 
     async def handoff(self) -> Doc:
         try:
@@ -308,8 +454,23 @@ class PhoneCall:
                 "reference": case["reference"],
                 "queue": case["route"],
                 "routing": case["routingStatus"],
-                "confirmation": case["confirmation"],
+                "confirmation": phone_confirmation(case, doc["transcript"]),
             }
+        current_turn = next(t for t in doc["transcript"] if t["id"] == "cx-" + self.turn and t["speaker"] == "caller")
+        if name == "prepare_service_visit":
+            # Ground relative dates in the customer's own words and the service timezone.
+            requested = visit_slot(current_turn["text"], datetime.now(IST).date())
+            if requested:
+                args = {**args, "slot": requested}
+        elif name == "book_service_visit" and confirmed(current_turn["text"]) and doc.get("_visitOffer"):
+            args = doc["_visitOffer"]["arguments"]
+        elif name == "create_ticket":
+            latest = current_turn["text"]
+            previous = next((t["text"] for t in reversed(doc["transcript"]) if t["speaker"] == "agent"), "")
+            explicit = COMPLAINT_REQUEST.search(latest) or (confirmed(latest) and "?" in previous and
+                                                            COMPLAINT_REQUEST.search(previous))
+            if not explicit or DECLINE_COMPLAINT.search(latest) or COMPLAINT_INFORMATION.search(latest):
+                raise DeskError("Ask whether the caller would like a complaint opened and wait for their agreement.", 422)
         result = await self.desk.invoke(self.sid, name, args, call_id="cx-" + self.turn + "-" + name)
         return {
             k: result[k]

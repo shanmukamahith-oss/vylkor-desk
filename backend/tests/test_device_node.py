@@ -180,3 +180,25 @@ async def test_typed_diagnosis_reads_publisher_ack_and_records_source(monkeypatc
     assert receipt["sensorReadings"] == {"ambientC": 24.3, "coilC": 12.4}
     assert store.proofs["telemetry"]["sourceMode"] == "LIVE CONNECTED TELEMETRY NODE"
     assert "24.3 °C" in (await store.get(sid))["transcript"][-1]["text"]
+
+
+@pytest.mark.asyncio
+async def test_reported_remote_fault_without_node_records_owned_check_and_never_resets(monkeypatch):
+    monkeypatch.setenv("VYLKOR_CONNECTORS", "live")
+    store = MemoryStore()
+    desk = Desk(store)
+    sid = (await desk.create(customer_profile={"uid": "customer-a"}))["id"]
+    await desk.message(sid, "You can help to fix my air conditioner.")
+    fault = "Cooling is not coming and the remote sensors are also not working."
+    await desk.message(sid, fault)
+    state = await store.get(sid)
+    result = state["actions"][-1]["payload"]["result"]
+    assert result["success"] and result["sourceMode"] == "firestore-diagnostic-record"
+    assert not result["liveReadingAvailable"] and "sensorReadings" not in result
+    assert "current sensor reading" in state["transcript"][-1]["text"]
+    assert "telemetry" not in store.proofs and "firestore" in store.proofs
+    row = store.resources["appliance_diagnostics", result["externalId"]]
+    assert (row["owner"], row["sessionId"]) == ("customer-a", sid)
+    assert (await diagnose_or_reset(store, state, {"operation":"diagnose","appliance":"AC"}, sid))["checkedAt"] == row["checkedAt"]
+    await desk.message(sid, "Please restart my AC.")
+    assert "offline" in (await store.get(sid))["actions"][-1]["payload"]["result"]["error"]

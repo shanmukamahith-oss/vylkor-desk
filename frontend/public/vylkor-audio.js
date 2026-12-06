@@ -67,6 +67,7 @@ class CutoffMeter extends AudioWorkletProcessor {
     super()
     this.lastAudible = -Infinity
     this.probe = null
+    this.renderReady = false
     this.port.onmessage = ({data}) => {
       if (Number.isFinite(data?.onset) && Number.isFinite(data?.cut)) {
         this.probe = {...data, recent: this.lastAudible >= data.onset - .12}
@@ -76,6 +77,10 @@ class CutoffMeter extends AudioWorkletProcessor {
   process(inputs, outputs) {
     const input = inputs[0][0], output = outputs[0][0]
     if (!output) return true
+    if (!this.renderReady) {
+      this.renderReady = true
+      this.port.postMessage({renderReady: true})
+    }
     if (input) output.set(input)
     for (let i = 0; i < output.length; i++) {
       if (Math.abs(output[i]) > .0005) {

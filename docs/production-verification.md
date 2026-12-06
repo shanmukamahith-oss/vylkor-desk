@@ -1,6 +1,6 @@
 # Vylkor Desk customer-service verification
 
-## December 6 telephone and ticketing integrations
+## Earlier December 6 telephone and ticketing release (00015)
 
 **24/7 Google-Hosted US Voice Hotline** · [+1 (218) 270-9087](tel:+12182709087). Google CX Agent Studio issued this US Standard PSTN number for **Vylkor Desk Phone** on **Vylkor Desk Telephony Agent** in the `us` multi-region. The console confirmed deployment `04086a37-27ab-4e38-a756-be1c35c43f2a` on version **Vylkor telephone service a6a541a5ea** (`vylkor-a6a541a5ea`), with DTMF input and caller interruptions enabled. The regional Dialogflow API returned the number as **ACTIVE** and linked it to the deployed conversation profile. On December 6 at 17:33 IST, a labeled AC troubleshooting turn targeted this exact deployment through Google CES `runSession`. It returned HTTP 200, a completed turn, a successful `record_call_turn` receipt and 1,079,040 bytes of non-silent PCM. The response advised checking Cool mode, the set temperature and the air filters. An explicit disconnect closed the same session. The Studio WebRTC widget stayed on “Connecting” during two attempts. Physical handset audio, keypad tones and spoken interruptions still need an end-to-end check. [Google Telephony Platform guide](https://docs.cloud.google.com/gemini-enterprise-cx/cx-agent-studio/deploy/google-telephony-platform)
 

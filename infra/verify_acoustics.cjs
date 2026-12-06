@@ -38,15 +38,15 @@ async function setup(page, language) {
       }
       return startSource.apply(this,args)
     }
-    q.insideMenu = () => {
+    q.insideOpening = () => {
       const now = q.context.currentTime
-      const first = q.playout.find(f=>f.generation===2)
+      const first = q.playout.find(f=>f.generation===1)
       if (!first || now-first.at < .30) return false
-      // Require already scheduled menu speech spanning the upcoming virtual mic
-      // latency; a queued menu notification at the end of a greeting is insufficient.
+      // Require already scheduled opening speech spanning the upcoming virtual mic
+      // latency; a queued audio notification is insufficient.
       let active = 0, quiet = 0
       for (let dt=0; dt<=.6; dt+=.02) {
-        const t=now+dt, f=q.playout.findLast(x=>x.generation===2 && x.at<=t && x.end>t)
+        const t=now+dt, f=q.playout.findLast(x=>x.generation===1 && x.at<=t && x.end>t)
         if (!f) return false
         const a=f.pcm.getChannelData(0), i=Math.floor((t-f.at)*24000)
         let energy=0
@@ -148,18 +148,18 @@ async function trial(browser, language) {
     await setup(page,language)
     await page.bringToFront()
     await start.click()
-    // Verify a real recently rendered opening and interrupt DURING the following service menu.
+    // Verify a real recently rendered opening and interrupt DURING its actual playout.
     await page.waitForFunction(() => {
       const q=window.acousticQA
-      return q.assistantStarts>=2 && q.insideMenu() && q.ends.some(t=>/welcome to Vylkor/i.test(t)) &&
+      return q.assistantStarts>=1 && q.insideOpening() && q.ends.some(t=>/welcome to Vylkor/i.test(t)) &&
         q.rendered.length && q.context.currentTime - q.rendered.at(-1).t < .035
     },undefined,{timeout:45000})
     await page.evaluate(c => {
       const q=window.acousticQA
       if (q.interrupts) throw new Error('False interruption from the ambient track before speech')
       if (q.context.currentTime - q.rendered.at(-1).t > .09) throw new Error('No active assistant audio at interruption')
-      q.menuProof = q.insideMenu()
-      if (!q.menuProof) throw new Error('Sustained menu speech ended before injection')
+      q.openingProof = q.insideOpening()
+      if (!q.openingProof) throw new Error('Sustained opening speech ended before injection')
       q.say(c.speechOnsetSec,c.speechEndSec)
     },conditions[language])
     await page.waitForFunction(() => {
@@ -175,7 +175,7 @@ async function trial(browser, language) {
       const i=texts.findLastIndex(l=>l.speaker==='caller')
       const release=q?.controls.find(e=>e.type==='audio_start' && e.t>=q.speechEnd)
       const firstAudio=q?.controls.find(e=>e.type==='model_audio_latency' && e.turn>0 && e.t>=q.speechEnd)
-      return {sustainedMenuVerified:!!q?.menuProof, sessionId:q?.sessionId, voice:q?.controls.find(e=>e.type==='ready')?.voice,
+      return {sustainedOpeningVerified:!!q?.openingProof, sessionId:q?.sessionId, voice:q?.controls.find(e=>e.type==='ready')?.voice,
         caller:texts[i]?.text, reply:i>=0?texts.slice(i+1).find(l=>l.speaker==='agent')?.text:null,
         fixtureOnsetToCutoffMs:Number.isFinite(q?.silencedAt) ? Math.round((q.silencedAt-q.speechStart)*1000) : null,
         applicationCutoffMs:q?.measuredCutoffs, interruptions:q?.interrupts || 0, micFrames:q?.callerPCM,
@@ -199,7 +199,7 @@ async function trial(browser, language) {
   const repairResponse=/(पावर|लाई?ट|एरर|डिस्प्ले|कोड|கோட|லைட்|டிஸ்ப|பவர்|கூல்|குளி|power|mode|airflow|filter|display|error|light)/iu
   const localLanguage=language==='hinglish'?/[\u0900-\u097f]|\b(hai|kya|raha|aap)\b/iu:/[\u0b80-\u0bff]|\b(irukka|enna|kaatru|unga)\b/iu
   report.intent = {appliance:asset.test(heard),cooling:fault.test(heard),tomorrow:timeRequest.test(heard),ten:atTen.test(heard),repairReply:repairResponse.test(said),languageMatched:localLanguage.test(said)}
-  report.passed=!report.failure && report.voice==='Kore' && report.replyNative && report.sustainedMenuVerified && report.audibleBeforeInterruption &&
+  report.passed=!report.failure && report.voice==='Kore' && report.replyNative && report.sustainedOpeningVerified && report.audibleBeforeInterruption &&
     report.interruptions===1 && report.applicationCutoffMs.length===1 && Number.isFinite(report.fixtureOnsetToCutoffMs) &&
     report.firstRenderedReplyMs>0 && Number.isFinite(report.modelFirstAudioMs) && report.modelFirstAudioMs>=0 && Object.values(report.intent).every(Boolean) &&
     (report.tools||[]).every(t=>['prepare_service_visit','search_sop','get_ticket_status'].includes(t))

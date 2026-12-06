@@ -4,6 +4,7 @@ import {
   Check,
   Headphones,
   Inbox,
+  PhoneCall,
   RefreshCw,
   Send,
   Volume2,
@@ -163,7 +164,8 @@ export default function Supervisor({ initialRef }: { initialRef: string }) {
       });
     return () => ctl.abort();
   }, [selected, stamp, cycle]);
-  const incoming = rows.find((r) => r.status === "waiting");
+  const incoming = rows.find((r) => r.ref === selected && r.status === "waiting")
+    ?? rows.find((r) => r.status === "waiting");
   useEffect(() => {
     const ctx = audio.current;
     if (
@@ -333,6 +335,11 @@ export default function Supervisor({ initialRef }: { initialRef: string }) {
               </div>
               <p>{detail.item.ref}</p>
               <p>{detail.item.summary}</p>
+              {detail.item.callbackPhone && /^\+[1-9]\d{7,14}$/.test(detail.item.callbackPhone) && (
+                <a className="neutral-btn" href={"tel:" + detail.item.callbackPhone}>
+                  <PhoneCall size={16} /> Return customer call
+                </a>
+              )}
               {detail.item.risks?.map((risk, i) => (
                 <p key={i} className="note">
                   {risk.detail}

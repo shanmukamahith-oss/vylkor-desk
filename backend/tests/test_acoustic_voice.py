@@ -43,6 +43,7 @@ async def test_no_appliance_in_tamil_requests_a_spoken_clarification():
     snapshot = {"status": "active", "transcript": [{"speaker": "caller", "text": bridge.caller}]}
     bridge.input_snapshot = snapshot
     service.get.return_value = snapshot
+    service.input_text.return_value = snapshot
     await bridge.finalize_input(1, bridge.input_version, settled=True)
     assert bridge.safe_question == "எந்த மெஷின்ல பிரச்சனை?"
     assert bridge.pending_visit == bridge.caller

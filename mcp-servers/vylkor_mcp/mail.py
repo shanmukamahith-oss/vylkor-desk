@@ -1,5 +1,7 @@
 """Customer-confirmed, identity-bound booking communications."""
 import base64
+import os
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from email.headerregistry import Address
 from email.message import EmailMessage
@@ -59,22 +61,119 @@ def calendar_file(ref: str, start: datetime, end: datetime, title: str, location
     return b"\r\n".join(folded) + b"\r\n"
 
 
-def booking_message(session: str, args: JSON, context: JSON, *, specialist: bool) -> EmailMessage:
-    import os
-    profile = context.get("customerProfile") or {}
-    if not profile.get("uid") or profile["uid"] != context.get("customerUid") or not all(profile.get(k) for k in ("name", "email", "phone", "address")):
+@dataclass(frozen=True, repr=False)
+class ZendeskThread:
+    tenant: str
+    number: str
+    encoded_id: str
+
+
+def customer_profile(context: JSON) -> JSON:
+    profile: JSON = context.get("customerProfile") or {}
+    if not context.get("customerUid") or profile.get("uid") != context["customerUid"] or not profile.get("email"):
+        raise ToolError("Verify your customer profile before sending a service confirmation.")
+    return profile
+
+
+def action_proofs(context: JSON) -> dict[str, JSON]:
+    return {a["tool"]: a["payload"]["result"] for a in context.get("actions", []) if a.get("success")}
+
+
+def customer_details(profile: JSON) -> list[tuple[str, str]]:
+    return [("Customer", profile["name"]), ("Email", profile["email"]),
+            ("Mobile", profile.get("phone") or "Not provided"),
+            ("Service address", service_address(profile) or "Not provided")]
+
+
+def workspace_links(document: str, ledger: str) -> list[tuple[str, str]]:
+    links = [("Service summary", document)] if document else []
+    return links + [
+        ("Service ledger", ledger or f"https://docs.google.com/spreadsheets/d/{required_id('GOOGLE_SHEET_ID')}/edit"),
+        ("Service proof folder", "https://drive.google.com/drive/folders/" + required_id("GOOGLE_PROOF_FOLDER_ID")),
+        ("Weekly operations", f"https://docs.google.com/presentation/d/{required_id('GOOGLE_SLIDES_ID')}/edit"),
+    ]
+
+
+def message_headers(message: EmailMessage, recipient: str, subject: str, message_id: str,
+                    thread: ZendeskThread | None = None) -> None:
+    message["From"] = Address("Vylkor Desk", addr_spec=OPERATIONS_CC)
+    message["To"] = mailbox(recipient)
+    copies = [OPERATIONS_CC]
+    if thread:
+        copies.append(f"support@{thread.tenant}.zendesk.com")
+        subject += f" [#ZD-{thread.number}] (Request #{thread.number})"
+        message["X-Vylkor-Zendesk-Ticket"] = f"ZD-{thread.number}"
+        # Zendesk suspends inbound mail whose Reply-To is one of its own support addresses.
+        # The bracketed provider marker in both bodies associates the support CC with this ticket.
+        message["Reply-To"] = mailbox(OPERATIONS_CC)
+    seen = set() if thread else {recipient.casefold()}
+    cc = []
+    for address in copies:
+        if address.casefold() not in seen:
+            cc.append(mailbox(address))
+            seen.add(address.casefold())
+    if cc:
+        message["Cc"] = cc
+    message["Subject"] = subject
+    message["Message-ID"] = f"<{message_id}@vylkor-desk.invalid>"
+
+
+def format_receipt(message: EmailMessage, intro: str, rows: list[tuple[str, str]], links: list[tuple[str, str]],
+                   thread: ZendeskThread | None, primary: tuple[str, str] | None = None) -> str:
+    if thread:
+        ticket_address = f"support+id{thread.encoded_id}@{thread.tenant}.zendesk.com"
+        links = [*links, ("Email this ticket", "mailto:" + ticket_address)]
+    text = "\n\n".join([intro, "\n".join(f"{k}: {v}" for k, v in rows),
+                        "\n".join(f"{label}: {url}" for label, url in links)])
+    marker = f"[{thread.encoded_id}]" if thread else ""
+    message.set_content(text + ("\n\nZendesk thread " + marker if marker else ""))
+    table = "".join(f'<tr><th align="left" style="padding:7px 12px 7px 0">{escape(k)}</th><td>{escape(str(v))}</td></tr>'
+                    for k, v in rows)
+    link_html = "".join(f'<p><a style="color:#075e60" href="{escape(url, quote=True)}">{escape(label)}</a></p>'
+                        for label, url in links)
+    button = (f'<p><a style="background:#075e60;color:white;padding:12px 16px;border-radius:5px;'
+              f'display:inline-block" href="{escape(primary[1], quote=True)}">{escape(primary[0])}</a></p>') if primary else ""
+    footer = f"<small>Zendesk thread {escape(marker)}</small>" if marker else ""
+    message.add_alternative('<html><body style="font:16px/1.5 Arial,sans-serif;color:#182a30;max-width:640px;margin:auto;padding:20px">'
+                            f'<h1 style="color:#075e60">Vylkor Desk</h1><p>{escape(intro)}</p><table>{table}</table>'
+                            f'{button}{link_html}{footer}</body></html>', subtype="html")
+    return text
+
+
+def conversation_details(context: JSON) -> list[tuple[str, str]]:
+    menu = context.get("serviceMenu") or {}
+    rows = [("Service menu", f"{menu['option']} · {menu['label']}" if menu else "Natural conversation")]
+    notes = []
+    for action in context.get("actions", []):
+        args = (action.get("payload") or {}).get("arguments") or {}
+        if action.get("tool") == "record_first_contact_fix" and context.get("_fixed"):
+            notes.append(str(args.get("resolution") or "Customer confirmed the issue was resolved."))
+        if action.get("success") and action["tool"] in {"check_appliance_sensors", "diagnose_or_reset_appliance"}:
+            notes.append("The service desk completed " + str(args.get("operation") or "a sensor check") +
+                         " for " + str(args.get("appliance") or "the appliance") + ".")
+    if context.get("_fixed") and not notes:
+        notes.append("Customer confirmed a first-contact fix.")
+    if notes:
+        rows.append(("Troubleshooting", " ".join(notes)[:1800]))
+    return rows
+
+
+def booking_message(session: str, args: JSON, context: JSON, *, specialist: bool,
+                    thread: ZendeskThread | None = None) -> EmailMessage:
+    from .zendesk import enabled
+    profile = customer_profile(context)
+    if not all(profile.get(k) for k in ("name", "email", "phone", "address")):
         raise ToolError("The signed-in customer must complete their contact and service profile.")
-    proofs = {a["tool"]: a["payload"]["result"] for a in context.get("actions", []) if a.get("success")}
-    booking = proofs.get("book_dispatch") or {}
-    doc = proofs.get("create_service_document") or {}
-    ledger = proofs.get("append_ledger") or {}
-    ticket = args["ticketId"]
-    ref = public_ref(session)
+    proofs = action_proofs(context)
+    booking, doc = proofs.get("book_dispatch", {}), proofs.get("create_service_document", {})
+    ticket, ref = args["ticketId"], public_ref(session)
     if booking.get("ticketId") != ticket or booking.get("slot") != args["slot"] or not booking.get("htmlLink") or not doc.get("url"):
         raise ToolError("Verified calendar and service document links are required before sending.")
     policy = (doc.get("policySource") or {}).get("url")
     if specialist and not policy:
         raise ToolError("The specialist dispatch requires a verified service policy link.")
+    if not specialist and enabled() and thread is None:
+        raise ToolError("The visit was booked. Its customer email awaits verified Zendesk threading.")
     info: JSON = next((a["payload"]["arguments"] for a in context["actions"] if a["tool"] == "create_ticket"), {})
     appliance, issue = info.get("appliance", "Appliance"), info.get("issue", "A specialist inspection was requested.")
     start = slot_time(args["slot"])
@@ -85,17 +184,20 @@ def booking_message(session: str, args: JSON, context: JSON, *, specialist: bool
     description = f"{appliance} service visit. Ticket {ticket}. Service reference {ref}."
     calendar = "https://calendar.google.com/calendar/render?" + urlencode({
         "action": "TEMPLATE", "text": title, "dates": start.strftime("%Y%m%dT%H%M%S")+"/"+end.strftime("%Y%m%dT%H%M%S"),
-        "ctz":"Asia/Kolkata", "details":description, "location":address})
-    rows = [("Customer", profile["name"]), ("Mobile", profile["phone"]), ("Service address", address),
-            ("Appliance", appliance), ("Reported issue and triage", issue), ("Visit type", "On-site technical specialist"),
-            ("Ticket", ticket), ("Service reference", ref), ("Scheduled visit", date_label)]
-    links = [("Navigate to the service address", maps_link(profile)), ("Service summary", doc["url"]),
-             ("Google Calendar event", booking["htmlLink"]), ("Appointment verification", configured("PUBLIC_BASE_URL").rstrip("/")+"/visits/"+ref)]
+        "ctz": "Asia/Kolkata", "details": description, "location": address})
+    rows = customer_details(profile) + conversation_details(context) + [("Appliance", appliance), ("Reported issue and triage", issue),
+            ("Visit type", "On-site technical specialist"), ("Firestore ticket", ticket),
+            ("Service reference", ref), ("Scheduled visit", date_label)]
+    links = [("Navigate to the service address", maps_link(profile)), ("Google Calendar event", booking["htmlLink"]),
+             ("Appointment verification", configured("PUBLIC_BASE_URL").rstrip("/")+"/visits/"+ref)]
+    links.extend(workspace_links(doc["url"], proofs.get("append_ledger", {}).get("url", "")))
     zd = proofs.get("sync_zendesk_booking")
     if zd:
-        number = zd["zendeskTicketId"]
-        rows.append(("Zendesk ticket", "#ZD-" + str(number)))
-        links.append(("Open Zendesk ticket #ZD-" + str(number), zd["url"] if specialist else zd["customerUrl"]))
+        number = str(zd["zendeskTicketId"])
+        if thread and (thread.number != number or thread.tenant != zd["zendeskTenant"]):
+            raise ToolError("The email thread and the verified booking ticket differ.")
+        rows.append(("Zendesk ticket", "#ZD-" + number))
+        links.append(("Open Zendesk ticket #ZD-" + number, zd["url"] if specialist else zd["customerUrl"]))
     elif any(a["tool"] == "sync_zendesk_booking" for a in context.get("actions", [])):
         rows.append(("Zendesk ticket", "Pending verification"))
     mirror = proofs.get("publish_visit_reference") or {}
@@ -103,36 +205,110 @@ def booking_message(session: str, args: JSON, context: JSON, *, specialist: bool
         links.append(("Public Calendar event", mirror["url"]))
     else:
         rows.append(("Public Calendar link", "Pending verification. Your specialist appointment is confirmed."))
+    links.append(("Add to Google Calendar", calendar))
     if specialist:
         links.append(("Service procedure", policy))
-    else:
-        sheet = ledger.get("url") or f"https://docs.google.com/spreadsheets/d/{required_id('GOOGLE_SHEET_ID')}/edit"
-        links.extend([("Add to Google Calendar", calendar), ("Service ledger", sheet),
-                      ("Service proof folder", "https://drive.google.com/drive/folders/" + required_id("GOOGLE_PROOF_FOLDER_ID")),
-                      ("Weekly operations", f"https://docs.google.com/presentation/d/{required_id('GOOGLE_SLIDES_ID')}/edit")])
     msg = EmailMessage()
-    msg["To"] = mailbox(os.getenv("GOOGLE_DISPATCH_TO") or OPERATIONS_CC) if specialist else mailbox(profile["email"])
-    msg["Cc"] = mailbox(OPERATIONS_CC)
-    msg["Subject"] = (f"[VYLKOR DISPATCH] {appliance} specialist visit" if specialist else "Your Vylkor Desk service visit is confirmed") + f" · {ticket}"
-    msg["Message-ID"] = f"<{fingerprint(session, 'dispatch-mail' if specialist else 'customer-mail')}@vylkor-desk>"
-    intro = "A technical specialist visit is ready for dispatch." if specialist else f"Hello {profile['name']}, your technical specialist visit is confirmed."
-    msg.set_content(intro+"\n\n"+"\n".join(f"{k}: {v}" for k,v in rows)+"\n\n"+"\n".join(f"{label}: {url}" for label,url in links))
-    table = "".join(f'<tr><th align="left" style="padding:7px 12px 7px 0">{escape(k)}</th><td>{escape(str(v))}</td></tr>' for k,v in rows)
-    link_html = "".join(f'<p><a style="color:#075e60" href="{escape(str(u),quote=True)}">{escape(k)}</a></p>' for k,u in links)
-    primary_link = "tel:"+profile["phone"] if specialist else calendar
-    primary_label = "Call customer" if specialist else "Add to Google Calendar"
-    msg.add_alternative('<html><body style="font:16px/1.5 Arial,sans-serif;color:#182a30;max-width:640px;margin:auto;padding:20px">'
-        '<h1 style="color:#075e60">Vylkor Desk</h1><p>'+escape(intro)+'</p><table>'+table+'</table><p><a style="background:#075e60;color:white;'
-        'padding:12px 16px;border-radius:5px;display:inline-block" href="'+escape(primary_link,quote=True)+'">'+primary_label+'</a></p>'+link_html+'</body></html>',subtype="html")
-    if not specialist:
-        msg.add_attachment(calendar_file(ref,start,end,title,address,description), maintype="text",subtype="calendar",filename=ref+".ics")
+    recipient = (os.getenv("GOOGLE_DISPATCH_TO") or OPERATIONS_CC) if specialist else profile["email"]
+    subject = f"[VYLKOR DISPATCH] {appliance} specialist visit" if specialist else "Your Vylkor Desk service visit is confirmed"
+    # Staff dispatch is a separate private notification. Never thread its internal links into a customer ticket.
+    message_headers(msg, recipient, subject + f" · {ticket}", fingerprint(session, "dispatch-mail" if specialist else "customer-mail"), thread)
+    intro = ("A technical specialist visit is ready for dispatch." if specialist else
+             f"Hello {profile['name']}, I’m sorry your {appliance} has been giving you trouble. "
+             "Your technical specialist visit is confirmed. Here are the details we recorded.")
+    primary = ("Call customer", "tel:" + profile["phone"]) if specialist else ("Add to Google Calendar", calendar)
+    text = format_receipt(msg, intro, rows, links, thread, primary)
+    msg.add_attachment(calendar_file(ref, start, end, title, address, description), maintype="text", subtype="calendar", filename=ref+".ics")
+    msg.add_attachment(text, subtype="plain", charset="utf-8", filename=ticket+"-service-summary.txt")
     return msg
 
 
+async def send_message(gateway: Gateway, message: EmailMessage) -> JSON:
+    result = await gateway.workspace("POST", "https://gmail.googleapis.com/gmail/v1/users/me/messages/send",
+                                     body={"raw": base64.urlsafe_b64encode(message.as_bytes()).decode("ascii")})
+    mid = resource_id(result, "id")
+    return {"messageId": mid, "delivery": "accepted-by-gmail", "proofAccess": "owner",
+            "url": "https://mail.google.com/mail/u/0/#all/"+quote(str(result.get("threadId") or mid), safe="")}
+
+
 async def send_booking_mail(gateway: Gateway, session: str, args: JSON, context: JSON, *, specialist: bool) -> JSON:
-    msg = booking_message(session,args,context,specialist=specialist)
-    result = await gateway.workspace("POST","https://gmail.googleapis.com/gmail/v1/users/me/messages/send",
-                                     body={"raw":base64.urlsafe_b64encode(msg.as_bytes()).decode("ascii")})
-    mid = resource_id(result,"id")
-    return {"messageId":mid, "ticketId":args["ticketId"], "slot":args["slot"], "delivery":"accepted-by-gmail",
-            "proofAccess":"owner","url":"https://mail.google.com/mail/u/0/#all/"+quote(str(result.get("threadId") or mid),safe="")}
+    from .zendesk import Zendesk, enabled
+    profile = customer_profile(context)
+    thread = None
+    if not specialist and enabled():
+        receipt = action_proofs(context).get("sync_zendesk_booking") or {}
+        thread = await Zendesk(gateway.client).mail_thread(receipt, profile["email"], args["ticketId"])
+    msg = booking_message(session, args, context, specialist=specialist, thread=thread)
+    return {**await send_message(gateway, msg), "ticketId": args["ticketId"], "slot": args["slot"]}
+
+
+async def send_complaint_mail(gateway: Gateway, session: str, context: JSON, ticket_id: str, zd: JSON, args: JSON) -> JSON:
+    from .zendesk import Zendesk, enabled
+    profile = customer_profile(context)
+    thread = await Zendesk(gateway.client).mail_thread(zd, profile["email"], ticket_id) if enabled() else None
+    proofs = action_proofs(context)
+    rows = customer_details(profile) + conversation_details(context) + [("Firestore ticket", ticket_id), ("Appliance", args["appliance"]),
+            ("Reported issue", args["issue"]), ("Specialist visit", "No appointment scheduled")]
+    document = args.get("documentUrl") or proofs.get("create_service_document", {}).get("url", "")
+    ledger = args.get("ledgerUrl") or proofs.get("append_ledger", {}).get("url", "")
+    links = [("Service address on Google Maps", maps_link(profile)), *workspace_links(document, ledger)]
+    if thread:
+        rows.append(("Zendesk ticket", "#ZD-" + thread.number))
+        links.append(("Open Zendesk ticket #ZD-" + thread.number, zd["customerUrl"]))
+    msg = EmailMessage()
+    message_headers(msg, profile["email"], "We received your service complaint · " + ticket_id,
+                    fingerprint(session, "complaint-mail"), thread)
+    intro = (f"Hello {profile['name']}, I’m sorry you’re having trouble with your {args['appliance']}. "
+             "We’ve recorded your complaint. You can follow its progress using the ticket reference below.")
+    text = format_receipt(msg, intro, rows, links, thread)
+    msg.add_attachment(text, subtype="plain", charset="utf-8", filename=ticket_id+"-service-summary.txt")
+    return {**await send_message(gateway, msg), "ticketId": ticket_id}
+
+
+async def send_customer_escalation(gateway: Gateway, session: str, case: JSON, context: JSON) -> JSON:
+    from .zendesk import Zendesk
+    profile = customer_profile(context)
+    proof: JSON = next((d.get("data", {}) for d in case["dispatches"] if d["name"] == "zendesk"
+                  and d.get("reason") == case["reason"] and d.get("data", {}).get("zendeskTicketId")), {})
+    if not proof.get("routingVerified"):
+        raise ToolError("The customer handoff email awaits verified Zendesk ticket and queue details.")
+    thread = await Zendesk(gateway.client).mail_thread(proof, profile["email"], proof["zendeskExternalId"])
+    outputs = {d["name"]: d.get("data") or {} for d in case["dispatches"] if d.get("success") and d.get("reason") == case["reason"]}
+    closing = case["reason"] == "SERVICE_COMPLETE"
+    rows = customer_details(profile) + conversation_details(context) + [
+        ("Service reference" if closing else "Handoff reference", case["reference"]),
+        ("Service team", case["route"]), ("Zendesk ticket", "#ZD-" + thread.number)]
+    tid = outputs.get("ticket", {}).get("ticketId") or (proof["zendeskExternalId"] if proof["zendeskExternalId"].startswith("VKT-") else "")
+    if tid:
+        rows.append(("Firestore ticket", tid))
+    forward = context.get("forwarding") or {}
+    if forward and forward.get("queue") == case["route"]:
+        rows.append(("Forwarding requested", forward.get("target", "").title()))
+    if not closing and (phone := context.get("_routePhone") or context.get("_forwardPhone")):
+        rows.append(("Direct phone for " + case["route"], phone))
+    rows.append(("Outcome", case.get("outcome") or "Handoff requested; the assigned team has your case."))
+    links = [("Open Zendesk ticket #ZD-" + thread.number, proof["customerUrl"])]
+    if profile.get("location") or profile.get("address"):
+        links.append(("Service address on Google Maps", maps_link(profile)))
+    links += workspace_links(outputs.get("document", {}).get("url", ""), outputs.get("ledger", {}).get("url", ""))
+    booking = action_proofs(context)
+    if calendar := booking.get("publish_visit_reference", {}).get("url") or booking.get("book_dispatch", {}).get("htmlLink"):
+        links.append(("Calendar event", calendar))
+    msg = EmailMessage()
+    subject = "Your Vylkor Desk service summary" if closing else "Your Vylkor Desk handoff confirmation"
+    message_headers(msg, profile["email"], subject + " · " + case["reference"],
+                    fingerprint(session, "service-final", {"reason": case["reason"]}), thread)
+    if not closing:
+        msg["Importance"] = "high"
+        msg["X-Priority"] = "1"
+    intro = (f"Hello {profile['name']}, thank you for calling Vylkor Desk. Here is your service summary."
+             if closing else f"Hello {profile['name']}, I’m sorry for the trouble. Your case has been routed to our {case['route']}.")
+    text = format_receipt(msg, intro, rows, links, thread)
+    msg.add_attachment(text, subtype="plain", charset="utf-8", filename=case["reference"]+"-service-summary.txt")
+    if visit := booking.get("book_dispatch"):
+        if visit.get("slot"):
+            start = slot_time(visit["slot"])
+            msg.add_attachment(calendar_file(public_ref(session), start, start + timedelta(hours=1), "Vylkor Desk specialist visit",
+                                             service_address(profile), "Confirmed visit · " + visit.get("ticketId", "")),
+                               maintype="text", subtype="calendar", filename=public_ref(session)+".ics")
+    return {**await send_message(gateway, msg), "priority": "normal" if closing else "high", "zendeskTicketId": thread.number}

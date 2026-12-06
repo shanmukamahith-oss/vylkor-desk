@@ -12,12 +12,15 @@ KEY = "local-integration-" + secrets.token_hex(20)
 TOOLS = {
     "lookup_caller_profile",
     "record_call_turn",
+    "create_ticket",
     "get_ticket_status",
     "get_phone_handoff",
     "diagnose_or_reset_appliance",
     "book_technician_visit",
     "escalate_to_supervisor",
     "end_phone_call",
+    "prepare_phone_transfer",
+    "record_first_contact_fix",
 }
 
 
@@ -167,3 +170,101 @@ async def test_voice_and_phone_transcript_policy_agree(utterance, expected_queue
     phone_turn = await telephone.caller_turn(utterance, "")
     assert (web_turn["escalation"] or {}).get("route") == phone_turn.get("queue") == expected_queue
     assert web_turn["status"] == phone_turn["status"]
+
+
+@pytest.mark.parametrize("words,expected", [
+    ("Thank you for the help, I appreciate it, bye.", True),
+    ("No, nothing else, thanks.", True), ("That’s all for today.", True),
+    ("Dhanyavaad!", True), ("நன்றி!", True), ("धन्यवाद", True),
+    ("Thanks, but the AC is still leaking.", False), ("Thanks! Where can I find the ticket?", False),
+    ("Could you say goodbye to the technician for me?", False), ("Goodbye for now, but first check my ticket", False),
+])
+def test_finished_caller_keeps_the_full_followup(words, expected):
+    from backend.phone import finished_caller
+    assert finished_caller(words) is expected
+
+
+async def test_phone_uses_requested_relative_date_and_confirmed_offer(monkeypatch):
+    from datetime import datetime, timedelta
+    from vylkor_mcp.common import IST
+    from backend.phone import PhoneCall
+    from backend.service import Desk, DeskError
+
+    desk = Desk(MemoryStore())
+    call = PhoneCall(desk, "dated-offer", "+12025550144", "1")
+    result = await call.caller_turn("I need a technician tomorrow at 3 PM for my AC.", "")
+    assert datetime.fromisoformat(result["serviceTimeIST"]).date() == datetime.now(IST).date()
+    slot = datetime.fromisoformat(result["requestedSlotIST"])
+    assert slot.date() == datetime.now(IST).date() + timedelta(days=1) and slot.hour == 15
+    old_args = {"appliance": "AC", "issue": "Warm air", "slot": "2002-01-02T15:00:00+05:30"}
+    with pytest.raises(DeskError, match="Verify"):
+        await call.action("prepare_service_visit", old_args)
+    await desk.store.update(call.sid, lambda doc: doc.update(customerUid="test-member"))
+    invocations = []
+
+    async def invoke(sid, name, args, *, call_id):
+        invocations.append((name, args, call_id))
+        return {"success": True}
+
+    monkeypatch.setattr(desk, "invoke", invoke)
+    await call.action("prepare_service_visit", old_args)
+    requested_args = {**old_args, "slot": result["requestedSlotIST"]}
+    assert invocations[-1][1] == requested_args
+    await desk.store.update(call.sid, lambda doc: doc.update(_visitOffer={"arguments": requested_args}))
+    call.turn = "2"
+    await call.caller_turn("Yes, please book that visit.", "May I confirm the visit?")
+    await call.action("book_service_visit", old_args)
+    assert invocations[-1] == ("book_service_visit", requested_args, "cx-2-book_service_visit")
+    call.turn = "3"
+    await call.caller_turn("Can you tell me how to open a ticket?", "")
+    with pytest.raises(DeskError, match="complaint"):
+        await call.action("create_ticket", {"appliance": "AC", "issue": "Warm air"})
+    call.turn = "4"
+    await call.caller_turn("Please file a complaint for my AC.", "")
+    await call.action("create_ticket", {"appliance": "AC", "issue": "Warm air"})
+    assert invocations[-1][0] == "create_ticket"
+
+
+@pytest.mark.parametrize("option", ["1", "2", "3", "4", "5", "0"])
+async def test_real_ces_keypad_envelope_selects_service_and_scopes_transfer(option, monkeypatch):
+    from backend.phone import PhoneCall
+    from backend.service import Desk, DeskError
+
+    monkeypatch.setenv("TECHNICAL_SPECIALIST_FORWARD_NUMBER", "+12025550144")
+    monkeypatch.setenv("SUPERVISOR_FORWARD_NUMBER", "+12025550145")
+    desk = Desk(MemoryStore())
+    call = PhoneCall(desk, "keypad-" + option, "", "1")
+    response = await call.caller_turn(f"<context>user pressed {option} on keypad.</context>", "")
+    assert response["selectedOption"] == option
+    doc = await desk.store.get(call.sid)
+    assert doc["serviceMenu"]["option"] == option and len([t for t in doc["transcript"] if t["speaker"] == "caller"]) == 1
+    if option in {"5", "0"}:
+        target = "specialist" if option == "5" else "supervisor"
+        assert response["prepareTransfer"] == target
+        relay = await call.prepare_transfer()
+        assert relay["destination"] == ("+12025550144" if option == "5" else "+12025550145")
+        assert relay["transferStatus"] == "transfer_requested" and relay["reference"]
+        assert (await desk.store.get(call.sid))["_phoneEnded"]
+        later = PhoneCall(desk, "keypad-" + option, "", "2")
+        with pytest.raises(DeskError, match="choose"):
+            await later.prepare_transfer()
+    else:
+        assert "prepareTransfer" not in response
+        with pytest.raises(DeskError, match="choose"):
+            await call.prepare_transfer()
+
+
+async def test_real_keypad_challenge_pairs_account_without_becoming_a_menu_choice(monkeypatch):
+    from backend.phone import PhoneCall
+    from backend.service import Desk
+
+    desk = Desk(MemoryStore())
+    phone = PhoneCall(desk, "keypad-pairing", "+12025550144", "2")
+    uid, digits = "test-user", "123405"
+    desk.store.resources["users", uid] = {"uid": uid, "phone": phone.ani, "name": "Sam Demo"}
+    desk.store.resources["vylkor_phone_codes", uid] = {
+        "digest": auth.mac("phone-code", uid + "|" + phone.ani + "|" + digits), "expires": int(time.time()) + 120}
+    result = await phone.caller_turn("<context>user pressed " + digits + "# on keypad.</context>", "")
+    doc = await desk.store.get(phone.sid)
+    assert doc["customerUid"] == uid and result["firstName"] == "Sam" and result["verifiedAccount"]
+    assert digits not in str(doc) and "selectedOption" not in result

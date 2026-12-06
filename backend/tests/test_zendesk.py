@@ -3,6 +3,8 @@ import asyncio
 from collections import Counter
 from copy import deepcopy
 import json
+import base64
+from email import message_from_bytes, policy
 
 import httpx
 import pytest
@@ -11,7 +13,8 @@ from backend import service
 from backend.service import Desk
 from backend.storage import MemoryStore
 from vylkor_mcp import ToolError, ToolHub
-from vylkor_mcp.mail import booking_message
+from vylkor_mcp.http import Gateway
+from vylkor_mcp.mail import send_booking_mail, send_complaint_mail, send_customer_escalation
 from vylkor_mcp import zendesk
 from vylkor_mcp.zendesk import GROUP_SCOPE, TICKET_SCOPE, TOKEN_SECONDS, Zendesk
 
@@ -50,6 +53,7 @@ class Tenant:
         self.group = GROUP
         self.group_id = 77
         self.fail_create_after_commit = False
+        self.stale_update = False
 
     def respond(self, request):
         path = request.url.path.removeprefix("/api/v2/")
@@ -82,6 +86,7 @@ class Tenant:
         elif path == "tickets.json" and request.method == "POST":
             assert request.headers["Idempotency-Key"]
             self.ticket = {**json.loads(request.content)["ticket"], "id": 381, "status": "open", "requester_id": 12,
+                           "encoded_id": "FIXTURE-381",
                            "updated_at": "2098-12-02T06:00:00Z"}
             if self.fail_create_after_commit:
                 raise httpx.ReadTimeout("controlled response loss")
@@ -90,6 +95,11 @@ class Tenant:
             if request.method == "PUT":
                 body = json.loads(request.content)["ticket"]
                 assert body["safe_update"] and body["updated_stamp"] == self.ticket["updated_at"]
+                if self.stale_update:
+                    self.stale_update = False
+                    self.ticket["tags"].append("agent-reviewed")
+                    self.ticket["updated_at"] = "2098-12-02T06:00:01Z"
+                    return httpx.Response(409)
                 self.ticket.update(body)
             result = {"ticket": self.ticket}
         else:
@@ -108,6 +118,14 @@ def tenant(monkeypatch):
 
 async def book(desk, monkeypatch):
     mails = {}
+    async def capture(self, method, url, *, body=None, params=None):
+        assert method == "POST" and url == "https://gmail.googleapis.com/gmail/v1/users/me/messages/send"
+        msg = message_from_bytes(base64.urlsafe_b64decode(body["raw"]), policy=policy.default)
+        name = "send_dispatch" if str(msg["Subject"]).startswith("[VYLKOR DISPATCH]") else "send_receipt"
+        assert name not in mails
+        mails[name] = msg
+        return {"id": "msg-" + name}
+    monkeypatch.setattr(Gateway, "workspace", capture)
     async def workspace(self, name, args, sid):
         if name == "book_dispatch":
             return {"eventId": "event", "ticketId": args["ticketId"], "slot": args["slot"],
@@ -116,12 +134,14 @@ async def book(desk, monkeypatch):
             return {"eventId": "ref-event", "url": "https://calendar.google.com/calendar/event?eid=public"}
         if name == "append_ledger":
             return {"updatedRange": "Service!A3:D3", "url": "https://docs.google.com/spreadsheets/d/ledger/edit"}
+        if name == "generate_slides":
+            return {"presentationId": "weekly", "url": "https://docs.google.com/presentation/d/weekly/edit"}
         if name == "create_service_document":
             return {"documentId": "summary", "url": "https://docs.google.com/document/d/summary/edit",
                     "policySource": {"url": "https://docs.google.com/document/d/sop/edit"}}
         assert name in {"send_receipt", "send_dispatch"}
-        mails[name] = booking_message(sid, args, self.context, specialist=name == "send_dispatch")
-        return {"messageId": "msg-" + name}
+        async with httpx.AsyncClient() as client:
+            return await send_booking_mail(Gateway(client), sid, args, self.context, specialist=name == "send_dispatch")
     monkeypatch.setattr(ToolHub, "execute", workspace)
     sid = (await desk.create(customer_profile=PROFILE))["id"]
     await desk.message(sid, "My TV has no display.")
@@ -142,7 +162,18 @@ async def test_booking_owned_dual_lookup_and_links_in_both_delivered_templates(d
                   "docs.google.com/spreadsheets/", "2099 at 10:00 AM IST", "TV has no display"):
         assert value in t["comment"]["body"]
     for key, msg in mails.items():
-        assert msg["Cc"].addresses[0].addr_spec == "shanmukamahith@gmail.com"
+        assert msg["From"].addresses[0].addr_spec == "shanmukamahith@gmail.com"
+        copies = [a.addr_spec for a in msg["Cc"].addresses]
+        if key == "send_receipt":
+            assert msg["To"].addresses[0].addr_spec == PROFILE["email"]
+            assert copies == ["shanmukamahith@gmail.com", "support@scoped-vylkor.zendesk.com"]
+            assert msg["Reply-To"].addresses[0].addr_spec == "shanmukamahith@gmail.com"
+            assert 'href="mailto:support+idFIXTURE-381@scoped-vylkor.zendesk.com"' in msg.get_body(preferencelist=("html",)).get_content()
+            assert msg["X-Vylkor-Zendesk-Ticket"] == "ZD-381" and "[#ZD-381] (Request #381)" in msg["Subject"]
+            assert all("[FIXTURE-381]" in msg.get_body(preferencelist=(mime,)).get_content() for mime in ("plain", "html"))
+        else:
+            assert msg["To"].addresses[0].addr_spec == "field@example.invalid" and copies == ["shanmukamahith@gmail.com"]
+        assert [a.get_content_type() for a in msg.iter_attachments()] == ["text/calendar", "text/plain"]
         text = msg.get_body(preferencelist=("plain",)).get_content()
         expected = "/agent/tickets/" if key == "send_dispatch" else "/hc/requests/"
         assert f"https://scoped-vylkor.zendesk.com{expected}381" in text and "#ZD-381" in text and receipt["ticketId"] in text
@@ -193,9 +224,104 @@ async def test_submitted_booking_with_lost_zendesk_response_is_not_recreated(des
     tenant.fail_create_after_commit = True
     sid, receipt, mails = await book(desk, monkeypatch)
     assert receipt["bookingVerified"] and receipt["status"] == "partial" and "zendeskTicketId" not in receipt
+    assert set(mails) == {"send_dispatch"}  # The unthreaded customer copy would create another provider ticket.
     assert all("Pending verification" in m.get_body(preferencelist=("plain",)).get_content() for m in mails.values())
     await desk.invoke(sid, "book_service_visit", {"appliance": "television", "slot": SLOT})
     assert tenant.requests["POST", "tickets.json"] == 1
+
+
+async def test_complaint_booking_and_handoff_use_one_verified_ticket_and_customer_thread(desk, tenant, monkeypatch):
+    delivered = []
+
+    async def capture(self, method, url, *, body=None, params=None):
+        assert method == "POST" and url.endswith("/gmail/v1/users/me/messages/send")
+        delivered.append(message_from_bytes(base64.urlsafe_b64decode(body["raw"]), policy=policy.default))
+        return {"id": f"accepted-{len(delivered)}"}
+
+    monkeypatch.setattr(Gateway, "workspace", capture)
+    sid, tid = "test-conversation", "VKT-TEST-1234"
+    details = {"appliance": "air conditioner", "issue": "Remote sensor unresponsive and cooling has stopped.",
+               "documentUrl": "https://docs.google.com/document/d/summary/edit",
+               "ledgerUrl": "https://docs.google.com/spreadsheets/d/ledger/edit#range=A32"}
+    context = {"customerUid": PROFILE["uid"], "customerProfile": deepcopy(PROFILE), "actions": [],
+               "transcript": [{"speaker": "caller", "text": "private-transcript-test-marker"}]}
+    case = {"reference": "ESC-TEST", "reason": "HIGH_VALUE_REFUND", "route": GROUP, "dispatches": []}
+    async with httpx.AsyncClient() as client:
+        zd, gmail = Zendesk(client), Gateway(client)
+        complaint = await zd.complaint(context, details, tid)
+        assert all(v in tenant.ticket["comment"]["body"] for v in (PROFILE["name"], PROFILE["email"], PROFILE["phone"],
+                   tid, "7 Test Road", "maps/search", details["documentUrl"], details["ledgerUrl"], "No appointment scheduled"))
+        assert "encoded_id" not in complaint
+        context["_complaintZendesk"] = complaint
+        await send_complaint_mail(gmail, sid, context, tid, complaint, details)
+        unscheduled = delivered[-1]
+        assert [a.get_content_type() for a in unscheduled.iter_attachments()] == ["text/plain"]
+        assert "No appointment scheduled" in unscheduled.get_body(preferencelist=("plain",)).get_content()
+
+        def receipt(name, data, arguments=None):
+            return {"tool": name, "success": True, "payload": {"result": data, "arguments": arguments or {}}}
+
+        args = {"ticketId": tid, "slot": SLOT}
+        context["actions"] = [
+            receipt("create_ticket", {"ticketId": tid}, details),
+            receipt("book_dispatch", {**args, "htmlLink": "https://calendar.google.com/calendar/event?eid=slot"}),
+            receipt("create_service_document", {"url": details["documentUrl"]}),
+            receipt("append_ledger", {"url": details["ledgerUrl"]}),
+            receipt("publish_visit_reference", {"url": "https://calendar.google.com/calendar/event?eid=public"}),
+        ]
+        tenant.stale_update = True
+        booking = await zd.booking(context, args)
+        assert booking["zendeskTicketId"] == complaint["zendeskTicketId"] and "agent-reviewed" in tenant.ticket["tags"]
+        context["actions"].append(receipt("sync_zendesk_booking", booking))
+        await send_booking_mail(gmail, sid, args, context, specialist=False)
+        assert len(list(delivered[-1].iter_attachments())) == 2
+
+        escalated = await zd.escalate(case, context)
+        assert escalated["routingVerified"] and escalated["zendeskTicketId"] == complaint["zendeskTicketId"]
+        assert "private-transcript-test-marker" in tenant.ticket["comment"]["body"]
+        case["dispatches"].append({"name": "zendesk", "reason": case["reason"], "data": escalated})
+        await send_customer_escalation(gmail, sid, case, context)
+        assert delivered[-1]["Importance"] == "high" and GROUP in delivered[-1].get_body(preferencelist=("plain",)).get_content()
+        for msg in delivered:
+            assert msg["To"] == PROFILE["email"] and msg["From"].addresses[0].addr_spec == "shanmukamahith@gmail.com"
+            assert [a.addr_spec for a in msg["Cc"].addresses] == ["shanmukamahith@gmail.com", "support@scoped-vylkor.zendesk.com"]
+            assert msg["Reply-To"].addresses[0].addr_spec == "shanmukamahith@gmail.com"
+            assert "[#ZD-381] (Request #381)" in msg["Subject"] and msg["X-Vylkor-Zendesk-Ticket"] == "ZD-381"
+            for mime in ("plain", "html"):
+                content = msg.get_body(preferencelist=(mime,)).get_content()
+                assert "[FIXTURE-381]" in content and "/hc/requests/381" in content
+                assert "mailto:support+idFIXTURE-381@scoped-vylkor.zendesk.com" in content
+                assert "/agent/tickets/" not in content and "private-transcript-test-marker" not in content
+        assert len({m["Message-ID"] for m in delivered}) == 3 and tenant.requests["POST", "tickets.json"] == 1
+
+        tenant.ticket["encoded_id"] = None
+        with pytest.raises(ToolError, match="threading reference"):
+            await send_complaint_mail(gmail, sid, context, tid, complaint, details)
+        tenant.requester = "new-owner@example.invalid"
+        with pytest.raises(ToolError, match="requester"):
+            await send_customer_escalation(gmail, sid, case, context)
+        assert len(delivered) == 3
+
+
+async def test_owner_customer_keeps_both_required_copies(desk, tenant, monkeypatch):
+    owner = "shanmukamahith@gmail.com"
+    profile = {**PROFILE, "email": owner}
+    tenant.requester = owner
+    captured = []
+
+    async def capture(self, method, url, *, body=None, params=None):
+        captured.append(message_from_bytes(base64.urlsafe_b64decode(body["raw"]), policy=policy.default))
+        return {"id": "accepted"}
+
+    monkeypatch.setattr(Gateway, "workspace", capture)
+    context = {"customerUid": profile["uid"], "customerProfile": profile}
+    args = {"appliance": "air conditioner", "issue": "Sensor unresponsive."}
+    async with httpx.AsyncClient() as client:
+        binding = await Zendesk(client).complaint(context, args, "VKT-OWNER")
+        await send_complaint_mail(Gateway(client), "qa-owner", context, "VKT-OWNER", binding, args)
+    msg, = captured
+    assert msg["To"] == owner
+    assert [a.addr_spec for a in msg["Cc"].addresses] == [owner, "support@scoped-vylkor.zendesk.com"]
 
 
 async def test_zendesk_health_requires_agent_and_ticket_read(desk, tenant, monkeypatch):

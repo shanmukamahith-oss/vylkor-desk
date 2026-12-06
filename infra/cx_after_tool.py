@@ -5,7 +5,7 @@ def after_tool_callback(tool, input, callback_context, tool_response):
     import json
 
     tool_names = {}  # Filled from the live CES catalog.
-    for raw in ("record_call_turn", "get_phone_handoff", "escalate_to_supervisor"):
+    for raw in ("record_call_turn", "get_phone_handoff", "escalate_to_supervisor", "prepare_phone_transfer"):
         if tool.name in (raw, tool_names.get(raw, raw)):
             # Only these backend tools may supply a handoff receipt to the next model invocation.
             value = {"tool": raw, "event": callback_context.get_variable("vylkor_last_turn", ""), "data": tool_response}

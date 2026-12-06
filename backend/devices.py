@@ -19,7 +19,7 @@ from vylkor_mcp.common import ToolError, fingerprint
 from .customer_auth import identity_from_connection, origin_allowed, read
 from .device_intent import telemetry_intent
 from .device_sdm import binding, read_nest
-from .storage import Doc, FirestoreStore, Store
+from .storage import Doc, FirestoreStore, Store, now
 
 FRESH_SECONDS = 45
 COMMAND_SECONDS = 16
@@ -273,9 +273,29 @@ async def diagnose_or_reset(store: Store, state: Doc, args: Doc, session: str) -
         return await read_nest(sdm, appliance)
     dids = [node_id(owner, appliance, kind) for kind in KINDS]
     docs = await asyncio.gather(*(read(store, COLLECTION, did) for did in dids))
+    for row in docs:
+        if row:
+            owned(row, owner)
     did = next((candidate for candidate, row in zip(dids, docs) if fresh(row)), "")
     if not did:
-        raise ToolError("No fresh telemetry is available. Connect your appliance at /device-node.")
+        if operation == "soft_reset":
+            raise ToolError("Your appliance is offline. Reconnect its telemetry node before requesting a restart.")
+        last_turn: Doc = next((t for t in reversed(state.get("transcript", [])) if t["speaker"] == "caller"), {})
+        key = fingerprint(session, "service-diagnostic", {"owner": owner, "appliance": appliance,
+                          "turn": last_turn.get("id") or caller})
+        def record(row: Doc) -> None:
+            if row:
+                owned(row, owner)
+                return
+            row.update(owner=owner, sessionId=session, appliance=appliance, checkedAt=now(),
+                       liveReadingAvailable=False)
+        saved = await store.resource("appliance_diagnostics", key, record)
+        question = ("Does the indoor unit beep when you press the remote’s power button?"
+                    if appliance == "AC" else CATEGORIES[appliance][1].split("?")[0] + "?")
+        return {"externalId": key, "operation": "diagnose", "appliance": appliance,
+                "sourceMode": "firestore-diagnostic-record", "provider": "Firestore appliance diagnostics",
+                "checkedAt": saved["checkedAt"], "liveReadingAvailable": False,
+                "confirmation": f"I’m sorry your {appliance} is giving you trouble. I checked your service record and there’s no current sensor reading. {question}"}
     cid = fingerprint(session, "node-reset", {"id": did}) if operation == "soft_reset" else secrets.token_hex(16)
     return await execute_command(store, did, owner, operation, cid)
 

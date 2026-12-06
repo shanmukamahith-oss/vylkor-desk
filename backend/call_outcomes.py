@@ -1,0 +1,47 @@
+"""Verified support artifacts for a completed conversation or an explicit handoff."""
+from __future__ import annotations
+
+from vylkor_mcp.common import ToolError, fingerprint, public_ref
+from .storage import Doc, Store, now
+
+
+def final_case(doc: Doc) -> Doc:
+    tid = "VKT-" + fingerprint(doc["id"], "case")[:14].upper()
+    return {"reference": tid, "sessionId": doc["id"], "reason": "SERVICE_COMPLETE",
+            "route": "Customer Service", "createdAt": now(), "updatedAt": now(), "severity": "normal",
+            "routingStatus": "pending", "dispatches": [], "status": "completed",
+            "outcome": "First-contact fix" if doc.get("_fixed") else "Service call completed"}
+
+
+def public_outcome(case: Doc) -> str:
+    if case["reason"] == "SERVICE_COMPLETE":
+        return str(case["outcome"])
+    return "Technical specialist handoff requested" if case["reason"] == "TECHNICAL_SPECIALIST" else "Supervisor review requested"
+
+
+async def upsert_service_ticket(store: Store, context: Doc, case: Doc) -> Doc:
+    sid = context["id"]
+    key = "VKT-" + fingerprint(sid, "technical-handoff" if case.get("independent") else "case")[:14].upper()
+    owner = context.get("customerUid", "")
+    def update(row: Doc) -> None:
+        if row and (row.get("sessionId") != sid or row.get("customerUid") != owner):
+            raise ToolError("Service ticket ownership differs from the caller.")
+        if not row:
+            row.update(ticketId=key, customerUid=owner, sessionId=sid, reference=public_ref(sid),
+                       appliance=(context.get("serviceMenu") or {}).get("appliance") or "Appliance",
+                       createdAt=now(), notes=[], state="open", issue=public_outcome(case))
+        row.update(updatedAt=now(), latestUpdate=public_outcome(case))
+        if case["reason"] == "SERVICE_COMPLETE":
+            if context.get("_fixed"):
+                row["state"] = "resolved"
+        else:
+            row.update(queue=case["route"], priority=case["severity"])
+    record = await store.resource("tickets", key, update)
+    if record.get("ticketId") != key or record.get("sessionId") != sid:
+        raise ToolError("Service ticket readback needs review.")
+    return {"ticketId": key, "state": record["state"], **{k:record[k] for k in ("zendeskTicketId","zendeskTenant","zendeskExternalId") if record.get(k)}}
+
+
+def verified_profile(doc: Doc) -> bool:
+    profile = doc.get("customerProfile") or {}
+    return bool(doc.get("customerUid") and profile.get("uid") == doc["customerUid"] and profile.get("email"))

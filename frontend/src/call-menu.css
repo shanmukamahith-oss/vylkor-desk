@@ -1,0 +1,22 @@
+.service-menu { margin-top: 1rem; text-align: left; }
+.menu-toggle, .menu-drawer header button { display: inline-flex; align-items: center; gap: .5rem; color: inherit; background: transparent; border: 1px solid #739389; border-radius: .55rem; padding: .45rem .7rem; cursor: pointer; }
+.menu-toggle[aria-expanded=true] svg:last-child { transform: rotate(180deg); }
+.menu-drawer { margin-top: .55rem; color: #193b32; background: #fbfdfb; border: 1px solid #c6d9cd; border-radius: .8rem; padding: 1rem; animation: menu-enter .16s ease-out; }
+.menu-drawer header { display: flex; align-items: flex-start; justify-content: space-between; gap: .4rem; }
+.menu-drawer header button { padding: .3rem; color: #39584a; border: none; }
+.menu-drawer h3, .handoff-choice h2 { margin: 0; font-size: 1.05rem; }
+.call-card .menu-drawer p { margin: .25rem 0 .7rem; color: #476052; font-size: .84rem; }
+.menu-choices { display: grid; gap: .4rem; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.menu-choices button, .appliance-picks button, .handoff-choices button { display: flex; gap: .5rem; align-items: center; color: #153b30; background: white; border: 1px solid #bfd1c6; border-radius: .48rem; padding: .5rem; text-align: left; cursor: pointer; }
+.menu-choices button:hover, .appliance-picks button:hover, .handoff-choices button:hover { background: #e6f1ea; }
+.menu-choices button span { flex: none; text-align: center; background: #e1eee4; border-radius: .35rem; min-width: 1.5rem; padding: .14rem; font-weight: 700; }
+.menu-drawer details { margin-top: .55rem; }
+.menu-drawer summary { cursor: pointer; padding: .35rem 0; }
+.appliance-picks, .handoff-choices { display: flex; flex-wrap: wrap; gap: .4rem; margin-top: .4rem; }
+.handoff-choice { background: #f5f8ef; color: #25432f; border: 1px solid #c7d4bd; border-radius: .8rem; padding: 1rem; display: flex; align-items: flex-start; gap: .8rem; margin: 1rem 0; }
+.handoff-choice > svg { flex: none; }
+.handoff-choice p { margin: .35rem 0; font-size: .9rem; }
+.dial-forward { display: inline-flex; flex-wrap: wrap; align-items: center; gap: .5rem; margin-top: .5rem; padding: .55rem .8rem; color: white; background: #24553f; border-radius: .45rem; }
+@keyframes menu-enter { from { opacity: 0; transform: translateY(-4px); } to { opacity: 1; transform: translateY(0); } }
+@media (max-width: 430px) { .menu-choices { grid-template-columns: 1fr; } }
+@media (prefers-reduced-motion: reduce) { .menu-drawer { animation: none; } }

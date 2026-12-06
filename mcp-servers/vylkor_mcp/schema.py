@@ -48,7 +48,7 @@ TOOLS: dict[str, JSON] = {
         "Route a live handoff to the appropriate supervisor. Request a callback only if the caller asks for one.",
         fields({"reason": {"type": "string", "enum": REASONS}, "callback": {"type": "boolean"}})),
     "diagnose_or_reset_appliance": tool("Connected appliance", "Inspect connected appliance", "Verified",
-        "Run fresh diagnostics on the caller's connected node or linked Nest. Only soft-reset a telemetry node when the caller explicitly requests a reset. Report the actual target and readings.",
+        "Check this customer's appliance. Read connected hardware or node readings when available. Otherwise check and record the account diagnostic and ask its next troubleshooting question. Only soft-reset a connected node when the caller explicitly requests it.",
         fields({"appliance": APPLIANCE, "operation": {"type": "string", "enum": ["diagnose", "soft_reset"]}}, "appliance", "operation")),
     "check_appliance_sensors": tool("Google Home", "Read appliance sensors", "Verified",
         "Read the enrolled appliance's diagnostic sensors before discussing a reset.",
@@ -57,7 +57,7 @@ TOOLS: dict[str, JSON] = {
         "Request an authorized soft reset and read the result. Do not reset when a safety hazard is present.",
         fields({"appliance": APPLIANCE}, "appliance")),
     "create_ticket": tool("Firestore", "Create support ticket", "Created",
-        "Open one support ticket for this session using the caller's reported issue.",
+        "Register the customer's complaint with the reported issue. This opens a support ticket and sends confirmation. For a requested appointment use prepare_service_visit.",
         fields({"appliance": APPLIANCE, "issue": string("Reported fault or service request."), "customer": CUSTOMER}, "appliance", "issue")),
     "update_ticket": tool("Firestore", "Record escalation note", "Updated",
         "Add a private note to this session's existing support ticket.",
@@ -94,3 +94,14 @@ TOOLS: dict[str, JSON] = {
         "Make a weekly operations deck from session metrics supplied by the supervisor service.",
         fields({"metrics": METRICS}, "metrics")),
 }
+
+COMPLAINT_STEPS = {
+    "create_complaint_document": ("Drive & Docs", "Create complaint summary"),
+    "append_complaint_ledger": ("Google Sheets", "Record complaint in service ledger"),
+    "sync_zendesk_complaint": ("Zendesk Support", "Register customer complaint"),
+    "send_complaint_receipt": ("Gmail", "Send complaint confirmation"),
+}
+for step, (provider, label) in COMPLAINT_STEPS.items():
+    TOOLS[step] = tool(provider, label, "Verified", "Internal step for a registered customer complaint.",
+                       fields({"ticketId": TICKET, "appliance": APPLIANCE, "issue": string("Reported complaint.")},
+                              "ticketId", "appliance", "issue"))

@@ -41,6 +41,22 @@ def signin(browser, monkeypatch, claims=CUSTOMER):
     return {"X-CSRF-Token": client.get("/api/me").json()["csrfToken"]}
 
 
+def test_customer_reverse_lookup_requires_login_and_preserves_profile(browser, monkeypatch):
+    store, client = browser
+    url = "/api/profile/reverse-geocode"
+    challenge = client.get("/api/me").json()
+    assert client.post(url, json=PROFILE["location"], headers={"X-CSRF-Token": challenge["csrfToken"]}).status_code == 401
+    headers = signin(browser, monkeypatch)
+    async def suggested(actual_store, uid, lat, lng):
+        assert actual_store is store and uid == CUSTOMER["sub"]
+        assert (lat, lng) == (17.39, 78.48)
+        return {"source": "Google Maps", "address": {"city": "Hyderabad"}}
+    monkeypatch.setattr(auth, "reverse_address", suggested)
+    assert client.post(url, json={"lat": 91, "lng": 20}, headers=headers).status_code == 422
+    assert client.post(url, json=PROFILE["location"], headers=headers).json()["address"]["city"] == "Hyderabad"
+    assert client.get("/api/me").json()["profile"] is None
+
+
 def test_verified_profile_cookie_history_and_revocation(browser, monkeypatch):
     store, client = browser
     assert client.get("/api/me/tickets").status_code == 401

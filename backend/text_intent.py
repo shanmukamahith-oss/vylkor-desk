@@ -12,7 +12,7 @@ from .device_intent import telemetry_intent
 from .storage import Doc
 
 APPLIANCES = {alias:name for name,(aliases, _, _) in CATEGORIES.items() for alias in (name.casefold(), *aliases)}
-APPLIANCES.update({name: "AC" for name in ("एसी", "ए.सी.", "ஏசி", "ஏ.சி.", "ஏ சி")})
+APPLIANCES.update({name: "AC" for name in ("एसी", "ए.सी.", "ஏசி", "ஏ.சி.", "ஏ சி", "ఏసీ", "ఏసి", "ఎసి", "ఏ సీ", "ఏసిలు", "ఏసీలో", "ಎಸಿ", "ಎಸಿ ಯಂತ್ರ")})
 CONSENT = re.compile(r"^(?:yes|yeah|yep|sure|ok(?:ay)?|confirm(?:ed)?|please (?:book|schedule|proceed)|go ahead|book it|haan|hanji|ji haan|theek hai|aama|seri|ஆம்|சரி|हाँ|हां|ठीक है)(?:[.! ,]|$)", re.I)
 FIXED = re.compile(r"(?:\b(?:works now|working (?:normally|now|again)|(?:is|it's|that) (?:now )?(?:fixed|resolved)|that fixed it|problem is gone|issue is gone|that worked|it works|ab (?:theek|thik) hai|sari aayiduchu)\b|ठीक हो गया|சரி ஆகிவிட்டது)", re.I)
 NEGATIVE = re.compile(r"\b(?:no|not|still|never|don't|do not|but|except|isn't|isn.t|cancel|different|instead|maybe|wait|change|unless|if|nahi|nahin|illai)\b|नहीं|இல்லை", re.I)
@@ -37,7 +37,7 @@ CANCEL = re.compile(r"\b(?:cancel|never mind|nevermind|no need (?:for|to)|mat bh
 def appliance_in(history: str) -> str | None:
     # Live ASR chunks may meet without whitespace ("Deskएसी" or "என்AC").
     # Split script transitions for name matching while preserving the source transcript.
-    indic = r"[\u0900-\u097f\u0b80-\u0bff]"
+    indic = r"[\u0900-\u0d7f]"
     history = re.sub(rf"(?<=[a-zA-Z])(?={indic})|(?<={indic})(?=[a-zA-Z])", " ", history)
     hits = re.findall(r"(?<!\w)(?:" + "|".join(re.escape(a) for a in sorted(APPLIANCES, key=len, reverse=True)) + r")(?!\w)", history.casefold())
     return APPLIANCES[hits[-1]] if hits else None
@@ -183,18 +183,18 @@ def intent(doc: Doc, text: str) -> tuple[str | None, Doc, str, str]:
     if not appliance:
         name = (doc.get("customerProfile") or {}).get("name", "").split()
         greeting = f"Hello {name[0]}." if name else "Hello."
-        return None, {}, greeting + " Vylkor Desk services ACs, fridges, TVs, washers, microwaves, water purifiers, water heaters, chimneys and hobs, dishwashers, coolers and fans, inverters and UPS units, and motors and pumps. Which appliance needs attention?", ""
+        return None, {}, greeting + " Which appliance needs attention?", ""
+    if re.search(r"\b(?:open|create|raise|file|lodge|register)\b.{0,28}\b(?:complaint|ticket)\b", current):
+        return "create_ticket", {"appliance": appliance, "issue": history[-500:]}, "", ""
     if operation := telemetry_intent(text):
         return "diagnose_or_reset_appliance", {"appliance": appliance, "operation": operation}, "", ""
     if re.search(r"warranty|guarantee|coverage|service procedure|service manual",current):
         name = "get_warranty" if re.search(r"warranty|guarantee|coverage", current) else "search_sop"
         return name, {"appliance":appliance,"query":text[:400]}, "", ""
-    if re.search(r"(?:open|create|raise|file).{0,20}ticket", current):
-        return "create_ticket", {"appliance":appliance, "issue":text[:500]}, "", ""
     previous = [t["text"] for t in doc["transcript"] if t["speaker"] == "agent"]
     _, question, instruction = CATEGORIES[appliance]
     if not previous or not any(question in turn for turn in previous):
-        return None, {}, question, ""
+        return None, {}, f"I’m sorry you’re having trouble with your {appliance}. {question}", ""
     if not any(instruction in turn for turn in previous):
         return None, {}, instruction + " Did that resolve the problem?", ""
     return None, {}, "A technical specialist can inspect the appliance in person. Would you like a service visit? If so, what date and time work for you?", ""

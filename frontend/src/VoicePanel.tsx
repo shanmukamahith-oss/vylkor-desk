@@ -12,11 +12,12 @@ import {
   ShieldCheck,
   Timer,
 } from "lucide-react";
+import { CallMenu, HandoffCard } from "./CallMenu";
 import { Signal } from "./Signal";
 import "./acoustics.css";
 import { Actions, Transcript } from "./Panels";
 import { connectVoice, unlockCallAudio } from "./voice";
-import type { VoiceConnection, VoiceState } from "./voice";
+import type { CallInput, VoiceConnection, VoiceState } from "./voice";
 import {
   ApiError,
   errorMessage,
@@ -93,6 +94,8 @@ export function VoicePanel({
   const [modelMs, setModelMs] = useState<number | null>(null),
     [toolMs, setToolMs] = useState<number | null>(null),
     [dialect, setDialect] = useState("AUTO");
+  const [menuOpen, setMenuOpen] = useState(false);
+  const pendingInput = useRef<CallInput | null>(null);
   const [help, setHelp] = useState(false);
   const [firstAudio, setFirstAudio] = useState<number | null>(null);
   const [cutoff, setCutoff] = useState<number | null>(null);
@@ -234,6 +237,8 @@ export function VoicePanel({
     setNotice("");
     setMuted(false);
     setVoice("connecting");
+    setMenuOpen(!rejoin);
+    pendingInput.current = null;
     setFirstAudio(null);
     setCutoff(null);
     setFloor(null);
@@ -253,6 +258,7 @@ export function VoicePanel({
           token: c.token,
           dialect,
           stressNoise: supervisor && stressNoise,
+          onCallerTurn: () => { if (still()) setMenuOpen(false); },
           onAcoustics: (dbfs) => { if (still()) setFloor(dbfs); },
           onFirstAudio: (ms) => { if (still()) setFirstAudio(ms); },
           onCutoff: (ms) => { if (still()) setCutoff(ms); },
@@ -301,6 +307,10 @@ export function VoicePanel({
         return;
       }
       connection.current = conn;
+      if (pendingInput.current) {
+        conn.select(pendingInput.current);
+        pendingInput.current = null;
+      }
     } catch (e) {
       if (unlocked && unlocked.context.state !== "closed")
         void unlocked.context.close().catch(() => {});
@@ -315,7 +325,13 @@ export function VoicePanel({
   useImperativeHandle(ref, () => ({
     rejoin: (reference) => void startCall(reference),
   }));
+  function choose(input: CallInput) {
+    setMenuOpen(false);
+    if (connection.current?.select(input)) return;
+    if (starting.current) pendingInput.current = input;
+  }
   function stopCall() {
+    pendingInput.current = null;
     ++generation.current;
     connection.current?.stop();
     connection.current = null;
@@ -325,6 +341,10 @@ export function VoicePanel({
     setNotice("Call ended.");
   }
   async function send(message: string) {
+    if (connection.current) {
+      setMenuOpen(false);
+      return connection.current.select({type: "customer_text", text: message});
+    }
     if (sending.current || starting.current) return false;
     sending.current = true;
     setWorking(true);
@@ -388,7 +408,8 @@ export function VoicePanel({
             role="status"
           >
             <i />
-            {states[voice]}
+            {voice === "standby" && session?.forwarding?.target === "specialist"
+              ? "Specialist handoff · Connected" : states[voice]}
           </div>
           <Signal level={level} live={live && !muted} />
           <div className="call-controls">
@@ -431,10 +452,18 @@ export function VoicePanel({
                 <option value="ENGLISH">English</option>
                 <option value="HINGLISH">Hinglish</option>
                 <option value="TANGLISH">Tanglish</option>
+                <option value="TELUGU">Telugu / Tenglish</option>
+                <option value="KANNADA">Kannada / Kanglish</option>
+                <option value="HINDI">Hindi</option>
+                <option value="TAMIL">Tamil</option>
+                <option value="MALAYALAM">Malayalam</option>
+                <option value="MARATHI">Marathi</option>
+                <option value="BENGALI">Bengali</option>
               </select>
               <ChevronDown size={14} />
             </label>
           </div>
+          {active && <CallMenu open={menuOpen} setOpen={setMenuOpen} onSelect={choose} />}
         </section>
         <aside className="aside-cards">
           <Hotline number={hotline} card />
@@ -509,7 +538,8 @@ export function VoicePanel({
           {notice}
         </div>
       )}
-      {latest && (
+      <HandoffCard session={session} active={active} onSelect={choose} />
+      {latest && (!session?.forwarding || session.status === "supervisor") && (
         <div className="handoff-note">
           <ShieldCheck size={20} />
           <div>

@@ -22,6 +22,10 @@ class Part:
         return ("text", text)
 
     @staticmethod
+    def from_customized_response(**kwargs):
+        return ("customize_response", kwargs)
+
+    @staticmethod
     def from_end_session(**kwargs):
         return ("end_session", kwargs)
 
@@ -63,7 +67,7 @@ def test_record_each_distinct_turn_even_when_spoken_words_match(monkeypatch):
     c = Context(Part(transcript="yes"))
     expected = [("record_call_turn", {"utterance": "yes", "previous_agent_reply": "Is the compressor running?"})]
     assert run(monkeypatch, c) == expected
-    assert "could not verify" in run(monkeypatch, c)[0][1]
+    assert run(monkeypatch, c) is None
     c.event_id = "2"
     assert run(monkeypatch, c) == expected
     # An actual MCP response is a second model invocation, not another caller utterance.
@@ -82,15 +86,22 @@ def test_silent_poll_delivers_real_supervisor_text_once_and_never_closes_line(mo
     response = SimpleNamespace(name="get_phone_handoff", response={"content": [{"text":
         '{"status":"supervisor","queue":"Billing","confirmation":"Accepted by Billing.","supervisorMessage":"I have your invoice.","supervisorMessageId":"m1"}'}]})
     assert run(monkeypatch, c, [Part(function_response=response)]) == [("text", "I have your invoice.")]
-    assert run(monkeypatch, c, [Part(function_response=response)]) == [("text", "Accepted by Billing.")]
+    assert run(monkeypatch, c, [Part(function_response=response)]) == []
     c.event_id = "3"
+    c.part = Part(text="Thanks, but where do I see my ticket?")
+    assert run(monkeypatch, c)[0][0] == "record_call_turn"
+    record = SimpleNamespace(name="record_call_turn", response={"queue": "Billing", "confirmation": "Accepted by Billing."})
+    assert run(monkeypatch, c, [Part(function_response=record)]) is None
+    c.event_id = "4"
     c.part = Part(text="<event>sys.remote-call-disconnected</event>")
     assert [p[0] for p in run(monkeypatch, c)] == ["end_phone_call", "end_session"]
 
 
 def test_session_start_and_unrelated_tools_never_create_fictitious_caller_lines(monkeypatch):
     c = Context(Part(text="<event>session start</event>"))
-    assert run(monkeypatch, c) is None
+    welcome = run(monkeypatch, c)[0]
+    assert welcome[0] == "customize_response" and welcome[1]["enable_dtmf"] and not welcome[1]["disable_barge_in"]
+    assert all(word in welcome[1]["content"].lower() for word in ("one", "two", "three", "four", "five", "zero"))
     r = SimpleNamespace(name="get_ticket_status", response={"status": "found"})
     assert run(monkeypatch, c, [Part(function_response=r)]) is None
 
@@ -107,11 +118,11 @@ def test_published_callback_executes_google_display_name_and_requires_confirmati
     ctx = Context(Part(text="Please review my test refund of 7200 rupees."))
     query = SimpleNamespace(config=None, contents=[SimpleNamespace(parts=[ctx.part])])
     before = sandbox["before_model_callback"]
-    assert before(ctx, query)[0][0] == "Vylkor_Desk_tools_record_call_turn"
-    assert "could not verify" in before(ctx, query)[0][1]
+    assert [p[0] for p in before(ctx, query)] == ["text", "Vylkor_Desk_tools_record_call_turn"]
+    assert before(ctx, query) is None
     failure = SimpleNamespace(name="Vylkor_Desk_tools_record_call_turn", response={"error": "timeout"})
     query.contents[-1].parts = [Part(function_response=failure)]
-    assert "could not verify" in before(ctx, query)[0][1]
+    assert "save that last update" in before(ctx, query)[0][1]
     success = SimpleNamespace(name="Vylkor_Desk_tools_record_call_turn", response={
         "text_output": [{"status": "escalated", "queue": "Billing", "confirmation": "Your case was assigned to Billing."}]})
     query.contents[-1].parts = [Part(function_response=success)]
@@ -119,4 +130,78 @@ def test_published_callback_executes_google_display_name_and_requires_confirmati
     exec(compile(after[0]["pythonCode"], "<CES after-tool callback>", "exec"), sandbox)
     ctx.set_variable("vylkor_last_turn", "pending:1")
     sandbox["after_tool_callback"](SimpleNamespace(name="Vylkor_Desk_tools_record_call_turn"), {}, ctx, success.response)
-    assert before(ctx, SimpleNamespace(config=None, contents=[])) == [("text", "Your case was assigned to Billing.")]
+    assert before(ctx, SimpleNamespace(config=None, contents=[])) is None
+
+
+def test_explicit_finished_caller_emits_one_farewell_and_native_end_session(monkeypatch):
+    c = Context(Part(text="Thanks so much for your help. Goodbye."))
+    run(monkeypatch, c)
+    record = SimpleNamespace(name="record_call_turn", response={"queue": "Billing", "confirmation": "already filed",
+                             "endRequested": True, "farewell": "Thank you for calling. Goodbye!"})
+    assert run(monkeypatch, c, [Part(function_response=record)]) == [
+        ("text", "Thank you for calling. Goodbye!"), ("end_phone_call", {}), ("end_session", {"reason": "Caller said goodbye"})]
+
+
+def test_recorded_india_clock_reaches_the_model_on_a_real_user_turn(monkeypatch):
+    c = Context(Part(text="Tomorrow at 3 PM please."))
+    run(monkeypatch, c)
+    hidden = []
+    config = SimpleNamespace(system_instruction=SimpleNamespace(parts=[]), hide_tool=hidden.append)
+    result = {"verifiedAccount": True, "serviceTimeIST": "2026-12-06T23:57+05:30",
+              "requestedSlotIST": "2026-12-07T15:00:00+05:30"}
+    r = Part(function_response=SimpleNamespace(name="record_call_turn", response=result))
+    assert callbacks.before_model_callback(c, SimpleNamespace(config=config, contents=[SimpleNamespace(parts=[r])])) is None
+    assert "2026-12-07T15:00:00+05:30" in config.system_instruction.parts[0][1]
+    assert {"record_call_turn", "end_phone_call", "end_session"} <= set(hidden)
+
+
+def test_phone_release_updates_only_the_existing_number_bound_version(monkeypatch):
+    from pathlib import Path
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "infra"))
+    from cx_agent import phone_channel
+    import pytest
+
+    app = {"name": "projects/p/locations/us/apps/vylkor-desk"}
+    dep = app["name"] + "/deployments/existing"
+    resource = {"name": dep, "displayName": "Vylkor Desk Phone", "appVersion": "old",
+                "channelProfile": {"channelType": "GOOGLE_TELEPHONY_PLATFORM", "disableDtmf": False}}
+    records = [{"phoneNumber": "+12025550144", "lifecycleState": "ACTIVE", "conversationProfile": "projects/p/profiles/1"}]
+    patches = []
+
+    def get(path):
+        if path.endswith("/phoneNumbers"):
+            return {"phoneNumbers": records}
+        if path.endswith("profiles/1"):
+            return {"automatedAgentConfig": {"agent": dep}}
+        assert path == dep
+        return resource.copy()
+
+    def patch(_, changes, mask):
+        patches.append((mask, changes))
+        resource.update(changes)
+
+    ces = SimpleNamespace(get=get, patch=patch)
+    with pytest.raises(RuntimeError, match="active"):
+        phone_channel(ces, app, {"name": "new"}, "existing", "+12025550000")
+    assert not patches
+    for _ in range(2):
+        assert phone_channel(ces, app, {"name": "new"}, "existing", "+12025550144")["appVersion"] == "new"
+    assert patches == [("app_version", {"appVersion": "new"})]
+
+
+def test_native_forward_uses_only_prepared_backend_receipt_and_keeps_fallback_open(monkeypatch):
+    ctx = Context(Part(text="<context>user pressed 5 on keypad.</context>"))
+    assert [item[0] for item in run(monkeypatch, ctx)] == ["text", "record_call_turn"]
+    receipt = Part(function_response=SimpleNamespace(name="record_call_turn", response={
+        "verifiedAccount": True, "prepareTransfer": "specialist"}))
+    assert run(monkeypatch, ctx, [receipt]) == [("prepare_phone_transfer", {})]
+    def result(data):
+        return run(monkeypatch, ctx, [Part(function_response=SimpleNamespace(name="prepare_phone_transfer", response=data))])
+    assert result({"transferStatus": "callback_requested", "confirmation": "Our team has your case."}) == [
+        ("text", "Our team has your case.")]
+    reply = result({"transferStatus": "transfer_requested", "target": "specialist", "destination": "+12025550144",
+                    "confirmation": "Our team has your case. Here is their direct number."})
+    assert len(reply) == 1 and reply[0][0] == "end_session"
+    assert reply[0][1]["session_escalated"] is True
+    assert reply[0][1]["params"]["telephonyTransferCall"] == ctx.state["telephonyTransferCall"] == {"phoneNumber": "+12025550144"}
+    assert reply[0][1]["params"]["escalationMessage"] == ctx.state["escalationMessage"]

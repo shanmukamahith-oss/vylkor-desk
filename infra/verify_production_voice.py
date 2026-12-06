@@ -101,8 +101,12 @@ async def probe(args: argparse.Namespace) -> dict:
             wsurl = ("wss" if base.startswith("https:") else "ws") + base[base.index(":"):] + "/ws/voice"
             async with CustomerSocket(wsurl, origin=base, additional_headers={"Cookie": "__Host-vylkor-session=" + value},
                                       open_timeout=15, close_timeout=2, max_size=1000000) as ws:
-                await ws.send(json.dumps({"type":"auth","token":meta["accessToken"],"sessionId":sid}))
-                ready = json.loads(await asyncio.wait_for(ws.recv(), 20))
+                await ws.send(json.dumps({"type":"auth","token":meta["accessToken"],"sessionId":sid,"audioHandshake":1}))
+                setup = json.loads(await asyncio.wait_for(ws.recv(), 20))
+                if setup.get("type") != "setup_complete":
+                    raise ValueError("Gemini did not acknowledge setup.")
+                await ws.send(json.dumps({"type":"audio_ready"}))
+                ready = json.loads(await asyncio.wait_for(ws.recv(), 10))
                 if ready.get("type") != "ready" or ready.get("voice") != "Kore":
                     raise ValueError("The configured native voice did not acknowledge setup.")
                 report["readyMs"] = elapsed()
@@ -148,14 +152,13 @@ async def probe(args: argparse.Namespace) -> dict:
                             raise ValueError("Rejoined a different escalation.")
                         report["escalationReference"] = args.resume_escalation
                         await asyncio.sleep(min(12,report["audio"][-1].get("bytes",0)/48000))
+                    elif not re.search(r"welcome to .+desk[.!?].*appliance", report["audio"][0].get("text", ""), re.I):
+                        raise ValueError("The full opening was not received.")
                     elif args.interrupt_menu and frames:
-                        async with asyncio.timeout(35):
-                            while len(buffers) < 2 or len(buffers[1]) < 4800:
-                                if task.done(): await task
-                                await asyncio.sleep(.04)
-                        report["audio"][1]["interrupted"] = True
+                        await asyncio.sleep(.45)
+                        report["audio"][0]["interrupted"] = True
                     else:
-                        await speech_after(1, 35)
+                        await asyncio.sleep(report["audio"][0]["bytes"]/48000)
                     for i, pcm in enumerate(frames):
                         n = len(buffers)
                         if i == 0 and args.interrupt_menu:
@@ -255,7 +258,7 @@ if __name__ == "__main__":
     parser.add_argument("--wav",type=Path,action="append",default=[],help="Recorded caller speech, one WAV per turn.")
     parser.add_argument("--dialect",default="ENGLISH",choices=["AUTO","ENGLISH","HINGLISH","TANGLISH"])
     parser.add_argument("--expect-tool",help="Require a matching successful provider receipt for this call.")
-    parser.add_argument("--interrupt-menu",action="store_true")
+    parser.add_argument("--interrupt-opening","--interrupt-menu",dest="interrupt_menu",action="store_true")
     parser.add_argument("--resume-escalation",help="Rejoin an existing waiting case for this authenticated customer without requesting another supervisor alert.")
     parser.add_argument("--require-native-function",action="store_true",help="Require the actual Gemini function call and successfully returned matching response for --expect-tool.")
     take=parser.add_mutually_exclusive_group()

@@ -15,6 +15,8 @@ from google.cloud import firestore
 Doc = dict[str, Any]
 Change = Callable[[Doc], None]
 FIELDS = ("calls", "completed", "knownOutcomes", "fixed", "latencySum", "latencyCount")
+RESOURCE_COLLECTIONS = {"tickets", "bookings", "vylkor_dispatch_slots", "appliances", "appliance_diagnostics",
+                        "vylkor_phone_activity", "vylkor_phone_codes", "vylkor_geocode_limits"}
 
 
 def now() -> str:
@@ -77,6 +79,8 @@ def provider_updates(old: Doc, new: Doc) -> dict[str, Doc]:
             keys = ("home", "firestore") if source == "firestore-device-state" else ("home",)
         elif name == "diagnose_or_reset_appliance" and source in {"LIVE CONNECTED TELEMETRY NODE", "LIVE GOOGLE SDM"}:
             keys = ("telemetry",)
+        elif name == "diagnose_or_reset_appliance" and source == "firestore-diagnostic-record":
+            keys = ("firestore",)
         elif name in {"create_ticket", "update_ticket"}:
             keys = ("ticketing", "firestore")
         if result.get("externalId"):
@@ -183,6 +187,8 @@ class MemoryStore:
 
 
     async def resource(self, collection: str, key: str, change: Change) -> Doc:
+        if collection not in RESOURCE_COLLECTIONS:
+            raise ValueError("Unknown resource collection.")
         value = copy.deepcopy(self.resources.get((collection, key), {}))
         change(value)
         self.resources[(collection, key)] = value
@@ -295,7 +301,7 @@ class FirestoreStore:
 
 
     async def resource(self, collection: str, key: str, change: Change) -> Doc:
-        if collection not in {"tickets", "bookings", "vylkor_dispatch_slots", "appliances", "vylkor_phone_activity", "vylkor_phone_codes"}:
+        if collection not in RESOURCE_COLLECTIONS:
             raise ValueError("Unknown resource collection.")
         ref = self.client.collection(collection).document(key)
         def commit(transaction: Any) -> None:

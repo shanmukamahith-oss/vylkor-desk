@@ -8,7 +8,12 @@ export interface VoiceToolEvent {
   proofUrl?: string | null
   timestamp?: string
 }
+export type CallInput =
+  | { type: 'menu_select'; option: string; appliance?: string }
+  | { type: 'handoff_select'; target: 'specialist' | 'supervisor' | 'continue' }
+  | { type: 'customer_text'; text: string }
 export interface VoiceOptions {
+  onCallerTurn?: () => void
   sessionId: string
   token: string
   dialect?: string
@@ -31,6 +36,7 @@ export interface VoiceConnection {
   setMuted(muted: boolean): void
   setStressNoise(enabled: boolean): void
   interrupt(): void
+  select(input: CallInput): boolean
 }
 
 export function unlockCallAudio() {
@@ -64,13 +70,25 @@ export async function connectVoice(options: VoiceOptions, unlocked: ReturnType<t
   let muted = false
   let stopped = false
   let ready = false
+  let providerReady = false
+  let captureReady = false
+  let outputReady = false
+  let acknowledged = false
   let socket: WebSocket | undefined
   let stream: MediaStream | undefined
   let capture: AudioWorkletNode | undefined
   let reportedError = false
   let standby = false
   let lastServerFrame = performance.now()
+  let openingTimeout: number | undefined
   let heartbeat: number | undefined
+  const acknowledgeAudio = () => {
+    if (!acknowledged && providerReady && captureReady && outputReady && context.state === 'running'
+        && socket?.readyState === WebSocket.OPEN) {
+      acknowledged = true
+      socket.send(JSON.stringify({type: 'audio_ready'}))
+    }
+  }
   const clear = (onset?: number) => {
     const cut = context.currentTime + 0.003
     if (onset !== undefined && playback.size) outputMeter?.port.postMessage({onset, cut})
@@ -91,6 +109,7 @@ export async function connectVoice(options: VoiceOptions, unlocked: ReturnType<t
     if (stopped) return
     stopped = true
     window.clearInterval(heartbeat)
+    window.clearTimeout(openingTimeout)
     clear()
     if (capture) {
       capture.port.onmessage = null
@@ -195,6 +214,10 @@ export async function connectVoice(options: VoiceOptions, unlocked: ReturnType<t
     await context.audioWorklet.addModule('/vylkor-audio.js')
     outputMeter = new AudioWorkletNode(context, 'vylkor-cutoff-meter')
     outputMeter.port.onmessage = ({data}) => {
+      if (data.renderReady) {
+        outputReady = true
+        acknowledgeAudio()
+      }
       if (!stopped && Number.isFinite(data.cutoffMs)) options.onCutoff?.(data.cutoffMs)
     }
     output.connect(outputMeter).connect(context.destination)
@@ -211,6 +234,10 @@ export async function connectVoice(options: VoiceOptions, unlocked: ReturnType<t
     let nextMeter = 0
     capture.port.onmessage = ({ data: frame }: MessageEvent<{pcm: ArrayBuffer; end: number}>) => {
       const data = frame.pcm
+      if (!captureReady && data.byteLength) {
+        captureReady = true
+        acknowledgeAudio()
+      }
       if (stopped || muted) return
       const pcm = new Int16Array(data)
       let squares = 0
@@ -236,6 +263,7 @@ export async function connectVoice(options: VoiceOptions, unlocked: ReturnType<t
         nextMeter = now + 60
       }
       // Record the floor during the setup handshake when the microphone is already open.
+      // The microphone is calibrated while connecting. A caller can choose by voice immediately after setup.
       if (!ready || ws.readyState !== WebSocket.OPEN) return
       if (ws.bufferedAmount > 64000) { fail('Voice connection is too slow to stream in real time.'); return }
       if (duringPlayback && !blocked) {
@@ -252,8 +280,8 @@ export async function connectVoice(options: VoiceOptions, unlocked: ReturnType<t
         }
         if (!candidates.length) candidateOnset = frameTime - .020
         candidates.push(data)
-        if (candidates.length < 2) return
-        // Recover weak opening consonants that preceded two confirmed foreground
+        if (candidates.length < 3) return
+        // Recover weak opening consonants that preceded sustained foreground
         // frames. Replay at most 500 ms, and exclude identified speaker leakage.
         const onset = [...preRoll.splice(0), ...candidates.splice(0)]
         lastNearSpeech = frameTime
@@ -271,14 +299,18 @@ export async function connectVoice(options: VoiceOptions, unlocked: ReturnType<t
     }
     await new Promise<void>((resolve, reject) => {
       const timeout = window.setTimeout(() => reject(new Error('Voice connection timed out.')), 15000)
-      ws.onopen = () => ws.send(JSON.stringify({ type: 'auth', sessionId: options.sessionId, token: options.token }))
+      ws.onopen = () => ws.send(JSON.stringify({ type: 'auth', sessionId: options.sessionId, token: options.token, audioHandshake: 1 }))
       ws.onmessage = ({ data }: MessageEvent<string | ArrayBuffer>) => {
         lastServerFrame = performance.now()
         if (typeof data !== 'string') { play(data); return }
         let event: Partial<Omit<VoiceToolEvent, 'type'>> & { type?: string; message?: string; ms?: number; turn?: number }
         try { event = JSON.parse(data) } catch { return }
-        if (event.type === 'ready') {
+        if (event.type === 'setup_complete') {
+          providerReady = true
+          acknowledgeAudio()
+        } else if (event.type === 'ready') {
           ready = true
+          openingTimeout = window.setTimeout(() => fail('The opening audio did not arrive. Please reconnect from the voice panel.'), 35000)
           heartbeat = window.setInterval(() => {
             if (ws.readyState !== WebSocket.OPEN || stopped) return
             if (performance.now() - lastServerFrame > 35000) {
@@ -288,13 +320,13 @@ export async function connectVoice(options: VoiceOptions, unlocked: ReturnType<t
             ws.send(JSON.stringify({ type: 'ping' }))
           }, 12000)
           window.clearTimeout(timeout)
-          options.onState?.(standby ? 'standby' : 'listening')
           resolve()
         } else if (event.type === 'clear') {
           clear()
           blocked = true
           options.onState?.(standby ? 'standby' : 'interrupted')
         } else if (event.type === 'audio_start') {
+          window.clearTimeout(openingTimeout)
           blocked = false
         } else if (event.type === 'model_latency' && typeof event.ms === 'number') {
           options.onModelLatency?.(event.ms)
@@ -304,6 +336,8 @@ export async function connectVoice(options: VoiceOptions, unlocked: ReturnType<t
           options.onToolLatency?.(event.ms)
         } else if (event.type === 'latency' && typeof event.ms === 'number') {
           options.onLatency?.(event.ms)
+        } else if (event.type === 'caller_turn') {
+          options.onCallerTurn?.()
         } else if (event.type === 'handoff') {
           // The server explicitly sends clear when a transition must interrupt playout.
           standby = true
@@ -337,6 +371,12 @@ export async function connectVoice(options: VoiceOptions, unlocked: ReturnType<t
     })
     return {
       stop, interrupt,
+      select(input) {
+        if (stopped || ws.readyState !== WebSocket.OPEN) return false
+        interrupt()
+        ws.send(JSON.stringify(input))
+        return true
+      },
       setStressNoise(enabled) {
         capture?.port.postMessage({stress: enabled})
         quietWindow.length = 0

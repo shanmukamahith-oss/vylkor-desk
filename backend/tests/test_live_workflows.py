@@ -70,7 +70,7 @@ async def test_escalation_failure_is_explicit_callback_can_be_added_once(live, m
     sid = (await live.create(live=True))["id"]
     state = await live.escalate(sid)
     assert state["escalation"]["routingStatus"] == "partial" and not state["escalation"]["alertAccepted"]
-    assert "unverified" in state["escalation"]["confirmation"]
+    assert "pending confirmation" in state["escalation"]["confirmation"]
     await live.escalate(sid, callback=True)
     await live.escalate(sid, callback=True)
     assert calls == {"gmail": 1, "ledger": 1, "calendar": 1}

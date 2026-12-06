@@ -97,6 +97,11 @@ def phone_mcp(desk: Desk) -> tuple[FastMCP[Any], PhoneEndpoint]:
         return await run("lookup_caller_profile", lambda c: c.lookup(verification_code))
 
     @server.tool()
+    async def create_ticket(appliance: str, issue: str) -> Doc:
+        """Open the verified caller's complaint after their explicit request. A complaint alone schedules no visit."""
+        return await run("create_ticket", lambda c: c.action("create_ticket", {"appliance": appliance, "issue": issue}))
+
+    @server.tool()
     async def get_ticket_status(ticket_id: str = "") -> Doc:
         """Read the verified caller's ticket, booking or escalation. Omit the ID for the latest service case."""
         return await run(
@@ -131,10 +136,21 @@ def phone_mcp(desk: Desk) -> tuple[FastMCP[Any], PhoneEndpoint]:
     async def escalate_to_supervisor(
         reason: Literal["HIGH_VALUE_REFUND", "SAFETY_HAZARD", "CUSTOMER_ANGER", "MANUAL_REQUEST"]
     ) -> Doc:
-        """Route the call to the actual supervisor. Keep the line open and wait for the verified queue/notification receipt."""
+        """Route the call to the actual supervisor. Read the verified queue/notification receipt and answer the next caller question."""
         return await run(
             "escalate_to_supervisor", lambda c: c.action("escalate_to_supervisor", {"reason": reason})
         )
+
+    @server.tool()
+    async def record_first_contact_fix(appliance: str, resolution: str) -> Doc:
+        """Record the customer's confirmed successful troubleshooting and issue their final service summary."""
+        return await run("record_first_contact_fix",
+                         lambda c: c.action("record_first_contact_fix", {"appliance": appliance, "resolution": resolution}))
+
+    @server.tool()
+    async def prepare_phone_transfer() -> Doc:
+        """Platform only. Finish the explicitly chosen handoff and obtain its native GTP destination."""
+        return await run("prepare_phone_transfer", lambda c: c.prepare_transfer())
 
     @server.tool()
     async def get_phone_handoff() -> Doc:
@@ -143,7 +159,7 @@ def phone_mcp(desk: Desk) -> tuple[FastMCP[Any], PhoneEndpoint]:
 
     @server.tool()
     async def end_phone_call() -> Doc:
-        """Record a platform-confirmed telephone disconnect. Never use for a caller on supervisor standby."""
+        """Close the voice connection once on a caller farewell or carrier disconnect. An open supervisor case stays open."""
         return await run("end_phone_call", lambda c: c.end())
 
     return server, PhoneEndpoint(server.streamable_http_app())

@@ -11,7 +11,7 @@ service=vylkor-desk
 repo=vylkor-desk
 runtime="vylkor-runtime@${project}.iam.gserviceaccount.com"
 builder="vylkor-builder@${project}.iam.gserviceaccount.com"
-apis=(ces.googleapis.com dialogflow.googleapis.com run.googleapis.com cloudbuild.googleapis.com artifactregistry.googleapis.com firestore.googleapis.com aiplatform.googleapis.com secretmanager.googleapis.com calendar-json.googleapis.com gmail.googleapis.com sheets.googleapis.com drive.googleapis.com docs.googleapis.com slides.googleapis.com bigquery.googleapis.com)
+apis=(ces.googleapis.com dialogflow.googleapis.com run.googleapis.com cloudbuild.googleapis.com artifactregistry.googleapis.com firestore.googleapis.com aiplatform.googleapis.com secretmanager.googleapis.com calendar-json.googleapis.com gmail.googleapis.com sheets.googleapis.com drive.googleapis.com docs.googleapis.com slides.googleapis.com bigquery.googleapis.com geocoding-backend.googleapis.com)
 cloud() { gcloud --quiet --account="$account" --project="$project" "$@"; }
 number="$(cloud projects describe "$project" --format='value(projectNumber)')"
 bucket="gs://vylkor-build-${number}-${region}${VYLKOR_STAGE_SUFFIX:-}"
@@ -82,6 +82,7 @@ for id in vylkor-builder vylkor-runtime; do
 done
 cloud projects add-iam-policy-binding "$project" --member="serviceAccount:$runtime" --role=roles/datastore.user --condition=None --format=none
 cloud projects add-iam-policy-binding "$project" --member="serviceAccount:$runtime" --role=roles/aiplatform.user --condition=None --format=none
+cloud projects add-iam-policy-binding "$project" --member="serviceAccount:$runtime" --role=roles/serviceusage.serviceUsageConsumer --condition=None --format=none
 cloud projects add-iam-policy-binding "$project" --member="serviceAccount:$builder" --role=roles/logging.logWriter --condition=None --format=none
 cloud artifacts repositories add-iam-policy-binding "$repo" --location="$region" --member="serviceAccount:$builder" --role=roles/artifactregistry.writer --format=none
 image="${VYLKOR_IMAGE:-}"
@@ -185,6 +186,7 @@ optional_group() {
   fi
 }
 optional_group ZENDESK_SUBDOMAIN ZENDESK_OAUTH_CLIENT_ID ZENDESK_OAUTH_CLIENT_SECRET
+optional_group TECHNICAL_SPECIALIST_FORWARD_NUMBER SUPERVISOR_FORWARD_NUMBER
 optional_group SDM_PROJECT_ID SDM_CLIENT_ID SDM_CLIENT_SECRET SDM_REFRESH_TOKEN SDM_DEVICE_MAP
 cloud run deploy "$service" --image="$image" --region="$region" --service-account="$runtime" \
   --allow-unauthenticated --min=0 --max=2 --min-instances=0 --max-instances=2 --cpu=1 --memory=512Mi \

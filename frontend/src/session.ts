@@ -103,10 +103,15 @@ export type Session = {
   > & { ref?: string };
   modelFirstByteMs?: number | null;
   workspaceToolMs?: number | null;
+  serviceMenu?: { option: string; label: string; appliance?: string };
+  handoffOffer?: { active: boolean; reason?: string };
+  forwarding?: { target: string; status: string; phone?: string; telUrl?: string;
+    ticketId?: string; zendeskTicketId?: string | number; queue?: string };
 };
 export type Access = { id: string; token: string };
 export type HandoffItem = {
   ref: string;
+  callbackPhone?: string;
   sessionId: string;
   status: string;
   route?: string;

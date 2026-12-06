@@ -11,8 +11,7 @@ from typing import Any
 import httpx
 
 from .common import ToolError, fingerprint, slot_time
-from .http import required_id
-from .mail import maps_link, service_address
+from .mail import ZendeskThread, action_proofs, customer_details, customer_profile, maps_link, workspace_links
 from .schema import JSON
 
 SECRET_NAMES = ("ZENDESK_SUBDOMAIN", "ZENDESK_OAUTH_CLIENT_ID", "ZENDESK_OAUTH_CLIENT_SECRET")
@@ -31,13 +30,17 @@ class _Grant:
     last_error: str = ""
 
 
+class _RevisionConflict(ToolError):
+    """Zendesk explicitly rejected an update before applying it."""
+
+
 # Clients are short-lived per tool. Each worker's loop shares tickets and groups
 # grants across requests. A different tenant or rotated client cannot reuse either.
 _grants: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, _Grant]] = weakref.WeakKeyDictionary()
 
-TRIGGER_TAG = {"HIGH_VALUE_REFUND": "refund-over-5000", "SAFETY_HAZARD": "safety-hazard",
+TRIGGER_TAG = {"TECHNICAL_SPECIALIST": "specialist-live-transfer", "HIGH_VALUE_REFUND": "refund-over-5000", "SAFETY_HAZARD": "safety-hazard",
                "CUSTOMER_ANGER": "high-anger", "MANUAL_REQUEST": "human-request"}
-GROUP_TAG = {"HIGH_VALUE_REFUND": "billing-refund-supervisor", "SAFETY_HAZARD": "safety-field-emergency-supervisor",
+GROUP_TAG = {"TECHNICAL_SPECIALIST": "technical-specialist-live-transfer", "HIGH_VALUE_REFUND": "billing-refund-supervisor", "SAFETY_HAZARD": "safety-field-emergency-supervisor",
              "CUSTOMER_ANGER": "frontline-escalation-supervisor", "MANUAL_REQUEST": "frontline-escalation-supervisor"}
 
 
@@ -49,13 +52,6 @@ def numeric_id(value: Any) -> str:
     if not re.fullmatch(r"[1-9][0-9]{0,18}", str(value)):
         raise ToolError("Zendesk returned an invalid identifier. Reconcile the provider record.")
     return str(value)
-
-
-def owned_profile(context: JSON) -> JSON:
-    profile = context.get("customerProfile") or {}
-    if not context.get("customerUid") or profile.get("uid") != context["customerUid"] or not profile.get("email"):
-        raise ToolError("A verified customer profile is required to create a customer Zendesk ticket.")
-    return profile
 
 
 class Zendesk:
@@ -142,6 +138,8 @@ class Zendesk:
             # A late rejection for the old token cannot invalidate a newer grant.
             if grant.token == token:
                 grant.token = ""
+        if r.status_code == 409 and method == "PUT":
+            raise _RevisionConflict("Zendesk returned HTTP 409. The ticket changed during this update.")
         if not r.is_success:
             raise ToolError(f"Zendesk returned HTTP {r.status_code}. Check the provider record before retrying.")
         try:
@@ -185,6 +183,16 @@ class Zendesk:
         await self._verify_requester(row, email)
         return self._receipt(row)
 
+    async def mail_thread(self, binding: JSON, email: str, reference: str) -> ZendeskThread:
+        if binding.get("zendeskTenant") != self.tenant or not reference or binding.get("zendeskExternalId") != reference:
+            raise ToolError("A verified Zendesk ticket is required before sending the customer email.")
+        row = await self._ticket(binding["zendeskTicketId"], reference)
+        await self._verify_requester(row, email)
+        encoded = row.get("encoded_id")
+        if not isinstance(encoded, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{3,79}", encoded):
+            raise ToolError("Zendesk did not supply the email threading reference for this ticket.")
+        return ZendeskThread(self.tenant, numeric_id(row["id"]), encoded)
+
     async def _verify_requester(self, row: JSON, email: str) -> None:
         requester = numeric_id(row.get("requester_id"))
         user = (await self._request("GET", f"users/{requester}.json")).get("user") or {}
@@ -197,27 +205,95 @@ class Zendesk:
                                       key=fingerprint(reference, "zendesk-create"))).get("ticket") or {}
         return await self._ticket(numeric_id(created.get("id")), reference)
 
+    async def _update(self, binding: JSON, fields: JSON, tags: list[str], email: str | None) -> JSON:
+        if binding.get("zendeskTenant") != self.tenant:
+            raise ToolError("The linked Zendesk tenant differs from the configured tenant.")
+        number, reference = numeric_id(binding["zendeskTicketId"]), binding["zendeskExternalId"]
+        for attempt in range(2):
+            row = await self._ticket(number, reference)
+            if email:
+                await self._verify_requester(row, email)
+            if not row.get("updated_at"):
+                raise ToolError("Zendesk did not return the revision required for a safe ticket update.")
+            try:
+                await self._request("PUT", f"tickets/{number}.json", body={"ticket": {
+                    **fields, "tags": sorted(set(row.get("tags", [])) | set(tags)),
+                    "safe_update": True, "updated_stamp": row["updated_at"]}})
+            except _RevisionConflict:
+                # An operator or inbound email may have changed the ticket. Re-read the owned record and tags.
+                if attempt:
+                    raise
+            else:
+                break
+        return await self._ticket(number, reference)
+
+    def complaint_binding(self, context: JSON) -> JSON:
+        proofs = action_proofs(context)
+        return next((r for r in (context.get("_complaintZendesk"), proofs.get("sync_zendesk_complaint"),
+                                 proofs.get("create_ticket")) if r and r.get("zendeskTicketId")), {})
+
+    async def complaint(self, context: JSON, args: JSON, ticket_id: str) -> JSON:
+        profile = customer_profile(context)
+        details = customer_details(profile) + [("Directions", maps_link(profile)), ("Firestore ticket", ticket_id),
+                  ("Appliance", args["appliance"]), ("Reported complaint", args["issue"]),
+                  ("Specialist visit", "No appointment scheduled")]
+        details.extend(workspace_links(args.get("documentUrl", ""), args.get("ledgerUrl", "")))
+        row = await self._create(ticket_id, {"subject": f"Appliance complaint · {ticket_id}",
+            "comment": {"body": "\n".join(f"{k}: {v}" for k, v in details), "public": False},
+            "requester": {"name": profile["name"], "email": profile["email"]}, "priority": "normal",
+            "tags": ["vylkor-desk", "service-complaint"]})
+        await self._verify_requester(row, profile["email"])
+        return self._receipt(row)
+
     async def booking(self, context: JSON, args: JSON) -> JSON:
-        profile = owned_profile(context)
-        proofs = {action["tool"]: action["payload"]["result"] for action in context["actions"] if action.get("success")}
-        ticket = proofs.get("create_ticket") or {}
-        calendar = proofs.get("book_dispatch") or {}
+        profile = customer_profile(context)
+        proofs = action_proofs(context)
+        ticket, calendar = proofs.get("create_ticket", {}), proofs.get("book_dispatch", {})
         doc = proofs.get("create_service_document") or {}
         tid = args["ticketId"]
         if (ticket.get("ticketId") != tid or calendar.get("ticketId") != tid or calendar.get("slot") != args["slot"]
                 or not doc.get("url")):
             raise ToolError("Verified Firestore, Calendar and service document receipts are required.")
         info = next(a["payload"]["arguments"] for a in context["actions"] if a["tool"] == "create_ticket")
-        ledger = (proofs.get("append_ledger") or {}).get("url") or f"https://docs.google.com/spreadsheets/d/{required_id('GOOGLE_SHEET_ID')}/edit"
-        note = "\n".join([f"Firestore ticket: {tid}", f"Customer: {profile['name']}", f"Phone (saved profile): {profile['phone']}",
-            f"Service address: {service_address(profile)}", f"Directions: {maps_link(profile)}", f"Appliance: {info['appliance']}",
-            f"Reported diagnosis: {info['issue']}", f"Scheduled visit: {slot_time(args['slot']):%d %B %Y at %I:%M %p IST}",
-            f"Service summary: {doc['url']}", f"Service ledger: {ledger}"])
-        row = await self._create(tid, {"subject": f"Technical specialist visit · {tid}", "comment": {"body": note, "public": False},
-            "requester": {"name": profile["name"], "email": profile["email"]}, "priority": "normal",
-            "tags": ["vylkor-desk", "technical-specialist-visit"]})
+        details = customer_details(profile) + [("Firestore ticket", tid), ("Directions", maps_link(profile)),
+                  ("Appliance", info["appliance"]), ("Reported diagnosis", info["issue"]),
+                  ("Scheduled visit", f"{slot_time(args['slot']):%d %B %Y at %I:%M %p IST}"),
+                  ("Google Calendar event", calendar["htmlLink"])]
+        details.extend(workspace_links(doc["url"], proofs.get("append_ledger", {}).get("url", "")))
+        if public_calendar := proofs.get("publish_visit_reference", {}).get("url"):
+            details.append(("Public Calendar event", public_calendar))
+        note = {"body": "\n".join(f"{k}: {v}" for k, v in details), "public": False}
+        previous = self.complaint_binding(context)
+        if previous:
+            if previous.get("zendeskExternalId") != tid:
+                raise ToolError("The complaint ticket and booking must belong to the same Firestore record.")
+            row = await self._update(previous, {"comment": note}, ["technical-specialist-visit"], profile["email"])
+            if "technical-specialist-visit" not in row.get("tags", []):
+                raise ToolError("The booking update on the original Zendesk complaint needs verification.")
+        else:
+            row = await self._create(tid, {"subject": f"Technical specialist visit · {tid}", "comment": note,
+                "requester": {"name": profile["name"], "email": profile["email"]}, "priority": "normal",
+                "tags": ["vylkor-desk", "technical-specialist-visit"]})
         await self._verify_requester(row, profile["email"])
         return self._receipt(row)
+
+    async def close_call(self, case: JSON, context: JSON) -> JSON:
+        profile = customer_profile(context)
+        ref = case["reference"]
+        prior = next((d["data"] for d in case["dispatches"] if d.get("name") == "ticket"
+                      and (d.get("data") or {}).get("zendeskTicketId")), None) or self.complaint_binding(context)
+        tags = ["vylkor-desk", "service-call-completed"]
+        fields: JSON = {"comment": {"body": case["outcome"] + " · " + ref, "public": False}}
+        if context.get("_fixed"):
+            fields["status"] = "solved"
+            tags.append("first-contact-fix")
+        if prior:
+            row = await self._update(prior, fields, tags, profile["email"])
+        else:
+            row = await self._create(ref, {**fields, "subject": case["outcome"] + " · " + ref, "tags": tags,
+                "requester": {"name": profile["name"], "email": profile["email"]}, "priority": "normal"})
+        await self._verify_requester(row, profile["email"])
+        return {**self._receipt(row), "routingVerified": set(tags) <= set(row.get("tags", []))}
 
     async def escalate(self, case: JSON, context: JSON) -> JSON:
         ref, reason, route = case["reference"], case["reason"], case["route"]
@@ -230,36 +306,48 @@ class Zendesk:
         group = int(group_ids[0]) if len(group_ids) == 1 else None
         assignment = {"group_id": group} if group is not None else {}
         tags = ["vylkor-desk", TRIGGER_TAG[reason], GROUP_TAG[reason]]
-        recent = [str(item.get("text", ""))[:500] for item in context.get("transcript", []) if item.get("speaker") == "caller"]
-        note = "\n".join([f"Escalation: {ref}", f"Route: {route}", f"Trigger: {reason}", *recent[-3:]])
+        profile = context.get("customerProfile") or {}
+        verified_email = profile.get("email") if context.get("customerUid") and profile.get("uid") == context["customerUid"] else None
+        details = [("Escalation", ref), ("Route", route), ("Trigger", reason)]
+        if verified_email:
+            details.extend(customer_details(profile))
+            if profile.get("location") or profile.get("address"):
+                details.append(("Directions", maps_link(profile)))
+        elif context.get("_phoneCallback"):
+            details.append(("Incoming callback number (unpaired caller)", context["_phoneCallback"]))
+        proofs = action_proofs(context)
+        for tool, label, field_name in (("create_ticket", "Firestore ticket", "ticketId"), ("book_dispatch", "Visit time", "slot"),
+                                        ("publish_visit_reference", "Public Calendar event", "url"),
+                                        ("create_service_document", "Service summary", "url"), ("append_ledger", "Service ledger", "url"),
+                                        ("generate_slides", "Weekly operations", "url")):
+            if value := proofs.get(tool, {}).get(field_name):
+                details.append((label, value))
+        recent = [str(t.get("speaker", "")) + ": " + str(t.get("text", "")) for t in context.get("transcript", []) if t.get("speaker") in {"agent", "caller", "supervisor"}]
+        details.extend((d["name"].replace("_", " ").title(), str((d.get("data") or {}).get("url") or d["externalId"]))
+                       for d in case["dispatches"] if d.get("success") and d["name"] in {"ticket", "document", "ledger"})
+        note = "\n".join([*(f"{k}: {v}" for k, v in details), *recent])[:60000]
         previous = next(((item.get("data") or {}) for item in reversed(case["dispatches"])
                          if item.get("name") == "zendesk" and (item.get("data") or {}).get("zendeskTicketId")), None)
-        if not previous:
+        if not previous and not case.get("independent"):
             previous = next((a["payload"]["result"] for a in context.get("actions", [])
                              if a.get("tool") == "sync_zendesk_booking" and a.get("success")), None)
+        if not previous and not case.get("independent"):
+            previous = self.complaint_binding(context)
+            if not previous:
+                previous = next((d["data"] for d in case["dispatches"] if d.get("name") == "ticket" and (d.get("data") or {}).get("zendeskTicketId")), None)
         if previous:
-            if previous.get("zendeskTenant") != self.tenant:
-                raise ToolError("The existing Zendesk ticket belongs to another configured tenant.")
-            old = await self._ticket(previous["zendeskTicketId"], previous["zendeskExternalId"])
-            profile = context.get("customerProfile") or {}
-            if profile.get("email") and profile.get("uid") == context.get("customerUid") and context.get("customerUid"):
-                await self._verify_requester(old, profile["email"])
-            number = numeric_id(old["id"])
-            if not old.get("updated_at"):
-                raise ToolError("Zendesk did not return a revision timestamp for a safe update.")
-            await self._request("PUT", f"tickets/{number}.json", body={"ticket": {
-                "priority": "urgent", **assignment, "comment": {"body": note, "public": False},
-                "tags": sorted(set(old.get("tags", [])) | set(tags)), "safe_update": True, "updated_stamp": old["updated_at"]}})
-            row = await self._ticket(number, previous["zendeskExternalId"])
+            row = await self._update(previous, {"priority": "urgent", **assignment, "comment": {"body": note, "public": False}},
+                                     tags, verified_email)
         else:
             if any(x.get("name") == "zendesk" and x.get("reason") != reason for x in case["dispatches"]):
                 raise ToolError("A prior Zendesk escalation needs reconciliation before another ticket can be submitted.")
             ticket: JSON = {"subject": f"Urgent handoff · {ref}", "comment": {"body": note, "public": False},
                             "priority": "urgent", **assignment, "tags": tags}
-            profile = context.get("customerProfile") or {}
-            if profile.get("email") and profile.get("uid") == context.get("customerUid") and context.get("customerUid"):
-                ticket["requester"] = {"name": profile["name"], "email": profile["email"]}
+            if verified_email:
+                ticket["requester"] = {"name": profile["name"], "email": verified_email}
             row = await self._create(ref, ticket)
+        if verified_email:
+            await self._verify_requester(row, verified_email)
         verified = (group is not None and row.get("group_id") == group and row.get("priority") == "urgent"
                     and set(tags) <= set(row.get("tags", [])))
         return {**self._receipt(row), "route": route, "groupId": row.get("group_id"), "triggerTag": TRIGGER_TAG[reason],

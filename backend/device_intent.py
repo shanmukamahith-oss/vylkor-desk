@@ -10,4 +10,7 @@ def telemetry_intent(text: str) -> str:
     if RESET.search(text) and not DENIED.search(text):
         if re.search(r"^(?:(?:yes|okay|ok|please|can you|could you|go ahead and|i (?:want|authorize) you to)[ ,.!]*)*(?:soft[ -])?(?:reset|restart|reboot)\b|(?:रीसेट (?:करो|कर दो)|ரீசெட் (?:செய்|பண்ணு))", text.strip(), re.I):
             return "soft_reset"
-    return "diagnose" if INSPECT.search(text) and not DENIED.search(text) else ""
+    if re.search(r"\b(?:do not|don't|never|skip|without)\s+(?:check|read|diagnos|inspect|test)|\bno\s+(?:diagnostic|sensor check)", text, re.I):
+        return ""
+    reported_fault = re.search(r"\b(?:remote|sensors?)\b.{0,30}\b(?:not (?:working|responding)|stopped working|unresponsive|failed)\b", text, re.I)
+    return "diagnose" if reported_fault or (INSPECT.search(text) and not DENIED.search(text)) else ""

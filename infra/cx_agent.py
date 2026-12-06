@@ -18,29 +18,53 @@ HOST = "https://ces.googleapis.com/v1/"
 SECRET = "vylkor-cx-mcp-token"
 TITLE = "Vylkor Desk Telephony Agent"
 TOOLSET_TITLE = "Vylkor Desk tools"
-LANGUAGES = ["en-US", "hi-IN", "en-IN", "ta-IN"]
-TOOL_NAMES = ("record_call_turn", "lookup_caller_profile", "get_ticket_status", "book_technician_visit",
-              "diagnose_or_reset_appliance", "escalate_to_supervisor", "get_phone_handoff", "end_phone_call")
-INSTRUCTIONS = """You are Vylkor Desk's telephone representative. Greet the caller briefly and use their language.
-Code-switch naturally between English and Hindi or Tamil when the caller does. Use their actual device or ticket information.
-The platform records each caller turn before your decision. Never call record_call_turn or end_phone_call yourself.
-Use lookup_caller_profile for returning customers. Ask the caller for the six-digit verification code from their signed-in
-Vylkor portal before private actions. Prefer keypad entry and do not repeat their code. Only use saved account details.
-Use the real tools for ticket status, appliance diagnoses, visit offers, bookings, or escalation. Read the prepared offer
-and wait for explicit agreement on a subsequent turn before booking. Speak only confirmed results. Report safety hazards,
-refunds over INR 5000, persistent anger and human requests immediately. When record_call_turn returns a queue, tell the
-caller which supervisor queue has their case, offer to stay on the line and stop ordinary troubleshooting. During standby
-keep the line open and relay only verified supervisor messages. A quiet line can be checked by get_phone_handoff.
-Do not announce a routing success without the backend's queue and confirmation. If verification fails, say it failed.
-Human supervisors send text through the console and their message can be read aloud on this line. A human voice transfer
-requires a connected call transfer and is unavailable. Let the platform handle the disconnect when the caller hangs up."""
+LANGUAGES = ["en-US", "en-IN", "hi-IN", "ta-IN", "te-IN", "mr-IN"]
+TOOL_NAMES = ("record_call_turn", "lookup_caller_profile", "create_ticket", "get_ticket_status", "book_technician_visit",
+              "diagnose_or_reset_appliance", "escalate_to_supervisor", "get_phone_handoff", "end_phone_call",
+              "prepare_phone_transfer", "record_first_contact_fix")
+INSTRUCTIONS = """You are Vylkor Desk’s appliance-service representative on the telephone. The opening menu,
+private pairing, transcript, forwarding and closing are controlled by the platform. Do not repeat the menu after callers
+start speaking unless they ask. Let them interrupt or change direction. Address verified callers naturally by first name.
+Match their language and script including everyday English, Hinglish, Tanglish, Telugu/Tenglish, Kannada, Malayalam,
+Marathi and Bengali. Use polite, local phrasing and concise, conversational turns. Stay with the established language
+when the next input is a digit, appliance name or short acknowledgement.
+The options are 1 repair/troubleshoot, 2 technician visit, 3 track complaint, 4 smart diagnostics or soft reset,
+5 speak to a technical specialist, 0 speak to a supervisor. A visit is different from a live phone connection.
+When the appliance fails, acknowledge it. Offer a choice between a couple of simple checks and a technician visit.
+If the caller chooses checks, go one safe step at a time and ask whether it helped. If they already tried the checks
+or feel unsure, offer a visit or a connection to a specialist. Never ask them to open a panel, handle refrigerant,
+gas, wiring or high voltage. For smoke, sparks or a gas leak, stop diagnostics and offer immediate human assistance.
+When troubleshooting fails, the repair is complicated, a high-value refund or safety risk arises, or someone is
+frustrated or asks for a human without choosing a role, apologize and ask whether they want a technical specialist
+or supervisor. A supervisor case may already exist. Naming the two choices does not start a transfer.
+For general assistance and urgent handoff a caller can remain unpaired. For private account actions,
+use lookup_caller_profile with the six digits from their signed-in Vylkor portal. Never repeat the code.
+If unregistered, guide the caller to sign in with their preferred email, save the calling number and address, and
+request a code. A paired account supplies the real contact details. Use the verified first name once when paired.
+Before a lookup, booking, diagnostic, reset or handoff, speak a short natural holding cue in the caller’s language,
+unless the platform already gave a cue on that turn. Describe only the actual result.
+For a linked smart appliance, use diagnose_or_reset_appliance. Require explicit consent for resets. If offline,
+offer a safe manual check or a technician visit. For a first-contact fix, use record_first_contact_fix only after the
+caller confirms service was restored by the checks. For an existing case use get_ticket_status; omit the ID for latest.
+Use create_ticket only on the verified customer’s request to file a complaint. For visits ask for appliance, issue and
+preferred date/time in India. Use serviceTimeIST/requestedSlotIST to interpret relative dates; never guess the year.
+Call book_technician_visit with confirm=false for the offer and wait for a later affirmative turn before confirming.
+Give confirmed slot, reference and email delivery only as verified in the receipt. Respect already completed steps.
+The platform invokes record_call_turn, prepare_phone_transfer and end_phone_call when appropriate. Never call these
+yourself. For a new case announce its actual queue/reference once. After a handoff listen for the caller's next
+question rather than repeating the case. Relay supervisor messages verbatim and never impersonate a supervisor.
+If a tool fails, explain the specific outstanding part kindly and give an actionable next step. Never invent a completed
+booking, human connection, refund, alert, message delivery or repair. Give a warm farewell once when the caller is done."""
 AFTER = Path(__file__).with_name("cx_after_tool.py").read_text()
 BEFORE = Path(__file__).with_name("cx_before_model.py").read_text()
 LANGUAGE_CONFIG = {"defaultLanguageCode": LANGUAGES[0], "enableMultilingualSupport": True, "supportedLanguageCodes": LANGUAGES[1:]}
-AUDIO_CONFIG = {"bargeInConfig": {"bargeInAwareness": True}, "inactivityTimeout": "20s",
+AUDIO_CONFIG = {"bargeInConfig": {"bargeInAwareness": True, "disableBargeIn": False}, "inactivityTimeout": "20s",
                 "synthesizeSpeechConfigs": {lang: {"voice": lang + "-Chirp3-HD-Kore"} for lang in LANGUAGES}}
-VARIABLES = {"telephony-caller-id": "STRING", "vylkor_last_turn": "STRING", "vylkor_waiting": "BOOLEAN", "vylkor_last_message": "STRING", "vylkor_tool_receipt": "STRING"}
-VARIABLE_CONFIG = [{"name": k, "schema": {"type": v}} for k, v in VARIABLES.items()]
+VARIABLES = {"telephony-caller-id": "STRING", "vylkor_last_turn": "STRING", "vylkor_waiting": "BOOLEAN", "vylkor_last_handoff": "STRING", "vylkor_last_message": "STRING", "vylkor_tool_receipt": "STRING"}
+VARIABLES.update(vylkor_menu_announced="BOOLEAN", vylkor_voice_locale="STRING", escalationMessage="STRING")
+VARIABLE_CONFIG = [{"name": k, "schema": {"type": v}} for k, v in VARIABLES.items()] + [
+    {"name": "telephonyTransferCall", "schema": {"type": "OBJECT", "properties": {"phoneNumber": {"type": "STRING"}}}}
+]
 DEFAULTS = {"languageSettings": LANGUAGE_CONFIG, "audioProcessingConfig": AUDIO_CONFIG,
             "loggingSettings": {"conversationLoggingSettings": {"disableConversationLogging": True}},
             "variableDeclarations": VARIABLE_CONFIG}
@@ -74,8 +98,10 @@ class Ces:
         return self.request("GET", path)
 
     def patch(self, resource: dict, updates: dict, mask: str) -> dict:
-        return self.request("PATCH", resource["name"], {"name": resource["name"], "etag": resource["etag"], **updates},
-                            {"updateMask": mask})
+        body = {"name": resource["name"], **updates}
+        if resource.get("etag"):
+            body["etag"] = resource["etag"]
+        return self.request("PATCH", resource["name"], body, {"updateMask": mask})
 
 
 def app_resources(ces: Ces, project: str, phase: str) -> tuple[dict, dict]:
@@ -90,7 +116,7 @@ def app_resources(ces: Ces, project: str, phase: str) -> tuple[dict, dict]:
     app = ces.get(app["name"])
     if app.get("displayName") != TITLE:
         raise RuntimeError("Existing app ID has a different display name.")
-    if phase == "app":
+    if phase in {"app", "version", "tools"}:
         merged_variables = {var["name"]: var for var in app.get("variableDeclarations", [])}
         merged_variables.update({var["name"]: var for var in VARIABLE_CONFIG})
         audio = {**app.get("audioProcessingConfig", {}), **AUDIO_CONFIG}
@@ -138,7 +164,7 @@ def runtime_behavior(catalog: list) -> tuple[str, list[dict], list[dict]]:
     before = BEFORE.replace(placeholder, replacement)
     after = AFTER.replace(placeholder, replacement)
     instruction = re.sub(r"\b(" + "|".join(TOOL_NAMES) + r")\b", lambda match: selected[match[0]], INSTRUCTIONS)
-    return (instruction, [{"pythonCode": before, "description": "Forward caller turns, relay verified replies and close disconnected calls."}],
+    return (instruction, [{"pythonCode": before, "description": "Record caller turns, announce each handoff once, relay supervisor replies and close finished calls."}],
             [{"pythonCode": after, "description": "Save the actual service receipt for the current turn."}])
 
 
@@ -211,6 +237,36 @@ def validation_channel(ces: Ces, app: dict, version: dict) -> dict:
     return actual
 
 
+def phone_channel(ces: Ces, app: dict, version: dict, deployment_id: str, expected_number: str) -> dict:
+    name = app["name"] + "/deployments/" + deployment_id
+    region = app["name"].split("/apps/")[0]
+    df = "https://us-dialogflow.googleapis.com/"
+
+    def bound_profile() -> str:
+        records = ces.get(df + "v2beta1/" + region + "/phoneNumbers").get("phoneNumbers", [])
+        active = [r for r in records if r.get("phoneNumber") == expected_number and r.get("lifecycleState") == "ACTIVE"]
+        if len(active) != 1 or not active[0].get("conversationProfile"):
+            raise RuntimeError("The expected Google telephone number has no unique active conversation profile.")
+        profile = active[0]["conversationProfile"]
+        agent = ces.get(df + "v2/" + profile).get("automatedAgentConfig", {}).get("agent")
+        if agent != name:
+            raise RuntimeError("The active number's conversation profile points to a different deployment.")
+        return profile
+
+    original = ces.get(name)
+    channel = original.get("channelProfile", {})
+    if (original.get("displayName") != "Vylkor Desk Phone" or channel.get("channelType") != "GOOGLE_TELEPHONY_PLATFORM"
+            or channel.get("disableDtmf") or channel.get("disableBargeInControl")):
+        raise RuntimeError("The existing Vylkor telephone channel or its controls did not match.")
+    profile = bound_profile()
+    if original.get("appVersion") != version["name"]:
+        ces.patch(original, {"appVersion": version["name"]}, "app_version")
+    actual = ces.get(name)
+    if actual.get("appVersion") != version["name"] or actual.get("channelProfile") != channel or bound_profile() != profile:
+        raise RuntimeError("The phone deployment, controls or number association failed readback.")
+    return actual
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("phase", choices=["app", "tools", "version"])
@@ -218,7 +274,13 @@ def main() -> None:
     parser.add_argument("--account", required=True)
     parser.add_argument("--configuration", default="vylkor-desk")
     parser.add_argument("--validation-channel", action="store_true", help="Bind the published version to an API-only test channel.")
+    parser.add_argument("--phone-deployment", help="Update the version of this existing Google telephone deployment.")
+    parser.add_argument("--phone-number", help="Require this active E.164 number and its current conversation profile.")
     args = parser.parse_args()
+    if args.phone_deployment or args.phone_number:
+        if (args.phase != "version" or not re.fullmatch(r"[A-Za-z0-9_-]+", args.phone_deployment or "")
+                or not re.fullmatch(r"\+[1-9][0-9]{7,14}", args.phone_number or "")):
+            parser.error("Updating an existing phone binding requires version, --phone-deployment and --phone-number.")
     vault = Vault(args.project, args.account)
     vault.cmd.insert(1, "--configuration=" + args.configuration)
     number = vault.run(["projects", "describe", args.project, "--format=value(projectNumber)"]).decode().strip()
@@ -235,6 +297,9 @@ def main() -> None:
                 print("Verified version:", version["displayName"], version["name"])
                 if args.validation_channel:
                     print("API validation deployment:", validation_channel(ces, app, version)["name"])
+                if args.phone_deployment:
+                    actual = phone_channel(ces, app, version, args.phone_deployment, args.phone_number)
+                    print("Verified active Google telephone deployment:", actual["name"], args.phone_number, flush=True)
     finally:
         ces.http.close()
 

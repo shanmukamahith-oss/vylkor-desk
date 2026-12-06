@@ -59,6 +59,8 @@ async def test_end_to_end_customer_booking_lookup_and_parallel_mails(desk,monkey
             return {"eventId":"public-reference-day","url":"https://www.google.com/calendar/event?eid=publicopaque"}
         if name=="append_ledger":
             return {"updatedRange":"Service!A3:D3","rowNumber":3,"url":"https://docs.google.com/spreadsheets/d/ledger/edit#gid=0"}
+        if name=="generate_slides":
+            return {"presentationId":"week","url":"https://docs.google.com/presentation/d/week/edit"}
         if name=="create_service_document":
             if fail_doc:
                 raise ToolError("Document needs reconciliation.")
@@ -109,7 +111,9 @@ async def test_end_to_end_customer_booking_lookup_and_parallel_mails(desk,monkey
     for needle in ("Nila Kumar","Lake Street","+919876543210","Chennai","television","2099",ref,tid,"calendar.google.com/calendar/render?",
                    "doc11","drive.google.com/drive/folders/public-proof","presentation/d/week","spreadsheets/d/ledger","https://www.google.com/maps/search/","event?eid=verified"):
         assert needle in html
-    (ics,)=list(customer.iter_attachments())
+    ics,summary=list(customer.iter_attachments())
+    assert summary.get_filename()==tid+"-service-summary.txt" and PROFILE["phone"] in summary.get_content()
+    assert customer["From"].addresses[0].addr_spec=="shanmukamahith@gmail.com"
     assert ics.get_filename().endswith(".ics")
     assert b"DTSTART:20990211T043000Z" in ics.get_payload(decode=True)
     assert field["Subject"].startswith("[VYLKOR DISPATCH]") and "tel:+919876543210" in field.get_body(preferencelist=("html",)).get_content()

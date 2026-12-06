@@ -62,10 +62,14 @@ export function ProfileForm({
     [locating, setLocating] = useState(false),
     [gpsMessage, setGpsMessage] = useState("");
   const mounted = useRef(true);
+  const lookup = useRef(0);
+  const edits = useRef<Partial<Record<keyof Address, number>>>({});
+  const [source, setSource] = useState("");
   useEffect(() => {
     mounted.current = true;
     return () => {
       mounted.current = false;
+      lookup.current += 1;
     };
   }, []);
   const query = location
@@ -81,6 +85,7 @@ export function ProfileForm({
         .filter(Boolean)
         .join(", ");
   function locate() {
+    setSource("");
     if (!navigator.geolocation) {
       setGpsMessage(
         "Location is unavailable on this browser. Enter the service address below.",
@@ -88,25 +93,52 @@ export function ProfileForm({
       return;
     }
     setLocating(true);
-    setGpsMessage("");
-    navigator.geolocation.getCurrentPosition(
-      (pos) => {
-        if (!mounted.current) return;
-        setLocation({ lat: pos.coords.latitude, lng: pos.coords.longitude });
-        setLocating(false);
-        setGpsMessage("Location pin captured. Check it in Maps before saving.");
-      },
-      (err) => {
-        if (!mounted.current) return;
-        setLocating(false);
-        setGpsMessage(
-          err.code === 1
-            ? "Location permission was declined. You can save your address using the fields below."
-            : "Your location could not be detected. Enter your address or try again.",
+    setGpsMessage("Finding your device location…");
+    const attempt = ++lookup.current;
+    const initialEdits = { ...edits.current };
+    const active = () => mounted.current && lookup.current === attempt;
+    async function captured(pos: GeolocationPosition) {
+      if (!active()) return;
+      const pin = { lat: pos.coords.latitude, lng: pos.coords.longitude };
+      setLocation(pin);
+      setGpsMessage("Pin captured. Looking up the street and locality…");
+      try {
+        const result = await request<{ address: Partial<Address>; source: string }>(
+          "/api/profile/reverse-geocode", { data: pin },
         );
-      },
-      { enableHighAccuracy: true, timeout: 12000, maximumAge: 60000 },
-    );
+        if (!active()) return;
+        setAddress((previous) => {
+          const updated = { ...previous };
+          for (const { key } of addressFields) {
+            const value = result.address[key];
+            if (value && edits.current[key] === initialEdits[key]) updated[key] = value;
+          }
+          return updated;
+        });
+        setSource(result.source);
+        setGpsMessage("Check the suggested address and house or flat number before saving.");
+      } catch (error) {
+        if (active()) setGpsMessage("Pin captured. " + errorMessage(error));
+      } finally {
+        if (active()) setLocating(false);
+      }
+    }
+    function position(highAccuracy: boolean) {
+      navigator.geolocation.getCurrentPosition(captured, (err) => {
+        if (!active()) return;
+        if (highAccuracy && (err.code === 2 || err.code === 3)) {
+          setGpsMessage("Looking for a location using your network…");
+          position(false);
+          return;
+        }
+        setLocating(false);
+        setLocation(null);
+        setGpsMessage(err.code === 1
+          ? "Location permission was declined. Type your address below to preview it in Maps and save."
+          : "Your device could not find a location. Type your service address to use it in Maps.");
+      }, { enableHighAccuracy: highAccuracy, timeout: 12000, maximumAge: 60000 });
+    }
+    position(true);
   }
   async function save(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
@@ -119,6 +151,8 @@ export function ProfileForm({
       return;
     }
     setBusy(true);
+    lookup.current += 1;
+    setLocating(false);
     setError("");
     try {
       await request("/api/profile", {
@@ -225,12 +259,14 @@ export function ProfileForm({
                     ? "Six-digit Indian pincode"
                     : undefined
                 }
-                onChange={(e) =>
+                onChange={(e) => {
+                  const value = e.target.value;
+                  edits.current[field.key] = (edits.current[field.key] || 0) + 1;
                   setAddress((prev) => ({
                     ...prev,
-                    [field.key]: e.target.value,
-                  }))
-                }
+                    [field.key]: value,
+                  }));
+                }}
               />
             </label>
           ))}
@@ -243,7 +279,7 @@ export function ProfileForm({
             <small>
               {location
                 ? location.lat.toFixed(5) + ", " + location.lng.toFixed(5)
-                : "Add your device location to help the specialist navigate."}
+                : "Detect your location to look up the address with Google Maps or OpenStreetMap."}
             </small>
           </div>
           <div className="button-line">
@@ -251,7 +287,7 @@ export function ProfileForm({
               type="button"
               className="neutral-btn"
               onClick={locate}
-              disabled={locating}
+              disabled={locating || busy}
             >
               <LocateFixed size={16} />
               {locating ? "Locating…" : "Detect my location"}
@@ -262,6 +298,9 @@ export function ProfileForm({
                 className="icon-btn"
                 aria-label="Remove location pin"
                 onClick={() => {
+                  lookup.current += 1;
+                  setLocating(false);
+                  setSource("");
                   setLocation(null);
                   setGpsMessage("Location pin removed.");
                 }}
@@ -270,7 +309,7 @@ export function ProfileForm({
               </button>
             )}
           </div>
-          {(location || (address.city && address.street)) && (
+          {query.trim() && (
             <a
               href={
                 "https://www.google.com/maps/search/?api=1&query=" +
@@ -283,6 +322,10 @@ export function ProfileForm({
             </a>
           )}
           {gpsMessage && <p role="status">{gpsMessage}</p>}
+          {source === "OpenStreetMap" && (
+            <small>Nearby address © <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noreferrer">OpenStreetMap contributors</a></small>
+          )}
+          {source === "Google Maps" && <small>Address from Google Maps</small>}
         </div>
       </fieldset>
       <div className="profile-actions">

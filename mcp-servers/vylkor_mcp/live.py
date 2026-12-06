@@ -237,26 +237,34 @@ class LiveTools:
         return {"spreadsheetId": sheet, "updatedRange": written, "rowNumber": number, "row": row,
                 "highlighted": highlight, "proofAccess": "public", "url": f"https://docs.google.com/spreadsheets/d/{sheet}/edit#gid={gid}&range={quote(address)}"}
 
-    async def create_service_document(self, args: JSON) -> JSON:
+    async def create_service_document(self, args: JSON, *, service_outcome: str = "") -> JSON:
         title = "Service summary · " + public_ref(self.session)
         folder = os.getenv("GOOGLE_SERVICE_DOC_FOLDER_ID") or os.getenv("GOOGLE_DRIVE_SOP_FOLDER_ID")
         policy = None
         if folder:
-            if not args.get("appliance"):
+            if not args.get("appliance") and not service_outcome:
                 raise ToolError("A known appliance is required to verify the service policy.")
-            policy = self.context.get("_bookingPolicy") or await booking_policy(self.gateway, args["appliance"])
+            if not service_outcome:
+                policy = self.context.get("_bookingPolicy") or await booking_policy(self.gateway, args["appliance"])
             created = await self.gateway.workspace("POST", DRIVE, body={"name": title, "parents": [folder],
                 "mimeType": "application/vnd.google-apps.document"}, params={"fields": "id"})
             doc_id = resource_id(created, "id")
-            text = f"Service reference: {public_ref(self.session)}\nAppliance: {args['appliance']}"
+            text = f"Service reference: {public_ref(self.session)}"
+            if service_outcome:
+                text += "\nOutcome: " + service_outcome
+            else:
+                text += "\nAppliance: " + args["appliance"]
             if args.get("slot"):
                 text += "\nTechnician visit (IST): " + slot_time(args["slot"]).isoformat()
-            text += policy_citation(policy)
+            elif args.get("issue"):
+                text += "\nService complaint received. No specialist visit has been scheduled."
+            if policy:
+                text += policy_citation(policy)
         else:
             # Private standalone documents are supported for existing operator installations.
             created = await self.gateway.workspace("POST", DOCS, body={"title": title})
             doc_id = resource_id(created, "documentId")
-            text = args["summary"]
+            text = service_outcome or args["summary"]
         url = f"{DOCS}/{path_id(doc_id)}"
         try:
             await self.gateway.workspace("POST", f"{url}:batchUpdate",

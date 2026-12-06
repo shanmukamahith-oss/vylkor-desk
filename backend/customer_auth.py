@@ -21,6 +21,7 @@ from google.oauth2 import id_token
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.requests import HTTPConnection
 
+from .geocoding import reverse_address
 from .storage import Doc, FirestoreStore, MemoryStore, Store, now
 
 SESSION = "__Host-vylkor-session"
@@ -228,6 +229,11 @@ def auth_router(store: Store) -> APIRouter:
         for name in (SESSION, CHALLENGE):
             response.delete_cookie(name, path="/", secure=True, httponly=True, samesite="lax")
         return {"signedOut": True}
+
+    @router.post("/profile/reverse-geocode")
+    async def geocode(body: Location, request: Request) -> Doc:
+        user = await identity_from_connection(request, store)
+        return await reverse_address(store, user["uid"], body.lat, body.lng)
 
     @router.put("/profile")
     async def profile(body: Profile, request: Request) -> Doc:

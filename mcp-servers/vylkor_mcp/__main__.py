@@ -10,6 +10,7 @@ from mcp.server import Server
 from mcp.server.stdio import stdio_server
 
 from . import TOOLS
+from .schema import COMPLAINT_STEPS
 
 
 async def main() -> None:
@@ -28,7 +29,7 @@ async def main() -> None:
     @server.list_tools()  # type: ignore[no-untyped-call,untyped-decorator]
     async def list_tools() -> list[types.Tool]:
         return [types.Tool(name=name, description=item["description"], inputSchema=item["parameters"])
-                for name, item in TOOLS.items()]
+                for name, item in TOOLS.items() if name not in COMPLAINT_STEPS]
 
     @server.call_tool()  # type: ignore[untyped-decorator]
     async def call_tool(name: str, arguments: dict[str, Any]) -> types.CallToolResult:

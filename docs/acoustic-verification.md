@@ -1,5 +1,17 @@
 # Acoustic verification
 
+## How an active web call handles a caller turn
+
+The browser waits for Gemini setup, a running audio context, the first capture frame and the first output render quantum before requesting speech. It plays one verified greeting. While the agent speaks, sustained near-end microphone activity can interrupt local playback immediately.
+
+Gemini’s nonempty input transcription starts a new customer turn. Microphone levels alone do not clear the previous transcript, cancel a tool or discard a pending receipt. English uses a longer provider silence window to accommodate addresses and visit times. The bridge checks the caller’s transcript against service policy and verifies tool results before releasing speech about a business action.
+
+The bridge tracks PCM sent to the browser separately from incoming model frames. The browser acceptance test measures rendered output independently. While a checked turn is unanswered it waits for an active generation or service transaction, then requests a native spoken reply again if output stalls. For a completed operation it reuses the original receipt without executing the tool again. After two playback retries the browser displays a reconnect notice. Cloud Run emits `voice_reply` events with the logical turn, a hashed session reference and a delivery, retry or stall outcome.
+
+During the December 6 hosted incident, four recognized caller utterances received local audio turn IDs 5, 35, 44 and 49. Intermediate microphone activity had been invalidating answers while Firestore was persisting the correctly recognized speech. The regression fixture injects 48 acoustic spikes while persistence is pending and verifies that the original case turn and verified receipt survive.
+
+## Previous acoustic benchmarks
+
 On December 6, 2026, Chrome streamed prerecorded Hinglish and Tanglish interruptions through the application’s microphone capture, WebSocket bridge and a real Vertex AI `gemini-3.8-live` session in `us-central1`. The agent used its configured native Kore voice throughout. The controlled runs used a localhost application, an in-memory caller profile and isolated business connectors. Vertex inference used the authorized GCP project. The runs consumed zero hosted daily call reservations.
 
 **Both direct requests passed during sustained menu speech.** At 6 dB Hinglish and 9 dB Tanglish, the browser stopped rendering Kore audio 69 ms after the fixture speech began in both trials. The detector measured 45 ms and 44 ms. First Gemini audio took 2,084 ms and 2,041 ms, and the first rendered answers arrived at 2,946 ms and 2,888 ms, respectively.

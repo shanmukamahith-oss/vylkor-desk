@@ -21,17 +21,22 @@ from vylkor_mcp import TOOLS, ToolError, ToolHub, validated
 from vylkor_mcp.common import IST, fingerprint, public_ref, slides_from_metrics, slot_time
 from datetime import datetime, timedelta
 from vylkor_mcp.live import LiveTools
+from vylkor_mcp.http import required_id
+from vylkor_mcp.mail import action_proofs, send_complaint_mail
+from vylkor_mcp.schema import COMPLAINT_STEPS
 from vylkor_mcp.search import booking_policy
 from vylkor_mcp.routing import dispatch
 from vylkor_mcp.zendesk import Zendesk, enabled as zendesk_enabled
 
 from .operations import CHANNELS, ROUTES, attach_escalation, durable_resource, handoff_phrase, is_connected, normalized, safe_failure
 
+from .call_menu import OFFER, OPTIONS, TARGETS, forwarding_phone, selected_option
+from .call_outcomes import final_case, public_outcome, upsert_service_ticket, verified_profile
 from .customer_auth import read as read_user_resource
 from .devices import diagnose_or_reset
 from .guardrails import evaluate
 from .storage import Doc, Store, now
-from .text_intent import CANCEL, confirmed, intent, resolved_text
+from .text_intent import APPLIANCES, CANCEL, confirmed, intent, resolved_text
 
 STOPPED = {"escalated", "supervisor", "completed", "resolved"}
 class DeskError(Exception):
@@ -50,7 +55,7 @@ def line(doc: Doc, speaker: str, text: str, turn: str | None = None) -> None:
     doc["transcript"].append(dict(id=turn or uid(), speaker=speaker, text=text[:2400], time=now()))
 
 
-def caller_input(doc: Doc, text: str, turn_id: str | None = None) -> None:
+def caller_input(doc: Doc, text: str, turn_id: str | None = None, *, final: bool = True) -> None:
     if doc["status"] in {"completed", "resolved"}:
         raise DeskError("This call is complete.")
     if doc["status"] == "ready":
@@ -65,6 +70,10 @@ def caller_input(doc: Doc, text: str, turn_id: str | None = None) -> None:
         previous["text"] = text[:2400]
     turns = [t["text"] for t in doc["transcript"] if t["speaker"] == "caller"]
     for kind, detail in evaluate(turns):
+        if not final and kind != "safety":
+            continue
+        if kind == "manual" and re.search(r"\b(?:do not|don['’]?t|never)\s+(?:want|need|forward|transfer|connect|escalate|call|speak|talk)\b", text, re.I):
+            continue
         if all(r["kind"] != kind for r in doc["risks"]):
             doc["risks"].append(dict(kind=kind, detail=detail, time=now()))
     if doc["risks"] and doc["status"] != "supervisor":
@@ -73,7 +82,10 @@ def caller_input(doc: Doc, text: str, turn_id: str | None = None) -> None:
         doc["summary"] = "Supervisor review requested. " + " ".join(r["detail"] for r in doc["risks"])
 
 
-def allow_agent(doc: Doc) -> None:
+def allow_agent(doc: Doc, tool: str = "") -> None:
+    if (tool == "get_ticket_status" and doc["status"] == "escalated"
+            and (doc.get("escalation") or {}).get("status") == "waiting" and not doc.get("_phoneEnded")):
+        return
     if doc["status"] in STOPPED:
         raise DeskError("Autonomous actions are paused for this call.")
 
@@ -164,8 +176,11 @@ class Desk:
         return metrics
 
     async def snapshot(self, doc: Doc) -> Doc:
+        forward = doc.get("forwarding") or {}
+        number = forwarding_phone(forward["target"]) if forward else ""
+        card = {"forwarding": {**forward, "phone": number, "telUrl": "tel:" + number if number else ""}} if forward else {}
         return {**{k: v for k, v in doc.items() if not k.startswith("_")},
-                "revision": doc["_rev"], "metrics": await self.metrics(doc["mode"])}
+                **card, "revision": doc["_rev"], "metrics": await self.metrics(doc["mode"])}
 
     async def get(self, sid: str) -> Doc:
         return await self.snapshot(await self.store.get(sid))
@@ -176,13 +191,105 @@ class Desk:
             self._metric_cache.pop(doc["mode"], None)
         return await self.snapshot(doc)
 
-    async def input_text(self, sid: str, text: str, turn_id: str | None = None, *, wait_dispatch: bool = True) -> Doc:
-        result = await self.change(sid, lambda d: caller_input(d, text[:2400], turn_id), recount=turn_id is None)
-        if result.get("escalation") and result["escalation"]["routingStatus"] == "pending":
-            task = self._schedule_dispatch(sid)
-            if wait_dispatch:
-                return await asyncio.shield(task)
-        return result
+    @staticmethod
+    def _select(doc: Doc, option: str, appliance: str = "") -> None:
+        if option == "continue":
+            doc["handoffOffer"] = {"active": False, "reason": ""}
+            return
+        doc["serviceMenu"] = {"option": option, "label": OPTIONS[option], "appliance": appliance}
+        if option not in TARGETS:
+            return
+        target = TARGETS[option]
+        reason = "TECHNICAL_SPECIALIST" if target == "specialist" else "MANUAL_REQUEST"
+        old = doc.get("escalation") or {}
+        if target == "specialist" and old and old["reason"] != reason:
+            # A customer can choose a specialist while a mandatory safety/billing supervisor stays assigned.
+            if not doc.get("_specialistCase"):
+                shell = {**doc, "risks": [], "escalation": None, "actions": []}
+                separate = attach_escalation(shell, reason)
+                separate.update(reference="ESC-" + fingerprint(doc["id"], "technical-handoff")[:12].upper(), independent=True)
+                separate["id"] = separate["reference"]
+                doc["_specialistCase"] = separate
+            case = doc["_specialistCase"]
+        else:
+            case = attach_escalation(doc, reason)
+        if not verified_profile(doc) and doc.get("sourceChannel") == "google-cx" and re.fullmatch(r"\+[1-9]\d{7,14}", str(doc.get("_phoneCallback", ""))):
+            case["callbackPhone"] = doc["_phoneCallback"]
+        if (doc.get("forwarding") or {}).get("target") != target:
+            doc["forwarding"] = {"target": target, "status": "requested" if doc.get("sourceChannel") == "google-cx" else
+                                 ("direct_dial" if forwarding_phone(target) else "requested"),
+                                 "ticketId": case["reference"], "queue": case["route"], "zendeskTicketId": case.get("zendeskTicketId")}
+        doc["handoffOffer"] = {"active": False, "reason": ""}
+
+    async def select_menu(self, sid: str, option: str | int, *, appliance: str = "", turn_id: str | None = None,
+                          wait_dispatch: bool = True) -> Doc:
+        number = str(option)
+        if number not in OPTIONS or appliance and appliance.casefold() not in APPLIANCES:
+            raise DeskError("Choose an available service menu option and appliance.", 422)
+        appliance = APPLIANCES[appliance.casefold()] if appliance else ""
+        def choose(doc: Doc) -> None:
+            if doc["status"] in {"completed", "resolved", "supervisor"}:
+                raise DeskError("This call is no longer accepting menu selections.")
+            description = OPTIONS[number] + (" · " + appliance if appliance else "")
+            if turn_id and any(t["id"] == turn_id and t["speaker"] == "caller" for t in doc["transcript"]):
+                if any(t["id"] == turn_id and t["text"] != description for t in doc["transcript"]):
+                    raise DeskError("This call selection was already used.")
+                return
+            if doc["status"] == "ready":
+                doc["status"] = "active"
+            line(doc, "caller", description, turn_id)
+            self._select(doc, number, appliance)
+        doc = await self.store.update(sid, choose)
+        return await self._after_input(doc, wait_dispatch)
+
+    async def request_forward(self, sid: str, target: str, *, turn_id: str | None = None, wait_dispatch: bool = True) -> Doc:
+        if target == "continue":
+            return await self.input_text(sid, "Continue with Vylkor Desk", turn_id, wait_dispatch=wait_dispatch)
+        if target not in TARGETS.values():
+            raise DeskError("Choose a technical specialist or supervisor.", 422)
+        return await self.select_menu(sid, "5" if target == "specialist" else "0", turn_id=turn_id, wait_dispatch=wait_dispatch)
+
+    async def note_transfer(self, sid: str, target: str, status: str) -> Doc:
+        if status not in {"transfer_requested", "callback_requested"}:
+            raise DeskError("Unknown telephone transfer outcome.", 422)
+        def observed(doc: Doc) -> None:
+            record = doc.get("forwarding") or {}
+            if target not in TARGETS.values() or record.get("target") != target or doc.get("sourceChannel") != "google-cx":
+                raise DeskError("No matching telephone transfer was requested.")
+            record["status"] = status
+            case = doc.get("_specialistCase") if target == "specialist" and doc.get("_specialistCase") else doc.get("escalation")
+            if case and status == "callback_requested":
+                case.update(callbackRequested=True, updatedAt=now())
+        doc = await self.store.update(sid, observed)
+        case_key = "_specialistCase" if target == "specialist" and doc.get("_specialistCase") else "escalation"
+        if status == "callback_requested":
+            return await asyncio.shield(self._schedule_dispatch(sid, case_key))
+        return await self.snapshot(doc)
+
+    async def input_text(self, sid: str, text: str, turn_id: str | None = None, *, wait_dispatch: bool = True, final: bool = True) -> Doc:
+        def record(doc: Doc) -> None:
+            offered = bool((doc.get("handoffOffer") or {}).get("active"))
+            choice = selected_option(text, offered=offered) if final else ""
+            prior_risks = {r["kind"] for r in doc["risks"]}
+            caller_input(doc, text[:2400], turn_id, final=final)
+            if doc["status"] == "supervisor":
+                return
+            if choice:
+                self._select(doc, choice)
+            elif new_risk := next((r["kind"] for r in doc["risks"] if r["kind"] not in prior_risks), ""):
+                doc["handoffOffer"] = {"active": True, "reason": new_risk}
+            elif final and OFFER.search(text):
+                doc["handoffOffer"] = {"active": True, "reason": "unresolved"}
+        doc = await self.store.update(sid, record)
+        return await self._after_input(doc, wait_dispatch)
+
+    async def _after_input(self, doc: Doc, wait: bool) -> Doc:
+        jobs = [self._schedule_dispatch(doc["id"], key) for key in ("escalation", "_specialistCase")
+                if (doc.get(key) or {}).get("routingStatus") == "pending"]
+        if jobs and wait:
+            await asyncio.gather(*(asyncio.shield(job) for job in jobs))
+            return await self.get(doc["id"])
+        return await self.snapshot(doc)
 
     async def inbox(self, limit: int = 50) -> list[Doc]:
         return await self.store.inbox(max(1, min(100, limit)))
@@ -222,7 +329,8 @@ class Desk:
                 doc["escalation"].update(status="resolved", updatedAt=now())
             doc["summary"] = "Supervisor resolved the call."
             line(doc, "system", doc["summary"])
-        return await self.change(sid, close, recount=True)
+        await self.change(sid, close, recount=True)
+        return await self._final_confirmation(sid)
 
 
     async def agent_text(self, sid: str, text: str) -> Doc:
@@ -316,7 +424,37 @@ class Desk:
                     # An unconfirmed result must stay unknown when the call ends.
                     doc["_fixed"] = None
             doc.pop("_voiceClaim", None)
-        return await self.change(sid, done, recount=True)
+        ended = await self.store.update(sid, done)
+        self._metric_cache.pop(ended["mode"], None)
+        if token and not hmac.compare_digest(ended["_token"], hashlib.sha256(token.encode()).hexdigest()):
+            return await self.snapshot(ended)
+        return await self._final_confirmation(sid)
+
+    async def _final_confirmation(self, sid: str) -> Doc:
+        def reserve(doc: Doc) -> None:
+            if (not verified_profile(doc) or not is_connected(doc) or self.store.name != "firestore"
+                    or not zendesk_enabled() or not any(t["speaker"] == "caller" for t in doc["transcript"])):
+                return
+            if doc.get("escalation") or doc.get("_closingCase"):
+                return
+            receipts = action_proofs(doc)
+            previous = receipts.get("send_receipt") or (receipts.get("send_complaint_receipt") if not doc.get("_fixed") else None)
+            if previous:
+                doc["finalConfirmation"] = {"status": "accepted", "messageId": previous.get("messageId"),
+                                            "reference": previous.get("ticketId"), "workflow": "service-receipt"}
+                return
+            # A Calendar or Gmail write with an uncertain outcome must be reconciled on the
+            # original workflow. Never send another confirmation or open a parallel ticket.
+            if any(a["tool"] in {"book_dispatch", "send_receipt", "send_complaint_receipt"} for a in doc["actions"]) and not doc.get("_fixed"):
+                doc["finalConfirmation"] = {"status": "review_needed", "workflow": "service-receipt"}
+                return
+            doc["_closingCase"] = final_case(doc)
+        doc = await self.store.update(sid, reserve)
+        if (doc.get("_closingCase") or {}).get("routingStatus") == "pending":
+            return await asyncio.shield(self._schedule_dispatch(sid, "_closingCase"))
+        if (doc.get("escalation") or {}).get("routingStatus") == "pending":
+            return await asyncio.shield(self._schedule_dispatch(sid))
+        return await self.snapshot(doc)
 
     async def takeover(self, sid: str) -> Doc:
         def take(doc: Doc) -> None:
@@ -333,14 +471,15 @@ class Desk:
             line(doc, "supervisor", "I have taken over this call and received its transcript and tool history.")
         return await self.change(sid, take)
 
-    def _schedule_dispatch(self, sid: str) -> asyncio.Task[Doc]:
-        task = self._dispatch_tasks.get(sid)
+    def _schedule_dispatch(self, sid: str, case_key: str = "escalation") -> asyncio.Task[Doc]:
+        key = sid + "/" + case_key
+        task = self._dispatch_tasks.get(key)
         if task is None or task.done():
-            task = asyncio.create_task(self._dispatch_routes(sid))
-            self._dispatch_tasks[sid] = task
+            task = asyncio.create_task(self._dispatch_routes(sid, case_key))
+            self._dispatch_tasks[key] = task
             def discard(done: asyncio.Task[Doc]) -> None:
-                if self._dispatch_tasks.get(sid) is done:
-                    self._dispatch_tasks.pop(sid, None)
+                if self._dispatch_tasks.get(key) is done:
+                    self._dispatch_tasks.pop(key, None)
                 if not done.cancelled():
                     done.exception()
             task.add_done_callback(discard)
@@ -367,38 +506,71 @@ class Desk:
         case = doc["escalation"]
         if not is_connected(doc) or self.store.name != "firestore":
             raise ToolError("Live escalation routing requires Firestore and enabled connectors.")
+        if channel == "ticket":
+            return await upsert_service_ticket(self.store, doc, case)
         async with httpx.AsyncClient(timeout=12, follow_redirects=False) as client:
-            return await dispatch(LiveTools(client, doc["id"]), channel, case, doc)
+            live = LiveTools(client, doc["id"], doc)
+            if channel == "document":
+                return await live.create_service_document({}, service_outcome=public_outcome(case))
+            details = {**doc, "_forwardPhone": forwarding_phone((doc.get("forwarding") or {}).get("target", "")),
+                       "_routePhone": forwarding_phone("specialist" if case["reason"] == "TECHNICAL_SPECIALIST" else "supervisor")}
+            return await dispatch(live, channel, case, details)
 
-    async def _dispatch_routes(self, sid: str) -> Doc:
+    async def _dispatch_routes(self, sid: str, case_key: str = "escalation") -> Doc:
         doc = await self.store.get(sid)
-        case = doc["escalation"]
+        case = doc[case_key]
         route_reason = case["reason"]
-        channels = ["gmail", "ledger"]
-        if zendesk_enabled():
-            channels.append("zendesk")
+        closing = route_reason == "SERVICE_COMPLETE"
+        specialist = route_reason == "TECHNICAL_SPECIALIST"
+        channels = ["ledger"]
+        if not closing and not specialist:
+            channels.append("gmail")
+        if zendesk_enabled() or specialist or closing:
+            channels.extend(("ticket", "document"))
         if case.get("callbackRequested"):
             channels.append("calendar")
+        confirm_customer = zendesk_enabled() and verified_profile(doc)
         async def send(channel: str) -> None:
             attempt = uid()
             def reserve(current: Doc) -> None:
-                record = current["escalation"]
+                record = current[case_key]
                 if record["reason"] != route_reason or any(r["name"] == channel and r.get("reason") == route_reason for r in record["dispatches"]):
                     return
                 if channel == "zendesk" and any(r["name"] == "zendesk" and r["status"] == "running"
                                                  for r in record["dispatches"]):
                     # The original sender will dispatch the upgraded route after its ticket readback.
                     return
+                if channel == "customer_email" and not any(
+                    r["name"] == "zendesk" and r["reason"] == route_reason and r["status"] != "running"
+                    for r in record["dispatches"]
+                ):
+                    # A concurrent dispatcher still owns the ticket readback for this reason.
+                    return
+                required = {"document", "ticket", "ledger"} if channel in {"zendesk", "customer_email"} else set()
+                if channel == "customer_email" or specialist and channel == "gmail" and zendesk_enabled():
+                    required.add("zendesk")
+                for dependency in required:
+                    receipt: Doc = next((r for r in record["dispatches"] if r["name"] == dependency and r.get("reason") == route_reason), {})
+                    if not receipt or receipt.get("status") == "running":
+                        return
                 stamp = now()
                 record["dispatches"].append({"id": attempt, "name": channel, "reason": route_reason,
                     "provider": CHANNELS[channel], "status": "running", "success": False,
                     "timestamp": stamp, "mode": current["mode"], "externalId": None, "proofUrl": None, "data": {}})
                 record["updatedAt"] = stamp
             claimed = await self.store.update(sid, reserve)
-            if not any(r["id"] == attempt for r in claimed["escalation"]["dispatches"]):
+            if not any(r["id"] == attempt for r in claimed[case_key]["dispatches"]):
                 return
             try:
-                raw = await self._notify(channel, claimed)
+                raw = await self._notify(channel, {**claimed, "escalation": claimed[case_key]})
+                if channel == "zendesk" and raw.get("zendeskTicketId"):
+                    ticket = next((r.get("data", {}).get("ticketId") for r in claimed[case_key]["dispatches"] if r["name"] == "ticket" and r.get("success")), "")
+                    if ticket:
+                        def link(row: Doc) -> None:
+                            if row.get("sessionId") != sid or row.get("customerUid") != claimed.get("customerUid"):
+                                raise ToolError("The Zendesk binding requires ownership review.")
+                            row.update({k: raw[k] for k in ("zendeskTicketId", "zendeskExternalId", "zendeskTenant")})
+                        await self.store.resource("tickets", ticket, link)
                 result = normalized(channel, raw, claimed["mode"], CHANNELS[channel])
                 if channel == "zendesk" and not raw.get("routingVerified"):
                     result.update(status="partial", success=False,
@@ -408,17 +580,35 @@ class Desk:
                           "externalId": None, "proofUrl": None, "timestamp": now(), "data": {},
                           "error": safe_failure(exc, doc["mode"] == "live")}
             def finish(current: Doc) -> None:
-                record = current["escalation"]
+                record = current[case_key]
                 item = next(r for r in record["dispatches"] if r["id"] == attempt)
                 item.update(result)
                 if channel == "zendesk" and result.get("zendeskTicketId"):
                     for field in ("zendeskTicketId", "zendeskTenant", "zendeskExternalId"):
                         record[field] = result[field]
+                forward = current.get("forwarding") or {}
+                if forward.get("queue") == record["route"]:
+                    if result.get("zendeskTicketId"):
+                        forward["zendeskTicketId"] = result["zendeskTicketId"]
+                    if channel == "ticket" and result.get("ticketId") and specialist:
+                        forward["ticketId"] = result["ticketId"]
+                if channel == "customer_email":
+                    current["finalConfirmation"] = {"status": "accepted" if result.get("success") else "review_needed",
+                        "messageId": result.get("messageId"), "reference": record["reference"], "workflow": route_reason}
                 record["updatedAt"] = now()
             await self.store.update(sid, finish)
         await asyncio.gather(*(send(channel) for channel in channels))
+        if zendesk_enabled():
+            channels.append("zendesk")
+            await send("zendesk")
+        if specialist:
+            channels.append("gmail")
+            await send("gmail")
+        if confirm_customer:
+            channels.append("customer_email")
+            await send("customer_email")
         def settle(current: Doc) -> None:
-            record = current["escalation"]
+            record = current[case_key]
             if record["reason"] != route_reason:
                 return
             current_routes = [r for r in record["dispatches"] if r["reason"] == route_reason]
@@ -426,9 +616,11 @@ class Desk:
                 return
             record["routingStatus"] = "verified" if all(r["success"] for r in current_routes) else "partial"
             accepted = any(r["name"] == "gmail" and r["success"] for r in current_routes)
+            if closing:
+                return
             record["alertAccepted"] = accepted
             record["confirmation"] = handoff_phrase(current, record, accepted)
-            if current["status"] == "escalated":
+            if current["status"] == "escalated" and case_key == "escalation":
                 current["summary"] = record["confirmation"]
             if current["mode"] == "live":
                 key = "escalation/" + record["reason"]
@@ -436,12 +628,12 @@ class Desk:
                 if action is None:
                     action = self.action(uid(), "escalate_to_supervisor", {"reason": route_reason}, "live", key)
                     current["actions"].append(action)
-                receipt = self._handoff_result(current)
+                receipt = self._handoff_result({**current, "escalation": record})
                 self._finish_action(action, receipt, "Escalated" if receipt["success"] else "Review needed")
         settled = await self.store.update(sid, settle)
-        if settled["escalation"]["reason"] != route_reason or (
-                settled["escalation"].get("callbackRequested") and "calendar" not in channels):
-            return await self._dispatch_routes(sid)
+        if settled[case_key]["reason"] != route_reason or (
+                settled[case_key].get("callbackRequested") and "calendar" not in channels):
+            return await self._dispatch_routes(sid, case_key)
         return await self.snapshot(settled)
 
     def _handoff_result(self, doc: Doc) -> Doc:
@@ -505,7 +697,14 @@ class Desk:
                     raise ToolError("Ticket ownership could not be verified.")
                 record.update(state="resolved", updatedAt=now(), latestUpdate=args["resolution"])
             await self.store.resource("tickets",ticket,close)
-        return {"externalId":ticket or public_ref(sid), "confirmation":"I have recorded that your issue was resolved during this contact.", "firstContactFix":True}
+        completion = await self._final_confirmation(sid)
+        mail = completion.get("finalConfirmation") or {}
+        sent = mail.get("status") == "accepted"
+        return {"externalId": ticket or mail.get("reference") or public_ref(sid),
+                "confirmation": "I have recorded that your issue was resolved during this contact." +
+                                (" Your service summary has been emailed." if sent else ""),
+                "firstContactFix": True, "customerEmailAccepted": sent}
+
 
     async def _ticket_status(self, args: Doc, doc: Doc) -> Doc:
         owner = doc.get("customerUid")
@@ -621,23 +820,17 @@ class Desk:
                 await self.store.record_booking({"customerUid":owner, "sessionId":sid, "reference":ref,
                     "ticketId":tid, "appliance":args["appliance"], "slot":booking["slot"], "status":"scheduled",
                     "eventId":booking["eventId"], "queue":"Technical Specialist Dispatch", "latestUpdate":summary, "updatedAt":now()})
-                async def document_and_zendesk() -> list[Doc]:
-                    if isinstance(source,BaseException):
-                        # A failed source read is safe to retry within document creation.
-                        selected = None
-                    else:
-                        selected = source
-                    document = await step("create_service_document", {**details,"appliance":args["appliance"],"summary":summary},selected)
-                    results = [document]
-                    if document["success"] and zendesk_enabled():
-                        results.append(await step("sync_zendesk_booking", details))
-                    return results
-                ledger, mirror, paperwork = await asyncio.gather(
+                selected = None if isinstance(source, BaseException) else source
+                paperwork = [
                     step("append_ledger", {**details,"appliance":args["appliance"],"customer":"Service caller"}),
-                    step("publish_visit_reference", details), document_and_zendesk())
-                parts.extend([ledger, mirror, *paperwork])
-                if paperwork[0]["success"]:
-                    # Both recipients need verified links; an unavailable integration is identified in the mail.
+                    step("publish_visit_reference", details),
+                    step("create_service_document", {**details, "appliance": args["appliance"], "summary": summary}, selected)]
+                if os.getenv("GOOGLE_SLIDES_ID"):
+                    paperwork.append(step("generate_slides", {}))
+                parts.extend(await asyncio.gather(*paperwork))
+                if any(p["name"] == "create_service_document" and p["success"] for p in parts):
+                    if zendesk_enabled():
+                        parts.append(await step("sync_zendesk_booking", details))
                     parts.extend(await asyncio.gather(step("send_receipt",details),step("send_dispatch",details)))
         elapsed = round((time.monotonic()-started)*1000)
         await self.store.update(sid, lambda current: current.update(workspaceToolMs=elapsed))
@@ -647,7 +840,7 @@ class Desk:
                     "externalId":ticket.get("ticketId"), "proofUrl":None, "steps":outputs, "data":{"steps":outputs},
                     "confirmation":"An appointment has not been verified.", "error":parts[-1].get("error","Booking failed."), "workspaceToolMs":elapsed}
         by_name = {p["name"]:p for p in parts if p["success"]}
-        complete = len(by_name) == (8 if zendesk_enabled() else 7)
+        complete = len(by_name) == 7 + int(zendesk_enabled()) + int(bool(os.getenv("GOOGLE_SLIDES_ID")))
         ledger = by_name.get("append_ledger",{})
         document = by_name.get("create_service_document",{})
         email = by_name.get("send_receipt",{})
@@ -665,6 +858,8 @@ class Desk:
                "workspaceToolMs":elapsed}
         if zd := by_name.get("sync_zendesk_booking"):
             raw.update(zendeskTicketId=zd["zendeskTicketId"], customerZendeskUrl=zd["customerUrl"])
+        if deck := by_name.get("generate_slides"):
+            raw.update(presentationId=deck["presentationId"], presentationUrl=deck.get("proofUrl"))
         result = normalized("book_service_visit",raw,mode,"Google Workspace")
         if not complete:
             result.update(success=False,status="partial",error="Calendar booked. One or more dependent steps require review.")
@@ -683,15 +878,34 @@ class Desk:
             raw = await self._record_resolution(sid,args,doc)
         elif name == "prepare_service_visit":
             raw = await self._prepare_visit(sid,args,doc)
-        elif name == "sync_zendesk_booking":
+        elif name in {"sync_zendesk_booking", "sync_zendesk_complaint"}:
+            ticket_id = args["ticketId"]
+            existing = await read_user_resource(self.store, "tickets", ticket_id)
+            if existing.get("customerUid") != doc.get("customerUid") or existing.get("sessionId") != sid:
+                raise ToolError("Cannot link a Zendesk ticket outside this customer session.")
             async with httpx.AsyncClient(timeout=12) as client:
-                raw = await Zendesk(client).booking(doc, args)
+                provider = Zendesk(client)
+                if name == "sync_zendesk_booking":
+                    raw = await provider.booking({**doc, "_complaintZendesk": existing}, args)
+                else:
+                    raw = await provider.complaint(doc, self._complaint_links(args, doc), ticket_id)
             def link(ticket: Doc) -> None:
                 if ticket.get("customerUid") != doc.get("customerUid") or ticket.get("sessionId") != sid:
                     raise ToolError("Cannot bind a Zendesk ticket outside this customer session.")
                 for field in ("zendeskTicketId", "zendeskTenant", "zendeskExternalId"):
                     ticket[field] = raw[field]
             await self.store.resource("tickets", args["ticketId"], link)
+        elif name in COMPLAINT_STEPS:
+            async with httpx.AsyncClient(timeout=18) as client:
+                live = LiveTools(client, sid, doc)
+                if name == "create_complaint_document":
+                    raw = await live.create_service_document({**args, "summary": "Complaint received. No visit scheduled."})
+                elif name == "append_complaint_ledger":
+                    raw = await live.write_row(required_id("GOOGLE_SHEET_ID"), os.getenv("GOOGLE_SHEET_RANGE", "Service!A:F"),
+                                               [public_ref(sid), args["appliance"], "", "COMPLAINT RECEIVED"])
+                else:
+                    raw = await send_complaint_mail(live.gateway, sid, doc, args["ticketId"],
+                            action_proofs(doc).get("sync_zendesk_complaint", {}), self._complaint_links(args, doc))
         elif name in {"create_ticket","update_ticket"}:
             raw = await durable_resource(self.store,name,args,sid,doc.get("customerUid",""))
         else:
@@ -701,6 +915,37 @@ class Desk:
         if name == "generate_slides":
             raw["metrics"] = args["metrics"]
         return normalized(name,raw,"live",TOOLS[name]["provider"])
+
+    @staticmethod
+    def _complaint_links(args: Doc, doc: Doc) -> Doc:
+        proofs = action_proofs(doc)
+        return {**args, "documentUrl": proofs.get("create_complaint_document", {}).get("proofUrl"),
+                "ledgerUrl": proofs.get("append_complaint_ledger", {}).get("proofUrl")}
+
+    async def _complaint(self, sid: str, args: Doc, call_id: str | None) -> Doc:
+        ticket = await self.invoke(sid, "create_ticket", args, call_id, _within_booking=True)
+        if not ticket.get("success"):
+            return ticket
+        state = await self.store.get(sid)
+        if any(a["tool"] == "book_service_visit" for a in state["actions"]):
+            return ticket
+        original = next(a["payload"]["arguments"] for a in state["actions"] if a["tool"] == "create_ticket")
+        details = {"ticketId": ticket["ticketId"], "appliance": original["appliance"], "issue": original["issue"]}
+        async def step(name: str) -> Doc:
+            return await self.invoke(sid, name, details, _within_booking=True)
+        steps = list(await asyncio.gather(step("create_complaint_document"), step("append_complaint_ledger")))
+        if zendesk_enabled():
+            steps.append(await step("sync_zendesk_complaint"))
+        if all(s.get("success") for s in steps):
+            steps.append(await step("send_complaint_receipt"))
+        result = {**ticket, "steps": [self._short(s) for s in steps]}
+        if zd := next((s for s in steps if s["name"] == "sync_zendesk_complaint" and s["success"]), None):
+            result.update(zendeskTicketId=zd["zendeskTicketId"], customerZendeskUrl=zd["customerUrl"])
+        if all(s.get("success") for s in steps):
+            result["confirmation"] = f"I’ve recorded your complaint as {ticket['ticketId']} and sent your confirmation by email."
+        else:
+            result.update(success=False, status="partial", confirmation=f"I’ve recorded your complaint as {ticket['ticketId']}. Some confirmation details are still pending.")
+        return result
 
     async def invoke(self, sid: str, name: str, args: Doc, call_id: str | None = None, *, _within_booking: bool = False, _policy: Doc | None = None) -> Doc:
         if name not in TOOLS:
@@ -713,6 +958,10 @@ class Desk:
             args = validated(name, args, sid)
         except ToolError as exc:
             raise DeskError(str(exc), 422) from exc
+        if name == "create_ticket" and not _within_booking:
+            return await self._complaint(sid, args, call_id)
+        if name in COMPLAINT_STEPS and not _within_booking:
+            raise DeskError("This action runs inside a registered complaint workflow.", 422)
         if name in {"book_dispatch", "publish_visit_reference", "create_service_document", "append_ledger", "send_receipt", "send_dispatch", "sync_zendesk_booking"} and not _within_booking:
             raise DeskError("This action runs inside a customer-confirmed specialist booking.",422)
         if name == "book_service_visit":
@@ -730,10 +979,11 @@ class Desk:
         if name == "diagnose_or_reset_appliance" and args["operation"] == "diagnose":
             reads.add(name)
         once = {"book_service_visit", "create_ticket", "book_dispatch", "publish_visit_reference", "append_ledger", "create_service_document", "send_receipt", "send_dispatch", "sync_zendesk_booking"}
+        once.update(COMPLAINT_STEPS)
         semantic = {} if name in once else args
         key = fingerprint(sid, name, semantic) if name not in reads else fingerprint(sid, name, {"observation": call_id or aid})
         def reserve(doc: Doc) -> None:
-            allow_agent(doc)
+            allow_agent(doc, name)
             bind_call(doc, call_id, name, args)
             if name == "book_service_visit" and not any(a["tool"] == name for a in doc["actions"]):
                 offer = doc.get("_visitOffer") or {}
@@ -747,7 +997,7 @@ class Desk:
                         for kind, detail in evaluate([item]):
                             if all(r["kind"] != kind for r in doc["risks"]):
                                 doc["risks"].append(dict(kind=kind, detail=detail, time=now()))
-            if doc["risks"]:
+            if doc["risks"] and name != "get_ticket_status":
                 attach_escalation(doc)
                 return
             if args.get("ticketId") and not any(a["tool"] == "create_ticket" and a["payload"].get("result", {}).get("ticketId") == args["ticketId"]
@@ -765,14 +1015,15 @@ class Desk:
                 return
             if len(doc["actions"]) >= 32:
                 raise DeskError("Call action limit reached.", 429)
-            doc["status"] = "active"
+            if doc["status"] == "ready":
+                doc["status"] = "active"
             item = self.action(aid, name, args, doc["mode"], key)
             item["callId"] = call_id
             doc["actions"].append(item)
         doc = await self.store.update(sid, reserve)
-        if doc["status"] == "escalated":
+        if doc["status"] == "escalated" and name != "get_ticket_status":
             await asyncio.shield(self._schedule_dispatch(sid))
-        allow_agent(doc)
+        allow_agent(doc, name)
         action = next(a for a in doc["actions"] if a["requestKey"] == key)
         if action["id"] != aid:
             if action["status"] == "Running":
@@ -784,7 +1035,7 @@ class Desk:
                 raise DeskError("This action already has an attempt. Reconcile the receipt before retrying.")
             return copy.deepcopy(result)
         try:
-            allow_agent(await self.store.get(sid))
+            allow_agent(await self.store.get(sid), name)
             result = payload_for_export(await self._run_provider(sid,name,args,{**doc,"_bookingPolicy":_policy} if _policy else doc))
             status = TOOLS[name]["status"] if result["success"] else "Review needed"
         except Exception as exc:

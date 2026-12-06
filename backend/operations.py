@@ -14,9 +14,10 @@ ROUTES = {
     "HIGH_VALUE_REFUND": ("Billing & Refund Supervisor", "high"),
     "CUSTOMER_ANGER": ("Frontline Escalation Supervisor", "high"),
     "MANUAL_REQUEST": ("Frontline Escalation Supervisor", "normal"),
+    "TECHNICAL_SPECIALIST": ("Technical Specialist Live Transfer", "high"),
 }
 REASON = {"safety": "SAFETY_HAZARD", "refund": "HIGH_VALUE_REFUND", "anger": "CUSTOMER_ANGER", "manual": "MANUAL_REQUEST"}
-CHANNELS = {"gmail": "Gmail", "ledger": "Google Sheets", "calendar": "Google Calendar", "zendesk": "Zendesk Support"}
+CHANNELS = {"document": "Google Docs", "ticket": "Firestore ticketing", "gmail": "Gmail", "customer_email": "Gmail customer confirmation", "ledger": "Google Sheets", "calendar": "Google Calendar", "zendesk": "Zendesk Support"}
 
 
 def is_connected(doc: Doc) -> bool:
@@ -42,14 +43,14 @@ def handoff_phrase(doc: Doc, record: Doc, accepted: bool | None) -> str:
             language = "TANGLISH"
     ref, team = record["reference"], record["route"]
     if language in {"HINDI", "HINGLISH"}:
-        greeting = f"Aapka escalation reference {ref} hai. {team} ko case assign hua hai. Main line par hoon."
+        greeting = f"Aapko jo pareshaani hui uske liye afsos hai. Aapka case {team} ke paas hai, aur reference {ref} hai."
         delivery = " Gmail ne supervisor ka alert accept kiya hai." if accepted else " Email ki pushti abhi nahi hui hai."
     elif language in {"TAMIL", "TANGLISH"}:
-        greeting = f"Ungal escalation reference {ref}. {team} unga case-ai paarpaanga. Naan line-la irukken."
+        greeting = f"Ungalukku siramam erpattadharku varundhugiren. {team} unga case-ai paarpaanga, unga reference {ref}."
         delivery = " Supervisor alert-ai Gmail accept seidhadhu." if accepted else " Email anuppiyadhu innum urudhi aagala."
     else:
-        greeting = f"Your escalation reference is {ref}. Assigned to {team}. I am staying on the call."
-        delivery = " Gmail accepted the supervisor alert." if accepted else " The supervisor email is unverified."
+        greeting = f"I’m sorry for the trouble. I’ve routed your case to the {team} under reference {ref}."
+        delivery = " Gmail accepted the supervisor alert." if accepted else " The supervisor’s email alert is pending confirmation."
     return greeting + (delivery if accepted is not None else "")
 
 

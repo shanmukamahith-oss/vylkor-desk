@@ -1,7 +1,5 @@
 """Dispatch supervisor notifications to operator-configured destinations."""
-import base64
 from datetime import datetime, timedelta
-from email.headerregistry import Address
 from email.message import EmailMessage
 import os
 from urllib.parse import quote
@@ -9,6 +7,7 @@ from urllib.parse import quote
 from .common import IST, ToolError, configured, fingerprint
 from .http import path_id, required_id, resource_id
 from .live import CALENDAR, LiveTools
+from .mail import customer_details, format_receipt, maps_link, message_headers, send_customer_escalation, send_message
 from .schema import JSON
 from .zendesk import Zendesk
 
@@ -16,37 +15,68 @@ from .zendesk import Zendesk
 async def dispatch(provider: LiveTools, channel: str, case: JSON, context: JSON) -> JSON:
     ref, reason = case["reference"], case["reason"]
     if channel == "zendesk":
-        return await Zendesk(provider.gateway.client).escalate(case, context)
+        zendesk = Zendesk(provider.gateway.client)
+        return await zendesk.close_call(case, context) if reason == "SERVICE_COMPLETE" else await zendesk.escalate(case, context)
+    if channel == "customer_email":
+        return await send_customer_escalation(provider.gateway, provider.session, case, context)
     if channel == "ledger":
+        if reason == "SERVICE_COMPLETE":
+            return await provider.write_row(required_id("GOOGLE_SHEET_ID"), os.getenv("GOOGLE_SHEET_RANGE", "Service!A:F"),
+                                            [ref, case["outcome"], "", "COMPLETED"])
         title = os.getenv("GOOGLE_ESCALATION_SHEET_NAME", "Escalations")
         return await provider.write_row(required_id("GOOGLE_SHEET_ID"), f"'{title}'!A:D",
                                         [ref, case["route"], "ESCALATED", case["createdAt"]], highlight=True)
     if channel == "gmail":
         addr = os.getenv("GOOGLE_SUPERVISOR_EMAIL_" + reason) or configured("GOOGLE_SUPERVISOR_EMAIL")
-        destination = Address(addr_spec=addr)
-        if not destination.username or not destination.domain:
-            raise ToolError("Configure one valid supervisor email address.")
+        profile = context.get("customerProfile") or {}
+        tech = reason == "TECHNICAL_SPECIALIST"
+        if tech:
+            addr = os.getenv("GOOGLE_DISPATCH_TO") or addr
+            verified = context.get("customerUid") and profile.get("uid") == context["customerUid"]
+            zd: JSON = next((d["data"] for d in case["dispatches"] if d["name"] == "zendesk" and d.get("success") and d.get("reason") == reason), {})
+            thread = None
+            if verified and zd:
+                thread = await Zendesk(provider.gateway.client).mail_thread(zd, profile["email"], zd["zendeskExternalId"])
+            message = EmailMessage()
+            message_headers(message, addr, "Specialist handoff requested · " + ref,
+                            fingerprint(provider.session, "specialist-alert"), thread)
+            message["Importance"] = "high"
+            rows = [("Handoff", ref), ("Queue", case["route"])]
+            links = []
+            if verified:
+                rows.extend(customer_details(profile))
+                if profile.get("location") or profile.get("address"):
+                    links.append(("Directions to customer", maps_link(profile)))
+                if profile.get("phone"):
+                    links.append(("Call customer", "tel:" + profile["phone"]))
+            elif ani := context.get("_phoneCallback"):
+                rows.append(("Incoming callback number (unpaired caller)", ani))
+                links.append(("Return this call", "tel:" + ani))
+            rows.extend((d["name"].title(), str(d["externalId"])) for d in case["dispatches"] if d.get("success"))
+            text = format_receipt(message, "The caller requested a technical specialist. Please review their case and arrange contact.",
+                                  rows, links, thread)
+            message.add_attachment(text, subtype="plain", charset="utf-8", filename=ref+"-handoff.txt")
+            return {**await send_message(provider.gateway, message), "priority": "high"}
         link = configured("PUBLIC_BASE_URL").rstrip("/") + "/?escalation=" + quote(ref)
         message = EmailMessage()
-        message["To"] = destination
-        message["Cc"] = "shanmukamahith@gmail.com"
-        message["Subject"] = f"[Urgent] Vylkor warm handoff · {ref}"
+        message_headers(message, addr, f"[Urgent] Vylkor warm handoff · {ref}",
+                        fingerprint(provider.session, "supervisor-alert", {"reason": reason}))
         message["Importance"] = "high"
         message["X-Priority"] = "1"
-        message["Message-ID"] = f"<{fingerprint(provider.session, 'supervisor-alert')}@vylkor.invalid>"
         actions = [f"{a['tool']}: {a['status']}" for a in context.get("actions", [])[-10:]]
         turns = [f"{t['speaker']}: {t['text'][:500]}" for t in context.get("transcript", [])[-6:]]
         customer = context.get("customerProfile", {}).get("name")
+        contact = ([f"{key}: {value}" for key, value in customer_details(profile)] + ["Directions: " + maps_link(profile)]
+                   if context.get("customerUid") and profile.get("uid") == context["customerUid"] else [])
+        if not contact and context.get("_phoneCallback"):
+            contact.append("Incoming callback number (unpaired caller): " + context["_phoneCallback"])
         message.set_content("\n".join([f"Case: {ref}", f"Severity: {case['severity']}", f"Trigger: {reason}",
             f"Team: {case['route']}", f"Customer: {customer or 'Details not supplied'}",
-            "Recent transcript:", *turns, "Executed actions:", *actions, "Open the private supervisor console:", link]))
-        receipt = await provider.gateway.workspace("POST", "https://gmail.googleapis.com/gmail/v1/users/me/messages/send",
-            body={"raw": base64.urlsafe_b64encode(message.as_bytes()).decode()})
-        return {"messageId": resource_id(receipt, "id"), "delivery": "accepted-by-gmail", "priority": "high",
-                "proofAccess": "owner", "url": "https://mail.google.com/mail/u/0/#all/" + path_id(str(receipt.get("threadId") or resource_id(receipt, "id")))}
+            *contact, "Recent transcript:", *turns, "Executed actions:", *actions, "Open the private supervisor console:", link]))
+        return {**await send_message(provider.gateway, message), "priority": "high"}
     if channel == "calendar":
         calendar = os.getenv("GOOGLE_ESCALATION_CALENDAR_ID") or configured("GOOGLE_CALENDAR_ID")
-        eid = "ec" + fingerprint(provider.session, "callback")[:28]
+        eid = "ec" + (fingerprint(provider.session, "specialist-callback") if case.get("independent") else fingerprint(provider.session, "callback"))[:28]
         start = datetime.now(IST).replace(microsecond=0) + timedelta(minutes=15)
         events = f"{CALENDAR}/calendars/{path_id(calendar)}/events"
         await provider.gateway.workspace("POST", events, body={"id": eid, "summary": f"Supervisor callback · {ref}",

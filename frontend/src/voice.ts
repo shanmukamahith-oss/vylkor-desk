@@ -1,4 +1,13 @@
-export type VoiceState = 'connecting' | 'listening' | 'speaking' | 'interrupted' | 'closed'
+export type VoiceState = 'connecting' | 'listening' | 'speaking' | 'interrupted' | 'standby' | 'closed'
+export interface VoiceToolEvent {
+  type: 'tool_started' | 'tool_completed'
+  name: string
+  callId: string
+  status?: string
+  externalId?: string | null
+  proofUrl?: string | null
+  timestamp?: string
+}
 export interface VoiceOptions {
   sessionId: string
   token: string
@@ -8,6 +17,8 @@ export interface VoiceOptions {
   onLevel?: (level: number) => void
   onLatency?: (ms: number) => void
   onError?: (message: string) => void
+  onNotice?: (message: string) => void
+  onToolEvent?: (event: VoiceToolEvent) => void
 }
 export interface VoiceConnection {
   stop(): void
@@ -33,6 +44,9 @@ export async function connectVoice(options: VoiceOptions): Promise<VoiceConnecti
   let stream: MediaStream | undefined
   let capture: AudioWorkletNode | undefined
   let reportedError = false
+  let standby = false
+  let lastServerFrame = performance.now()
+  let heartbeat: number | undefined
   const clear = () => {
     for (const source of playback) {
       source.onended = null
@@ -45,6 +59,7 @@ export async function connectVoice(options: VoiceOptions): Promise<VoiceConnecti
   const stop = () => {
     if (stopped) return
     stopped = true
+    window.clearInterval(heartbeat)
     clear()
     if (capture) {
       capture.port.onmessage = null
@@ -52,6 +67,7 @@ export async function connectVoice(options: VoiceOptions): Promise<VoiceConnecti
       capture.port.close()
     }
     stream?.getTracks().forEach(track => track.stop())
+    if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: 'stop' }))
     if (socket && socket.readyState < WebSocket.CLOSING) socket.close(1000)
     if (context.state !== 'closed') void context.close().catch(() => {})
     options.onLevel?.(0)
@@ -65,7 +81,7 @@ export async function connectVoice(options: VoiceOptions): Promise<VoiceConnecti
   const interrupt = () => {
     clear()
     blocked = true
-    options.onState?.('interrupted')
+    options.onState?.(standby ? 'standby' : 'interrupted')
     if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: 'interrupt' }))
   }
   const play = (bytes: ArrayBuffer) => {
@@ -81,12 +97,12 @@ export async function connectVoice(options: VoiceOptions): Promise<VoiceConnecti
     source.onended = () => {
       playback.delete(source)
       source.disconnect()
-      if (!stopped && !playback.size) options.onState?.('listening')
+      if (!stopped && !playback.size) options.onState?.(standby ? 'standby' : 'listening')
     }
     const start = Math.max(context.currentTime, scheduledUntil)
     source.start(start)
     scheduledUntil = start + buffer.duration
-    options.onState?.('speaking')
+    options.onState?.(standby ? 'standby' : 'speaking')
   }
   try {
     await context.resume()
@@ -106,13 +122,15 @@ export async function connectVoice(options: VoiceOptions): Promise<VoiceConnecti
     socket = ws
     ws.binaryType = 'arraybuffer'
     let nextMeter = 0
+    let voiceFrames = 0
     capture.port.onmessage = ({ data }: MessageEvent<ArrayBuffer>) => {
       if (stopped || !ready || muted || ws.readyState !== WebSocket.OPEN) return
       const pcm = new Int16Array(data)
       let squares = 0
       for (const sample of pcm) squares += (sample / 32768) ** 2
       const rms = Math.sqrt(squares / Math.max(1, pcm.length))
-      if (rms > 0.022 && playback.size && !blocked) interrupt()
+      voiceFrames = rms > 0.022 ? voiceFrames + 1 : 0
+      if (voiceFrames >= 2 && playback.size && !blocked) interrupt()
       const now = performance.now()
       if (now >= nextMeter) {
         options.onLevel?.(Math.min(1, rms * 8))
@@ -125,23 +143,46 @@ export async function connectVoice(options: VoiceOptions): Promise<VoiceConnecti
       const timeout = window.setTimeout(() => reject(new Error('Voice connection timed out.')), 15000)
       ws.onopen = () => ws.send(JSON.stringify({ type: 'auth', sessionId: options.sessionId, token: options.token }))
       ws.onmessage = ({ data }: MessageEvent<string | ArrayBuffer>) => {
+        lastServerFrame = performance.now()
         if (typeof data !== 'string') { play(data); return }
-        let event: { type?: string; message?: string; ms?: number }
+        let event: Partial<Omit<VoiceToolEvent, 'type'>> & { type?: string; message?: string; ms?: number }
         try { event = JSON.parse(data) } catch { return }
         if (event.type === 'ready') {
           ready = true
+          heartbeat = window.setInterval(() => {
+            if (ws.readyState !== WebSocket.OPEN || stopped) return
+            if (performance.now() - lastServerFrame > 35000) {
+              fail('Voice connection lost. Reconnect from the voice panel. Your saved session is available.')
+              return
+            }
+            ws.send(JSON.stringify({ type: 'ping' }))
+          }, 12000)
           window.clearTimeout(timeout)
-          options.onState?.('listening')
+          options.onState?.(standby ? 'standby' : 'listening')
           resolve()
         } else if (event.type === 'clear') {
           clear()
           blocked = true
-          options.onState?.('interrupted')
+          options.onState?.(standby ? 'standby' : 'interrupted')
         } else if (event.type === 'audio_start') {
           blocked = false
         } else if (event.type === 'latency' && typeof event.ms === 'number') {
           options.onLatency?.(event.ms)
-        } else if (event.type === 'error' || event.type === 'handoff') {
+        } else if (event.type === 'handoff') {
+          standby = true
+          clear()
+          blocked = true
+          options.onState?.('standby')
+          options.onNotice?.(event.message ?? 'Waiting for a supervisor. Your microphone remains connected.')
+        } else if ((event.type === 'tool_started' || event.type === 'tool_completed') &&
+                   typeof event.name === 'string' && typeof event.callId === 'string') {
+          options.onToolEvent?.({ ...event, type: event.type, name: event.name, callId: event.callId })
+        } else if (event.type === 'notice') {
+          if (event.message) options.onNotice?.(event.message)
+        } else if (event.type === 'taken_over' || event.type === 'ended') {
+          options.onNotice?.(event.message ?? 'Call ended.')
+          stop()
+        } else if (event.type === 'error') {
           const message = event.message ?? 'Voice session ended.'
           if (!ready) reject(new Error(message))
           fail(message)
@@ -155,7 +196,7 @@ export async function connectVoice(options: VoiceOptions): Promise<VoiceConnecti
       ws.onclose = ev => {
         window.clearTimeout(timeout)
         if (!ready) reject(new Error(ev.reason || 'Voice session could not start.'))
-        if (ready && !stopped && ev.code !== 1000) fail(ev.reason || 'Voice connection closed unexpectedly.')
+        if (ready && !stopped) fail(ev.reason || 'Voice connection closed. Reconnect from the voice panel. Your saved session is available.')
         else stop()
       }
     })

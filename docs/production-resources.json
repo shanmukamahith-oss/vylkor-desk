@@ -1,0 +1,81 @@
+{
+  "observedAtUtc": "2026-12-06T08:09:13.369682+00:00",
+  "project": "project-c8f3baec-98c4-44c8-90d",
+  "region": "us-central1",
+  "cloudRun": {
+    "readyRevision": "vylkor-desk-00007-kd6",
+    "revisions": [
+      "vylkor-desk-00007-kd6"
+    ],
+    "traffic": [
+      {
+        "revision": "vylkor-desk-00007-kd6",
+        "percent": 100
+      }
+    ],
+    "serviceMin": 0,
+    "serviceMax": 2,
+    "revisionMin": 0,
+    "revisionMax": 2,
+    "cpu": "1",
+    "memory": "512Mi",
+    "requestBasedCPU": true,
+    "timeoutSeconds": 300,
+    "concurrency": 40,
+    "secretReferences": {
+      "VYLKOR_OPERATOR_SECRET": "vylkor-operator-key",
+      "GOOGLE_SUPERVISOR_EMAIL": "vylkor-supervisor-email",
+      "GOOGLE_RECEIPT_TO": "vylkor-supervisor-email",
+      "GOOGLE_WORKSPACE_CLIENT_ID": "vylkor-workspace-client-id",
+      "GOOGLE_WORKSPACE_CLIENT_SECRET": "vylkor-workspace-client-secret",
+      "GOOGLE_WORKSPACE_REFRESH_TOKEN": "vylkor-workspace-refresh-token"
+    }
+  },
+  "firestore": {
+    "type": "FIRESTORE_NATIVE",
+    "locationId": "us-central1",
+    "databaseEdition": "STANDARD",
+    "freeTier": true
+  },
+  "assetSearchAcrossProject": {
+    "compute.googleapis.com/Instance": 0,
+    "container.googleapis.com/Cluster": 0,
+    "sqladmin.googleapis.com/Instance": 0,
+    "aiplatform.googleapis.com/Endpoint": 0,
+    "aiplatform.googleapis.com/IndexEndpoint": 0,
+    "aiplatform.googleapis.com/Index": 0,
+    "alloydb.googleapis.com/Cluster": 0,
+    "run.googleapis.com/Service": 1,
+    "firestore.googleapis.com/Database": 1
+  },
+  "artifactDigests": [
+    "sha256:41e100f8abad6403d77c8c325220018376fe0ca81cebafc92f0cdc47839d187f"
+  ],
+  "projectBuckets": 0,
+  "regionalProvisionedCapacity": {
+    "vertexEndpoints": 0,
+    "vertexIndexEndpoints": 0,
+    "vertexIndexes": 0,
+    "bigQueryReservations": 0,
+    "bigQueryCapacityCommitments": 0
+  },
+  "projectApis": {
+    "compute": false,
+    "container": false,
+    "sqladmin": false,
+    "alloydb": false,
+    "discoveryengine": false,
+    "aiplatform": true,
+    "run": true,
+    "bigquery": true,
+    "firestore": true,
+    "secretmanager": true,
+    "gmail": true,
+    "calendar-json": true,
+    "sheets": true,
+    "slides": true,
+    "docs": true,
+    "drive": true
+  },
+  "scope": "Regional Cloud Run, Vertex, BigQuery capacity and Vylkor images. Project-wide Cloud Asset Inventory search, API enablement and buckets. Asset search is eventually consistent."
+}

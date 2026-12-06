@@ -9,7 +9,8 @@ tracked = set(subprocess.check_output(["git", "ls-files", "-z"], cwd=root).decod
 fixed = {"Dockerfile", ".dockerignore", "requirements.txt", "requirements-runtime.lock",
          "frontend/index.html", "frontend/package.json", "frontend/package-lock.json",
          "frontend/tsconfig.json", "frontend/vite.config.ts", "frontend/public/vylkor-audio.js",
-         "frontend/public/vylkor-mark.svg", "mcp-servers/vylkor_mcp/catalog/demo.json"}
+         "frontend/public/vylkor-mark.svg", "frontend/public/information.css",
+         "frontend/public/privacy/index.html", "frontend/public/terms/index.html", "mcp-servers/vylkor_mcp/catalog/demo.json"}
 if missing := fixed - tracked:
     sys.exit(f"Missing tracked build inputs: {sorted(missing)}")
 paths = set(fixed)

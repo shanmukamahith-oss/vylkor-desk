@@ -1,0 +1,386 @@
+{
+  "voiceRevision": "vylkor-desk-00003-ln6",
+  "syntheticCallerAudio": true,
+  "liveScenarios": {
+    "B": {
+      "passed": true,
+      "entry": "judge",
+      "startedAt": "2026-12-06T13:19:50.104481+05:30",
+      "checks": {
+        "connectedAfterEscalation": true,
+        "takeoverAccepted": true,
+        "nonSilentResponse": true,
+        "transcribedCaller": true,
+        "durableEscalationReceipt": true,
+        "verifiedRefundRoute": true,
+        "liveDeliveryReceipts": true,
+        "transcribedDuringStandby": true,
+        "matchedSpokenHandoff": true,
+        "inboxAndSupervisor": true
+      },
+      "modelCalls": [
+        {
+          "type": "tool_started",
+          "name": "escalate_to_supervisor",
+          "callId": "call_12035145559131641275",
+          "status": "running"
+        },
+        {
+          "type": "tool_completed",
+          "name": "escalate_to_supervisor",
+          "callId": "call_12035145559131641275",
+          "status": "success",
+          "externalId": "ESC-B2D4CE56962B"
+        }
+      ],
+      "audio": [
+        {
+          "source": "verified-tts",
+          "bytes": 644174
+        },
+        {
+          "source": "verified-tts",
+          "bytes": 276726
+        }
+      ],
+      "firstAudioAfterEndOfSpeechMs": [],
+      "watchStates": [
+        "ready",
+        "active",
+        "escalated",
+        "supervisor"
+      ],
+      "inboxStates": [
+        "waiting",
+        "taken"
+      ],
+      "queue": "Billing & Refund Approval Supervisor"
+    },
+    "A": {
+      "passed": true,
+      "entry": "judge",
+      "startedAt": "2026-12-06T13:19:58.384473+05:30",
+      "checks": {
+        "nonSilentResponse": true,
+        "transcribedCaller": true,
+        "tomorrowAtTenIndiaTime": true,
+        "matchedLiveBooking": true,
+        "matchedExecutionControls": true,
+        "externalReceipts": true,
+        "rowAndTime": true,
+        "spokenExactReceipt": true
+      },
+      "modelCalls": [
+        {
+          "type": "tool_started",
+          "name": "book_service_visit",
+          "callId": "call_2660029045227074600",
+          "status": "running"
+        },
+        {
+          "type": "tool_completed",
+          "name": "book_service_visit",
+          "callId": "call_2660029045227074600",
+          "status": "success",
+          "externalId": "vd0a7332402db83bf51472085cdcc6ce"
+        }
+      ],
+      "audio": [
+        {
+          "source": "verified-tts",
+          "bytes": 1200112
+        }
+      ],
+      "firstAudioAfterEndOfSpeechMs": [
+        8164
+      ]
+    },
+    "C": {
+      "passed": true,
+      "entry": "judge",
+      "startedAt": "2026-12-06T13:21:05.819749+05:30",
+      "checks": {
+        "newResponseAfterBargeIn": true,
+        "nonSilentResponse": true,
+        "transcribedCaller": true,
+        "activeWebAudioQueueStopped": true,
+        "serverClearedAndRecorded": true,
+        "neutralCallNoActions": true
+      },
+      "modelCalls": [],
+      "audio": [
+        {
+          "source": "gemini-native",
+          "bytes": 97920
+        },
+        {
+          "source": "gemini-native",
+          "bytes": 69600
+        }
+      ],
+      "firstAudioAfterEndOfSpeechMs": [
+        2778,
+        2143
+      ],
+      "browserFlush": {
+        "stoppedSourceNodes": 3,
+        "playedAudioMs": 104,
+        "remainingAudioMs": 496,
+        "contextState": "running"
+      }
+    }
+  },
+  "providerReadbacks": {
+    "booking": {
+      "eventId": "vd0a7332402db83bf51472085cdcc6ce",
+      "status": "confirmed",
+      "start": "2026-12-07T10:00:00+05:30",
+      "ticketId": "VKT-0547AF8B0D702E",
+      "range": "Service!A2:D2",
+      "publicReference": "VD-88882322F354",
+      "documentId": "1dXo4M26KV7miDk8ZJuTR56CuzDA-SfT3rbQilcJDkNM",
+      "messageId": "1a24a54e47279979",
+      "ledgerLink": "https://docs.google.com/spreadsheets/d/1IikIGv4IQaVE3hZhgaLT66SSHL3Rd-BZui6lhF2NpQo/edit#gid=0&range=A2%3AD2",
+      "docLink": "https://docs.google.com/document/d/1dXo4M26KV7miDk8ZJuTR56CuzDA-SfT3rbQilcJDkNM/edit"
+    },
+    "handoff": {
+      "reference": "ESC-B2D4CE56962B",
+      "queue": "Billing & Refund Approval Supervisor",
+      "status": "accepted",
+      "routingStatus": "verified",
+      "range": "Escalations!A2:D2",
+      "highlightedCells": 4,
+      "messageId": "1a24a54bb4707e68",
+      "ledgerLink": "https://docs.google.com/spreadsheets/d/1IikIGv4IQaVE3hZhgaLT66SSHL3Rd-BZui6lhF2NpQo/edit#gid=1065870668&range=A2%3AD2"
+    }
+  },
+  "mailboxReadback": {
+    "bookingSubjectAndTimeMatched": true,
+    "supervisorSubjectQueueAndCaseLinkMatched": true,
+    "bothMessagesCarriedInboxLabel": true
+  },
+  "supplemental": {
+    "device": {
+      "verified": true,
+      "before": 0,
+      "after": 1,
+      "readInOtherSession": 1,
+      "matchedOperation": "RST-fc3caa640ee5b951"
+    },
+    "publicWarranty": {
+      "verified": true,
+      "documentId": "1yZm4AcjwSYcd5KfLtRaT1-l5u4UWLfHrI9OnpanOLGs",
+      "url": "https://docs.google.com/document/d/1yZm4AcjwSYcd5KfLtRaT1-l5u4UWLfHrI9OnpanOLGs/edit?usp=drivesdk",
+      "title": "AC warranty intake",
+      "guestHttp": 200,
+      "contentHash": "2b1528eb071468727871d02925c5b5f992c6cda878e83d821204703318a3eef8"
+    },
+    "publicSlides": {
+      "verified": true,
+      "presentationId": "10PG2xrWS4t_X1vxiJKlluKM8Fc5-2iAc4dMR7eF_tKo",
+      "url": "https://docs.google.com/presentation/d/10PG2xrWS4t_X1vxiJKlluKM8Fc5-2iAc4dMR7eF_tKo/edit",
+      "metrics": {
+        "avgLatencyMs": 989,
+        "firstContactFixPct": 0,
+        "completed": 4,
+        "calls": 10
+      },
+      "guestHttp": 200,
+      "checkedTextRuns": 10
+    }
+  },
+  "anonymousArtifacts": {
+    "folder": {
+      "http": 200,
+      "host": "drive.google.com",
+      "expectedContent": true,
+      "bytes": 402566
+    },
+    "sheet": {
+      "http": 200,
+      "host": "docs.google.com",
+      "expectedContent": true,
+      "bytes": 46
+    },
+    "doc": {
+      "http": 200,
+      "host": "doc-10-28-docstext.googleusercontent.com",
+      "expectedContent": true,
+      "bytes": 413
+    },
+    "slides": {
+      "http": 200,
+      "host": "doc-0c-b0-slides.googleusercontent.com",
+      "expectedContent": true,
+      "bytes": 29568
+    }
+  },
+  "bookingPolicySource": {
+    "reference": "VD-88882322F354",
+    "serviceDocumentId": "1dXo4M26KV7miDk8ZJuTR56CuzDA-SfT3rbQilcJDkNM",
+    "serviceProofUrl": "https://docs.google.com/document/d/1dXo4M26KV7miDk8ZJuTR56CuzDA-SfT3rbQilcJDkNM/edit",
+    "appended": true,
+    "policySource": {
+      "documentId": "1yZm4AcjwSYcd5KfLtRaT1-l5u4UWLfHrI9OnpanOLGs",
+      "title": "AC warranty intake",
+      "url": "https://docs.google.com/document/d/1yZm4AcjwSYcd5KfLtRaT1-l5u4UWLfHrI9OnpanOLGs/edit",
+      "appliance": "AC",
+      "kind": "warranty",
+      "sourceMode": "google-drive-docs",
+      "proofAccess": "public"
+    },
+    "verified": true,
+    "linkStyleVerified": true,
+    "anonymousHttp": 200,
+    "publicContentHash": "b33ccf797244a5a1de242c796bcaa8d9da063edc42bcf68cb090cbca11e4c982",
+    "verifiedAt": "2026-12-06T07:57:38.920866+00:00"
+  },
+  "pairedSafetyTest": {
+    "origin": "https://vylkor-desk-491565698054.us-central1.run.app",
+    "start": "2026-12-06T07:56:44.797Z",
+    "denied": [],
+    "errors": [],
+    "voiceSockets": 0,
+    "armedAt": "2026-12-06T07:56:54.121Z",
+    "reference": "ESC-8F6CBB4C34F9",
+    "route": "Safety & Field Emergency Supervisor \u00b7 live",
+    "waitingVisible": true,
+    "tones": [
+      {
+        "hz": 640,
+        "state": "running"
+      },
+      {
+        "hz": 835,
+        "state": "running"
+      }
+    ],
+    "anonymous": {
+      "inbox": 403,
+      "case": 403,
+      "transcript": 404
+    },
+    "acceptedState": "Taken",
+    "callerSawTakeover": true,
+    "passed": true,
+    "messageAttempts": 1,
+    "takeoverAttempts": 1,
+    "judgeCreates": 1,
+    "end": "2026-12-06T07:56:58.309Z",
+    "dispatches": [
+      {
+        "name": "ledger",
+        "success": true,
+        "externalId": "Escalations!A3:D3"
+      },
+      {
+        "name": "gmail",
+        "success": true,
+        "externalId": "1a24a5b1dbc02d01"
+      }
+    ]
+  },
+  "servingImage": {
+    "revision": "vylkor-desk-00007-kd6",
+    "digest": "sha256:41e100f8abad6403d77c8c325220018376fe0ca81cebafc92f0cdc47839d187f",
+    "matchedRuntimeFiles": 32,
+    "mismatches": 0,
+    "unexpectedApplicationFiles": 0
+  },
+  "servingJudgeCheck": {
+    "revision": "vylkor-desk-00007-kd6",
+    "judgeEntry": true,
+    "verifiedConnectors": 9,
+    "warrantyId": "1yZm4AcjwSYcd5KfLtRaT1-l5u4UWLfHrI9OnpanOLGs#1",
+    "slidesId": "10PG2xrWS4t_X1vxiJKlluKM8Fc5-2iAc4dMR7eF_tKo",
+    "timestamp": "2026-12-06T08:07:43.956+00:00",
+    "publicExportHttp": 200,
+    "verifiedSlideStrings": 10,
+    "metrics": {
+      "firstContactFixPct": 0,
+      "avgLatencyMs": 1338,
+      "calls": 16,
+      "completed": 6
+    },
+    "slides": [
+      {
+        "title": "Service volume",
+        "bullets": [
+          "Sessions in this reporting scope: 16",
+          "Completed sessions: 6"
+        ]
+      },
+      {
+        "title": "Service quality",
+        "bullets": [
+          "First-contact fix: 0%",
+          "Average first-byte voice latency: 1338 ms"
+        ]
+      },
+      {
+        "title": "Cost assumptions",
+        "bullets": [
+          "Illustrative cost per AI call: \u20b915",
+          "Illustrative cost per human call: \u20b995",
+          "Modeled reduction: 84.2%"
+        ]
+      }
+    ]
+  },
+  "servingSandboxSmoke": {
+    "health": {
+      "ok": true,
+      "storage": "firestore",
+      "voice": "configured",
+      "connectors": "configured"
+    },
+    "scenarios": {
+      "golden": {
+        "status": "completed",
+        "events": 21,
+        "actions": 8
+      },
+      "escalation": {
+        "status": "escalated",
+        "events": 1,
+        "actions": 0
+      }
+    },
+    "refundBoundary": {
+      "4500": "active",
+      "5500": "escalated"
+    },
+    "voiceHandshake": "accepted websocket upgrade and rejected invalid session",
+    "elapsedSeconds": 17.9
+  },
+  "servingBargeIn": {
+    "revision": "vylkor-desk-00007-kd6",
+    "startedAt": "2026-12-06T13:37:49.272543+05:30",
+    "passed": true,
+    "entry": "judge",
+    "checks": {
+      "newResponseAfterBargeIn": true,
+      "nonSilentResponse": true,
+      "transcribedCaller": true,
+      "activeWebAudioQueueStopped": true,
+      "serverClearedAndRecorded": true,
+      "neutralCallNoActions": true
+    },
+    "browserFlush": {
+      "stoppedSourceNodes": 4,
+      "playedAudioMs": 110,
+      "remainingAudioMs": 690,
+      "contextState": "running"
+    },
+    "interruptions": 1,
+    "speechEndToAudioMs": [
+      2500,
+      2368
+    ],
+    "audioSources": [
+      "gemini-native",
+      "gemini-native"
+    ],
+    "actions": 0
+  }
+}

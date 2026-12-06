@@ -25,6 +25,10 @@ def fingerprint(session: str, name: str, args: JSON | None = None) -> str:
     return sha256(encoded.encode()).hexdigest()
 
 
+def public_ref(session: str) -> str:
+    return "VD-" + fingerprint(session, "public-proof")[:12].upper()
+
+
 def slot_time(value: str | None = None) -> datetime:
     if value is None:
         tomorrow = datetime.now(IST).date() + timedelta(days=1)

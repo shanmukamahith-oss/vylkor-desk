@@ -11,6 +11,7 @@ HAZARD = re.compile(
     r"electric(?:al)? shock|electrocut|on fire|caught fire|smoke|short[ -]?circuit|"
     r"chingari|chingaari|jalne ki (?:boo|badbu)|current lag|gas ki (?:boo|badbu)|"
     r"चिंगारी|धुआँ|धुआं|गैस लीक|जलने की बदबू|மின்சாரம் தாக்க|தீப்பொறி|எரியும் வாசனை|గ్యాస్ లీక్", re.I)
+MANUAL = re.compile(r"(?:speak|talk|connect|transfer|escalate|call|need|want|bring|contact|reach).{0,30}(?:manager|supervisor|human agent)|supervisor (?:please|chahiye|se baat)|manager se baat|^(?:escalate|supervisor)(?: please)?[.! ]*$|supervisor.{0,20}(?:callback|call me back)", re.I)
 ANGRY = re.compile(r"furious|angry|outraged|unacceptable|fed up|terrible service|bahut gussa|gussa|bakwaas|गुस्सा|கோபம்", re.I)
 AMOUNT = re.compile(r"(?<![\w.])(\d[\d,]*(?:\.\d+)?)[ \t]*(k\b|thousand\b|lakh\b|hazaar\b|hazar\b|हज़ार|हजार)?", re.I)
 WORDS = dict(zip("one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen".split(), range(1, 20)))
@@ -54,6 +55,8 @@ def evaluate(turns: list[str]) -> list[tuple[str, str]]:
         highest = max(_amounts(latest), default=Decimal(0))
         if highest > 5000:
             risks.append(("refund", f"Requested ₹{highest:,.2f} exceeds the ₹5,000 approval threshold."))
+    if MANUAL.search(latest):
+        risks.append(("manual", "Caller requested a supervisor."))
     if len(turns) >= 2 and all(ANGRY.search(t) for t in turns[-2:]):
         risks.append(("anger", "High negative sentiment in two consecutive caller turns."))
     return risks

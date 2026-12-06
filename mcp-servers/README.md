@@ -14,19 +14,27 @@ The server speaks MCP over standard input and output. Each process creates a fre
 
 ## Connect real providers
 
-Set `VYLKOR_CONNECTORS=live` for a private operator session and configure the relevant provider below. Simulated golden calls keep sandbox mode. Keep credentials and exported customer documents outside source control. Each live tool performs a single write attempt and validates the receipt. After a timeout or mismatched readback, inspect the actual provider record before issuing another write.
+Set `VYLKOR_CONNECTORS=live` and `VYLKOR_STORAGE=firestore` for live execution. The Cloud Run service grants scoped sessions to callers and stores provider credentials in Secret Manager. Simulated golden calls use sandbox mode. The backend reserves each business action in Firestore before contacting the provider. A timeout or mismatched readback stays in the session audit for operator reconciliation.
 
 | Provider | Required configuration | What the tool checks |
 | --- | --- | --- |
-| Google Home or Matter bridge | `HOME_BRIDGE_URL`, `HOME_BRIDGE_TOKEN`, `HOME_DEVICE_MAP` | Reads enrolled telemetry and checks the completed operation after reset |
-| Zendesk | `ZENDESK_SUBDOMAIN` and `ZENDESK_OAUTH_TOKEN`, or `ZENDESK_EMAIL` with `ZENDESK_API_TOKEN` | Reads a ticket by its call-specific external ID and checks a private note via the comments API |
-| Google Calendar | Workspace OAuth, `GOOGLE_CALENDAR_ID`; optional `GOOGLE_DISPATCH_TO` for the technician’s invite | Checks availability, inserts a one-hour IST visit and reads its ID, session reference, status and start |
-| Google Docs and Drive | Workspace OAuth, `GOOGLE_DRIVE_SOP_FOLDER_ID` for search | Fetches source text and links; generated service documents have their text checked after writing |
-| Google Sheets | Workspace OAuth, `GOOGLE_SHEET_ID`, optional `GOOGLE_SHEET_RANGE` (default `Service!A:F`) | Appends raw values, then reads back the exact written range |
+| Appliance diagnostics | Firestore ADC. An enrolled physical bridge additionally needs `HOME_BRIDGE_URL`, `HOME_BRIDGE_TOKEN`, `HOME_DEVICE_MAP` | Firestore records persistently store prototype device state and reset counters. Physical bridge mode checks enrolled telemetry and completed operations |
+| Ticketing | Firestore ADC. Optional Zendesk requires `ZENDESK_SUBDOMAIN` and either `ZENDESK_OAUTH_TOKEN` or both `ZENDESK_EMAIL` and `ZENDESK_API_TOKEN` | Firestore reads back the call-owned ticket or note. Zendesk checks external ID and private note readback |
+| Google Calendar | Workspace OAuth, `GOOGLE_CALENDAR_ID`, optional `GOOGLE_DISPATCH_TO` for technician invites | Reads overlapping events on the dedicated calendar, inserts a one-hour IST visit and checks the returned event, session reference, confirmed status and times |
+| Google Docs and Drive | Workspace OAuth, `GOOGLE_DRIVE_SOP_FOLDER_ID`, optional `GOOGLE_SERVICE_DOC_FOLDER_ID` | Fetches source passages and links. Each generated demo service document contains an opaque reference, appliance, appointment time and a clickable source from the dedicated policy folder. Reads back text, the policy link and the individual link-reader permission |
+| Google Sheets | Workspace OAuth, `GOOGLE_SHEET_ID`, optional `GOOGLE_SHEET_RANGE` (default `Service!A:F`) and `GOOGLE_ESCALATION_SHEET_NAME` (default `Escalations`) | Reads back exact appended values and checks the highlight on escalation rows |
 | Gmail | Workspace OAuth, `GOOGLE_RECEIPT_TO` | Restricts mail to the configured recipient, sends the receipt and records Gmail’s message ID. Acceptance does not establish inbox delivery. |
-| Google Slides | Workspace OAuth | Creates the presentation, assembles the operations slides and reads all written titles and metrics back |
+| Google Slides | Workspace OAuth, `GOOGLE_SLIDES_ID` for the live operations deck | Updates managed pages on the configured presentation, preserves other slides, and reads back all titles and metrics |
 
-Workspace accepts a scoped `GOOGLE_WORKSPACE_ACCESS_TOKEN` or the complete trio `GOOGLE_WORKSPACE_CLIENT_ID`, `GOOGLE_WORKSPACE_CLIENT_SECRET` and `GOOGLE_WORKSPACE_REFRESH_TOKEN`. Enable the individual Workspace APIs you intend to use. Authorize the required scopes for those tools on accessible resources. Common scope suffixes under `https://www.googleapis.com/auth/` are `calendar`, `drive.readonly`, `documents`, `spreadsheets`, `gmail.send`, and `presentations`. A caller-supplied address cannot override the receipt destination.
+Workspace accepts a scoped `GOOGLE_WORKSPACE_ACCESS_TOKEN` or the complete trio `GOOGLE_WORKSPACE_CLIENT_ID`, `GOOGLE_WORKSPACE_CLIENT_SECRET` and `GOOGLE_WORKSPACE_REFRESH_TOKEN`. The provisioning script uses app-created Drive files and Calendar resources. Authorize the scopes requested by that script. Email recipients come from operator configuration.
+
+### Booking and supervisor routing
+
+`book_service_visit` owns the ticket, Calendar reservation, Sheets row, service Doc and Gmail receipt. Calendar success followed by a failed downstream step returns a partial receipt with the actual booked time and event ID. A second request for the same appointment reuses the persisted outcome. Booking evidence includes the owner-access Calendar and Gmail links and the judge-viewable ledger and service Doc. The public materials contain an opaque reference, appliance, times and status. Private transcripts stay in authorized session storage.
+
+`escalate_to_supervisor` opens a first-class `escalations` record, pauses autonomous service writes, and keeps the call available for takeover. Safety routes to the Safety & Field Emergency Supervisor, refunds above ₹5,000 to Billing & Refund Approval, and sustained anger or an explicit handoff to Frontline Escalation. Gmail alerts and highlighted Sheets rows run concurrently. Set `GOOGLE_SUPERVISOR_EMAIL` and `PUBLIC_BASE_URL` for private, high-priority alerts and the supervisor deep link. An optional `GOOGLE_SUPERVISOR_EMAIL_<REASON>` selects a dedicated address. Requested callbacks use `GOOGLE_ESCALATION_CALENDAR_ID` or the configured dispatch calendar. Optional Zendesk escalation uses `ZENDESK_ESCALATION_GROUP_ID` or a route-specific suffix. Every routed attempt retains its own receipt.
+
+Cloud Run instances use Firestore snapshot subscriptions for open sessions and inboxes. The `vylkor_connector_proofs` collection records the most recent verified provider receipt for the status display, including external ID, time and source mode. Firestore-backed appliance state is labeled `LIVE GCP FIRESTORE` and carries `physicalTelemetry: false`.
 
 ### Home bridge contract
 

@@ -1,4 +1,5 @@
 import asyncio
+import shutil
 
 import pytest
 
@@ -53,6 +54,27 @@ async def test_golden_journey_and_replay_protection():
     assert (await desk.slides(sid))["slides"]
     with pytest.raises(DeskError):
         await desk.start_demo(sid, "golden")
+
+
+async def test_hosted_golden_catalog_ignores_packaged_macos_metadata(tmp_path, monkeypatch):
+    from vylkor_mcp import grounding
+    shutil.copyfile(grounding.FIXTURES / "demo.json", tmp_path / "demo.json")
+    (tmp_path / "._demo.json").write_bytes(b"\x00\x05\x16\x07macOS resource fork")
+    monkeypatch.setattr(grounding, "FIXTURES", tmp_path)
+    monkeypatch.setenv("VYLKOR_CONNECTORS", "live")
+    monkeypatch.setenv("GOOGLE_DRIVE_SOP_FOLDER_ID", "hosted-policy-folder")
+    monkeypatch.setenv("VYLKOR_SOP_DIR", str(tmp_path / "unused-live-export"))
+    desk = Desk(MemoryStore(), demo_delay=0)
+    sid = (await desk.create())["id"]
+    await desk.start_demo(sid, "golden")
+    for _ in range(24):
+        state = await desk.advance(sid)
+        if state["status"] != "active":
+            break
+    assert state["status"] == "completed" and len(state["actions"]) == 8
+    assert all(a["mode"] == "sandbox" and a["success"] for a in state["actions"])
+    warranty = next(a for a in state["actions"] if a["tool"] == "get_warranty")
+    assert warranty["payload"]["result"]["sourceMode"] == "illustrative-prototype-policy"
 
 
 async def test_direct_tool_cannot_bypass_policy():

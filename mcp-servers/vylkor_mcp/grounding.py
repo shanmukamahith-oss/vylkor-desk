@@ -46,7 +46,14 @@ def load_catalog(folder: Path, versions: tuple[tuple[str, int], ...]) -> list[JS
 
 def local_search(appliance: str, kind: str, query: str, *, custom: bool = False) -> JSON:
     folder = Path(os.environ["VYLKOR_SOP_DIR"]) if custom else FIXTURES
-    versions = tuple(sorted((path.name, path.stat().st_mtime_ns) for path in folder.glob("*.json")))
+    if custom:
+        records = [path for path in folder.glob("*.json") if not path.name.startswith(".") and path.is_file()]
+    else:
+        records = [folder / "demo.json"]
+    try:
+        versions = tuple(sorted((path.name, path.stat().st_mtime_ns) for path in records))
+    except OSError as exc:
+        raise ToolError("The selected SOP catalog is unavailable.") from exc
     passages = rank(load_catalog(folder, versions), appliance, kind, query)
     if not passages:
         raise ToolError(f"No {kind} passages in the selected catalog for {appliance}.")

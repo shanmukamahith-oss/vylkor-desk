@@ -19,6 +19,7 @@ export type VoiceState =
   | "listening"
   | "speaking"
   | "interrupted"
+  | "standby"
   | "closed";
 export type Listening = "continuous" | "push";
 const dialects = [
@@ -41,8 +42,9 @@ const dialects = [
 function duration(session: Session | null, now: number) {
   if (!session || session.status === "ready") return "00:00";
   const start = new Date(session.createdAt).getTime(),
-    end =
-      session.status === "active" ? now : new Date(session.updatedAt).getTime();
+    end = ["active", "escalated"].includes(session.status)
+      ? now
+      : new Date(session.updatedAt).getTime();
   const seconds = Math.max(0, Math.round((end - start) / 1000)) || 0;
   return (
     String(Math.floor(seconds / 60)).padStart(2, "0") +
@@ -76,28 +78,31 @@ export function VoicePanel(p: Props) {
   const [settings, setSettings] = useState(false);
   const [pressed, setPressed] = useState(false);
   useEffect(() => {
-    if (session?.status !== "active") return;
+    if (!session || !["active", "escalated"].includes(session.status)) return;
     const id = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(id);
-  }, [session?.status]);
+  }, [session]);
   const simulated = Boolean(session?.scenario && session.status === "active");
-  const caption = live
-    ? p.state === "speaking"
-      ? "Agent speaking"
-      : p.state === "interrupted"
-        ? "Playback interrupted"
-        : p.state === "connecting"
-          ? "Connecting microphone"
-          : "Microphone connected"
-    : simulated
-      ? "Simulated voice session"
-      : session?.status === "completed"
-        ? "Session complete"
-        : session?.status === "escalated"
-          ? "Handoff requested"
-          : session?.status === "supervisor"
-            ? "Supervisor in control"
-            : "Voice engine standby";
+  const caption =
+    live && (p.state === "standby" || session?.status === "escalated")
+      ? "Waiting for supervisor · still listening"
+      : live
+        ? p.state === "speaking"
+          ? "Agent speaking"
+          : p.state === "interrupted"
+            ? "Playback interrupted"
+            : p.state === "connecting"
+              ? "Connecting microphone"
+              : "Microphone connected"
+        : simulated
+          ? "Simulated voice session"
+          : session?.status === "completed"
+            ? "Session complete"
+            : session?.status === "escalated"
+              ? "Handoff requested"
+              : session?.status === "supervisor"
+                ? "Supervisor in control"
+                : "Voice engine standby";
   const signalLabel = live
     ? "MIC INPUT"
     : simulated

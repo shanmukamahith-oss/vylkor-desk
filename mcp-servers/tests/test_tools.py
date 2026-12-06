@@ -89,11 +89,15 @@ async def test_local_drive_export_in_live_mode(tmp_path, monkeypatch):
     items = [{"id": "d1#1", "title": "Washer coverage", "text": "Use the verified invoice.",
               "kind": "warranty", "appliance": "washing machine", "url": "https://docs.google.com/document/d/d1/edit"}]
     (tmp_path / "export.json").write_text(json.dumps(items))
+    (tmp_path / "._export.json").write_bytes(b"macOS file metadata")
     monkeypatch.setenv("VYLKOR_SOP_DIR", str(tmp_path))
     for name in ("GOOGLE_DRIVE_SOP_FOLDER_ID", "VERTEX_SEARCH_DATA_STORE_ID"):
         monkeypatch.delenv(name, raising=False)
     result = await ToolHub(live=True).execute("get_warranty", {"appliance": "washing machine"}, S)
     assert result["sourceMode"] == "local-export" and result["sources"][0]["id"] == "d1#1"
+    (tmp_path / "new-export.json").write_text("{not valid}")
+    with pytest.raises(ToolError, match="unreadable catalog"):
+        await ToolHub(live=True).execute("get_warranty", {"appliance": "washing machine"}, S)
 
 
 @pytest.mark.parametrize("unsafe", [True, False])

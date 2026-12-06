@@ -2,14 +2,14 @@ import { useEffect, useRef, useState } from "react";
 import {
   Activity,
   AudioLines,
-  BookOpen,
   ChartNoAxesCombined,
   ChevronDown,
   ChevronRight,
   CircleAlert,
   FlaskConical,
   Headphones,
-  House,
+  Inbox,
+  Sparkles,
   LayoutDashboard,
   ListTree,
   LoaderCircle,
@@ -23,7 +23,6 @@ import {
   RotateCcw,
   ShieldAlert,
   SquareActivity,
-  Ticket,
   Timer,
   Volume2,
   VolumeX,
@@ -49,6 +48,9 @@ import {
 } from "./session";
 import type {
   Credentials,
+  ConnectorReport,
+  SupervisorDetail,
+  VoiceToolSignal,
   Deck,
   Health,
   Mode,
@@ -62,9 +64,21 @@ import { useReplayNarration } from "./narration";
 import { connectVoice } from "./voice";
 import type { VoiceConnection } from "./voice";
 
+import { ConnectorBar } from "./Proof";
+import {
+  IncomingHandoff,
+  SupervisorInbox,
+  useSupervisorInbox,
+} from "./Supervisor";
+
+const initialRef =
+  new URLSearchParams(window.location.search)
+    .get("escalation")
+    ?.slice(0, 150) || "";
 const navigation = [
   { key: "console", text: "Voice console", Icon: AudioLines },
   { key: "executions", text: "Execution log", Icon: ListTree },
+  { key: "inbox", text: "Supervisor inbox", Icon: Inbox },
   { key: "analytics", text: "Analytics", Icon: ChartNoAxesCombined },
 ] as const;
 const roles: Record<
@@ -98,13 +112,23 @@ const reason = (e: unknown) =>
 type Dialog = "voice" | "operator" | "deck" | null;
 type Created = Session & { accessToken: string };
 function App() {
-  const [page, setPage] = useState<Page>("console"),
+  const [page, setPage] = useState<Page>(
+      initialRef ||
+        new URLSearchParams(window.location.search).get("view") === "inbox"
+        ? "inbox"
+        : "console",
+    ),
     [mode, setMode] = useState<Mode>("supervisor"),
     [mobileNav, setMobileNav] = useState(false);
   const [session, setSession] = useState<Session | null>(null),
     [creds, setCreds] = useState<Credentials | null>(null),
     [health, setHealth] = useState<Health | null>(null);
   const activeCreds = useRef<Credentials | null>(null);
+  const [connectors, setConnectors] = useState<ConnectorReport | null>(null);
+  const [connectorError, setConnectorError] = useState("");
+  const [connectorCheck, setConnectorCheck] = useState(0);
+  const [voiceNotice, setVoiceNotice] = useState("");
+  const [toolSignals, setToolSignals] = useState<VoiceToolSignal[]>([]);
   const [busy, setBusy] = useState(false),
     [joining, setJoining] = useState(true),
     [error, setError] = useState(""),
@@ -129,13 +153,46 @@ function App() {
     isScenarioRunning =
       session?.status === "active" && Boolean(session.scenario);
   const locked = busy || joining;
+  const inbox = useSupervisorInbox(
+    creds,
+    page === "inbox" ||
+      (mode === "supervisor" &&
+        (session?.status === "escalated" ||
+          Boolean(session?.mode === "live" && session.status === "active"))),
+    initialRef,
+  );
+  const lastLiveReceipt =
+    session?.mode === "live"
+      ? session.actions.filter((row) => row.status !== "Running").length
+      : 0;
+  useEffect(() => {
+    const controller = new AbortController();
+    void request<ConnectorReport>("/api/connectors", {
+      signal: controller.signal,
+    })
+      .then((data) => {
+        if (!controller.signal.aborted) {
+          setConnectors(data);
+          setConnectorError("");
+        }
+      })
+      .catch((err) => {
+        if (!controller.signal.aborted) {
+          setConnectors(null);
+          setConnectorError(reason(err));
+        }
+      });
+    return () => controller.abort();
+  }, [connectorCheck, lastLiveReceipt]);
   const role = roles[mode],
     RoleIcon = role.Icon;
   function applySession(next: Session) {
     if (next.id !== activeCreds.current?.id) return;
     setSession((prev) =>
       prev?.id === next.id &&
-      Date.parse(prev.updatedAt) > Date.parse(next.updatedAt)
+      (prev.revision !== undefined && next.revision !== undefined
+        ? prev.revision > next.revision
+        : Date.parse(prev.updatedAt) > Date.parse(next.updatedAt))
         ? prev
         : next,
     );
@@ -147,6 +204,8 @@ function App() {
     setCreds(access);
     setSession(next);
     setVoiceLatency(null);
+    setVoiceNotice("");
+    setToolSignals([]);
   }
   useEffect(() => {
     const controller = new AbortController();
@@ -186,13 +245,22 @@ function App() {
     void initialize();
     return () => controller.abort();
   }, [retries]);
+  const [tabVisible, setTabVisible] = useState(!document.hidden);
+  useEffect(() => {
+    const onVisible = () => setTabVisible(!document.hidden);
+    document.addEventListener("visibilitychange", onVisible);
+    return () => document.removeEventListener("visibilitychange", onVisible);
+  }, []);
   const asyncActive =
     live ||
-    (session?.status === "active" &&
-      (Boolean(session.scenario) || session.mode === "live"));
+    (tabVisible &&
+      !!session &&
+      ((session.status === "active" &&
+        (Boolean(session.scenario) || session.mode === "live")) ||
+        ["escalated", "supervisor"].includes(session.status)));
   useEffect(() => {
     if (!creds || !asyncActive) return;
-    const stream = new EventSource(sessionUrl(creds.id, "/events"));
+    const stream = new EventSource(sessionUrl(creds.id, "/events?follow=true"));
     stream.onopen = () => setReconnecting(false);
     stream.onmessage = (event) => {
       try {
@@ -213,16 +281,9 @@ function App() {
     },
     [],
   );
-  useEffect(() => {
-    if (
-      session?.status === "escalated" ||
-      session?.status === "supervisor" ||
-      session?.status === "completed"
-    ) {
-      connection.current?.stop();
-      connection.current = null;
-    }
-  }, [session?.status]);
+  // The voice transport keeps the caller connected while a handoff is waiting.
+  // It closes on the server's explicit taken-over or ended event.
+
   useEffect(() => {
     if (!mobileNav) return;
     function onKey(e: KeyboardEvent) {
@@ -236,11 +297,36 @@ function App() {
     setMobileNav(false);
     window.scrollTo({ top: 0, behavior: "instant" });
   }
+  function openPairedInbox() {
+    if (!creds) return;
+    const url = new URL(window.location.pathname, window.location.origin);
+    const ref = session?.escalation?.reference;
+    if (ref) url.searchParams.set("escalation", ref);
+    else url.searchParams.set("view", "inbox");
+    const pane = window.open(
+      "about:blank",
+      "_blank",
+      "popup=yes,width=1080,height=840,resizable=yes,scrollbars=yes",
+    );
+    if (!pane) {
+      setError("Allow this site's popup to open a separate supervisor window.");
+      return;
+    }
+    // Pair only this call's capability. Never place credentials in a link.
+    try {
+      pane.opener = null;
+      if (!saveCredentials(creds, pane.sessionStorage))
+        throw new Error("Browser session storage unavailable.");
+      pane.location.replace(url.href);
+    } catch {
+      pane.close();
+      setError("The supervisor window could not access this call.");
+    }
+  }
   function changeMode(next: Mode) {
     if (next !== mode) {
-      stopVoice();
       setMode(next);
-      setListening("continuous");
+      if (!live) setListening("continuous");
       navigate("console");
     }
   }
@@ -265,13 +351,21 @@ function App() {
       setBusy(false);
     }
   }
-  async function create(liveSession = false, key?: string) {
+  async function create(liveSession = false, key?: string, judge = false) {
     const fresh = await request<Created>("/api/sessions", {
-      data: { dialect, live: liveSession },
+      data: { dialect, live: liveSession, ...(judge ? { judge: true } : {}) },
       operatorKey: key,
     });
     activate(fresh, fresh.accessToken);
     return fresh;
+  }
+  async function startJudge() {
+    if (!connectors?.judgeLive) return;
+    await run(async () => {
+      stopVoice();
+      await create(true, undefined, true);
+      navigate("console");
+    });
   }
   async function startDemo(scenario: Scenario) {
     setDialog(null);
@@ -307,12 +401,24 @@ function App() {
   async function takeover() {
     if (!creds) return;
     await run(async () => {
-      const next = await request<Session>(sessionUrl(creds.id, "/takeover"), {
-        token: creds.token,
-        data: {},
-      });
-      stopVoice();
-      applySession(next);
+      const ref = session?.escalation?.reference || session?.escalation?.ref;
+      if (ref) {
+        const result = await request<SupervisorDetail>(
+          "/api/supervisor/escalations/" +
+            encodeURIComponent(ref) +
+            "/takeover",
+          { token: creds.token, sessionId: creds.id, data: {} },
+        );
+        applySession(result.session);
+        inbox.select(ref);
+        inbox.refresh();
+      } else {
+        const next = await request<Session>(sessionUrl(creds.id, "/takeover"), {
+          token: creds.token,
+          data: {},
+        });
+        applySession(next);
+      }
     });
   }
   async function startVoice(key?: string) {
@@ -324,9 +430,22 @@ function App() {
     setOperatorKey("");
     await run(async () => {
       stopVoice();
+      const runId = voiceRun.current;
       let fresh: Created;
       try {
-        fresh = await create(true, key);
+        if (
+          session?.mode === "live" &&
+          creds &&
+          ["ready", "active"].includes(session.status)
+        ) {
+          fresh = { ...session, accessToken: creds.token };
+        } else {
+          fresh = await create(
+            true,
+            key,
+            Boolean(connectors?.judgeLive && !key),
+          );
+        }
       } catch (e) {
         if (e instanceof ApiError && [401, 403].includes(e.status)) {
           setDialog("operator");
@@ -335,15 +454,15 @@ function App() {
         }
         throw e;
       }
-      const runId = voiceRun.current;
+      if (voiceRun.current !== runId) return;
       setVoiceState("connecting");
       try {
-        const socket = await connectVoice({
+        const options = {
           sessionId: fresh.id,
           token: fresh.accessToken,
           dialect,
           noiseFilter: noise,
-          onState: (state) => {
+          onState: (state: VoiceState) => {
             if (voiceRun.current !== runId) return;
             setVoiceState(state);
             if (state === "closed") {
@@ -354,7 +473,30 @@ function App() {
           onLevel: setLevel,
           onLatency: setVoiceLatency,
           onError: setError,
-        });
+          onNotice: setVoiceNotice,
+          onToolEvent: (event: VoiceToolSignal) => {
+            if (activeCreds.current?.id !== fresh.id) return;
+            setToolSignals((current) =>
+              [
+                ...current.filter((entry) => entry.callId !== event.callId),
+                event,
+              ].slice(-24),
+            );
+            if (event.type === "tool_completed") {
+              void request<Session>(sessionUrl(fresh.id), {
+                token: fresh.accessToken,
+              })
+                .then(applySession)
+                .catch(() => {
+                  if (activeCreds.current?.id === fresh.id)
+                    setVoiceNotice(
+                      "The live tool update arrived. Waiting for its stored receipt.",
+                    );
+                });
+            }
+          },
+        };
+        const socket = await connectVoice(options);
         if (voiceRun.current !== runId) {
           socket.stop();
           return;
@@ -408,7 +550,9 @@ function App() {
       ? role.title
       : page === "executions"
         ? "Execution log"
-        : "Analytics";
+        : page === "inbox"
+          ? "Supervisor inbox"
+          : "Analytics";
   const sessionStatus = session?.status || "ready",
     latency = session?.latencyMs ?? voiceLatency;
   const tag = session?.mode === "live" ? "Live session" : "Sandbox session";
@@ -485,19 +629,18 @@ function App() {
             ))}
           </nav>
           <div className="sidebar-connectors">
-            <div className="nav-label">Connectors</div>
-            <div>
-              <House size={15} />
-              Google Home
-            </div>
-            <div>
-              <BookOpen size={15} />
-              Workspace
-            </div>
-            <div>
-              <Ticket size={15} />
-              Zendesk
-            </div>
+            <div className="nav-label">Live providers</div>
+            {connectors?.connectors.map((c) => (
+              <div
+                key={c.id}
+                className="sidebar-provider"
+                title={c.detail || c.status}
+              >
+                <i className={c.status} />
+                {c.label || c.id}
+              </div>
+            ))}
+            {!connectors && <div>Checking availability</div>}
           </div>
         </div>
         <div className="sidebar-footer">
@@ -561,7 +704,9 @@ function App() {
                   ? role.subtitle
                   : page === "executions"
                     ? "Inspect the tool calls and connector payloads for this session."
-                    : "Review service outcomes and modeled operating costs."}
+                    : page === "inbox"
+                      ? "Review incoming escalations and take ownership of service calls."
+                      : "Review service outcomes and modeled operating costs."}
               </p>
             </div>
             <div className="heading-action">
@@ -589,14 +734,78 @@ function App() {
               </button>
             </div>
           )}
+          {voiceNotice && (
+            <p className="transport-notice" role="status">
+              {voiceNotice}
+            </p>
+          )}
+          {mode === "supervisor" &&
+            (page === "inbox" ||
+              inbox.team ||
+              session?.status === "escalated") && (
+              <IncomingHandoff inbox={inbox} onOpen={() => navigate("inbox")} />
+            )}
+          {page === "inbox" && (
+            <SupervisorInbox
+              inbox={inbox}
+              storage={health?.storage || ""}
+              onSession={applySession}
+            />
+          )}
           {page === "console" && (
             <>
+              <ConnectorBar
+                report={connectors}
+                error={connectorError}
+                onRefresh={() => setConnectorCheck((i) => i + 1)}
+              />
+              <section className="judge-launch">
+                <span className="judge-icon">
+                  <Sparkles size={20} />
+                </span>
+                <div>
+                  <strong>
+                    {session?.mode === "live"
+                      ? "Live service session"
+                      : "Live judge demo"}
+                  </strong>
+                  <p>
+                    {session?.mode === "live"
+                      ? "Type a service request below or connect the microphone."
+                      : "Try a service request with the dedicated demo calendar, ledger, and receipt destination."}
+                  </p>
+                </div>
+                {session?.mode === "live" &&
+                ["ready", "active", "escalated", "supervisor"].includes(
+                  session.status,
+                ) ? (
+                  <div className="paired-judge">
+                    <span className="judge-active">Live session open</span>
+                    <button className="neutral-btn" onClick={openPairedInbox}>
+                      <Inbox size={14} /> Open supervisor window
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    className="primary-btn"
+                    disabled={
+                      locked || isScenarioRunning || !connectors?.judgeLive
+                    }
+                    onClick={startJudge}
+                  >
+                    <Play size={14} />
+                    {connectors?.judgeLive
+                      ? "Start live judge demo"
+                      : "Live demo unavailable"}
+                  </button>
+                )}
+              </section>
               <section className="scenario-strip">
                 <span className="scenario-emblem">
                   <FlaskConical size={20} />
                 </span>
                 <div className="scenario-caption">
-                  <strong>Scenario runner</strong>
+                  <strong>Sandbox scenarios</strong>
                   <span>Replay a service call with sandbox tools.</span>
                 </div>
                 <div className="scenario-buttons">
@@ -672,7 +881,16 @@ function App() {
                     live={live}
                     state={voiceState}
                     level={level}
-                    busy={locked || !session}
+                    busy={
+                      locked ||
+                      !session ||
+                      Boolean(
+                        session?.mode === "live" &&
+                          ["escalated", "supervisor", "resolved"].includes(
+                            session.status,
+                          ),
+                      )
+                    }
                     start={() => startVoice()}
                     stop={stopVoice}
                     noise={noise}
@@ -695,12 +913,18 @@ function App() {
                 <div className="column">
                   <Executions
                     session={session}
+                    signals={toolSignals}
+                    connectors={connectors}
                     openLog={() => navigate("executions")}
                   />
                   {mode === "supervisor" ? (
                     <Handoff
                       session={session}
                       onTakeover={takeover}
+                      onOpen={(ref) => {
+                        inbox.select(ref);
+                        navigate("inbox");
+                      }}
                       busy={locked}
                     />
                   ) : (
@@ -729,7 +953,14 @@ function App() {
               </div>
             </>
           )}
-          {page === "executions" && <Executions expanded session={session} />}
+          {page === "executions" && (
+            <Executions
+              expanded
+              session={session}
+              connectors={connectors}
+              signals={toolSignals}
+            />
+          )}
           {page === "analytics" && (
             <Analytics session={session} showDeck={showDeck} busy={locked} />
           )}
@@ -737,6 +968,10 @@ function App() {
             <span>
               <RadioTower size={13} /> Vylkor Desk
             </span>
+            <nav aria-label="Project information">
+              <a href="/privacy/">Privacy and data use</a>
+              <a href="/terms/">Demo use</a>
+            </nav>
             <span>
               {session
                 ? "Session " + session.id.slice(0, 8)

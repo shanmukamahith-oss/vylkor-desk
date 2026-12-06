@@ -1,9 +1,6 @@
 
 import asyncio
-import hmac
-import json
 import os
-import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from html import escape
@@ -19,6 +16,8 @@ from starlette.middleware.base import RequestResponseEndpoint
 
 from .service import Desk, DeskError
 from .storage import Doc, Store, configured_store
+from .connectivity import ConnectorStatus, judge_enabled, reserve_judge_call
+from .supervisor import event_stream, operator, supervisor_router
 from .voice import make_voice_router, voice_configured
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -34,6 +33,7 @@ class Body(BaseModel):
 class NewCall(Body):
     dialect: str = Field(default="AUTO", min_length=1, max_length=20)
     live: bool = False
+    judge: bool = False
 
 
 class Demo(Body):
@@ -57,6 +57,11 @@ def create_app(store: Store | None = None, demo_delay: float = .36) -> FastAPI:
 
     api = FastAPI(title="Vylkor Desk", version="1.0.0", lifespan=lifespan)
     api.state.desk = desk
+    connector_status = ConnectorStatus(desk.store)
+
+    @api.get("/api/connectors")
+    async def connectors() -> Doc:
+        return await connector_status.report()
 
     @api.exception_handler(DeskError)
     async def desk_error(_: Request, exc: DeskError) -> JSONResponse:
@@ -91,13 +96,21 @@ def create_app(store: Store | None = None, demo_delay: float = .36) -> FastAPI:
         if body.live:
             if not voice_configured():
                 raise HTTPException(503, "Gemini Live credentials are required for microphone calls.")
-            required = os.getenv("VYLKOR_LIVE_ACCESS_KEY", "")
-            if os.getenv("K_SERVICE") and not required:
+            required = os.getenv("VYLKOR_OPERATOR_SECRET") or os.getenv("VYLKOR_LIVE_ACCESS_KEY", "")
+            if body.judge:
+                if not judge_enabled(desk.store):
+                    raise HTTPException(503, "Public judge calls are unavailable.")
+                await reserve_judge_call(desk.store)
+            elif os.getenv("K_SERVICE") and not required:
                 raise HTTPException(403, "The operator must enable access to live calls.")
-            supplied = request.headers.get("X-Live-Key", "")
-            if required and not hmac.compare_digest(required.encode(), supplied.encode()):
+            elif required and not operator(request):
                 raise HTTPException(403, "Enter the live operator key.")
+        elif body.judge:
+            raise HTTPException(422, "A judge call requires live mode.")
         session = await desk.create(dialect, body.live)
+        if body.judge:
+            await desk.change(session["id"], lambda doc: doc.update(judge=True))
+            session["judge"] = True
         response.set_cookie("vylkor_owner", session["accessToken"], max_age=86400, httponly=True, samesite="strict",
                             secure=bool(os.getenv("K_SERVICE")) or request.url.scheme == "https",
                             path="/api/sessions/" + session["id"])
@@ -128,22 +141,12 @@ def create_app(store: Store | None = None, demo_delay: float = .36) -> FastAPI:
 
     @api.get("/api/sessions/{session_id}/events")
     async def events(request: Request, session_id: Annotated[str, Depends(owner)]) -> StreamingResponse:
-        async def stream() -> AsyncIterator[str]:
-            version = -1
-            deadline = time.monotonic() + 265
-            heartbeat = time.monotonic()
-            while time.monotonic() < deadline and not await request.is_disconnected():
-                s = await desk.advance(session_id)
-                if version != s["revision"]:
-                    yield "data: " + json.dumps(s, separators=(",", ":")) + "\n\n"
-                    version = s["revision"]
-                if s["status"] in {"completed", "escalated", "supervisor"} or (s["status"] == "ready" and s["mode"] != "live"):
-                    break
-                if time.monotonic() - heartbeat >= 12:
-                    yield ": keepalive\n\n"
-                    heartbeat = time.monotonic()
-                await asyncio.sleep(.28 if desk.store.name == "memory" else .8)
-        return StreamingResponse(stream(), media_type="text/event-stream", headers={"X-Accel-Buffering": "no"})
+        await desk.advance(session_id)
+        def terminal(doc: Doc) -> bool:
+            return doc["status"] in {"completed", "resolved"} or (
+                doc["mode"] == "sandbox" and request.query_params.get("follow") != "true"
+                and doc["status"] in {"ready", "escalated", "supervisor"})
+        return event_stream(desk.listen(session_id), request, terminal)
 
     @api.get("/api/sessions/{session_id}/slides")
     async def slides(session_id: Annotated[str, Depends(owner)]) -> Doc:
@@ -164,6 +167,7 @@ def create_app(store: Store | None = None, demo_delay: float = .36) -> FastAPI:
                    f"<main>{pages}</main></html>")
         return HTMLResponse(content, headers={"Content-Disposition": 'attachment; filename="vylkor-weekly-operations.html"'})
 
+    api.include_router(supervisor_router(desk))
     api.include_router(make_voice_router(desk))
     dist = ROOT / "frontend" / "dist"
     if dist.is_dir():

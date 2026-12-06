@@ -38,6 +38,7 @@ async def main() -> None:
         except (DeskError, ValueError) as exc:
             return types.CallToolResult(isError=True, content=[types.TextContent(type="text", text=str(exc))])
         return types.CallToolResult(
+            isError=result.get("success") is False,
             content=[types.TextContent(type="text", text=json.dumps(result, ensure_ascii=False))], structuredContent=result)
 
     async with stdio_server() as (read, write):

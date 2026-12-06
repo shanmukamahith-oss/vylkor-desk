@@ -6,23 +6,25 @@ A voice-enabled appliance service desk for a caller, a storefront kiosk, a field
 
 **Team** Genz Innovators · **Team leader** Medam Shanmuka Mahith
 
-![Vylkor supervisor console after the golden sandbox call](docs/console.png)
+![Live supervisor inbox showing the synthetic safety handoff before takeover](docs/live-handoff.png)
 
 [Open the live Cloud Run console](https://vylkor-desk-491565698054.us-central1.run.app) · [Service health](https://vylkor-desk-491565698054.us-central1.run.app/api/health)
 
+[Public proof folder](https://drive.google.com/drive/folders/1lyFSNBZK0ntlnhbaeoImmFvljR3ExrdC) · [Service & escalation ledger](https://docs.google.com/spreadsheets/d/1IikIGv4IQaVE3hZhgaLT66SSHL3Rd-BZui6lhF2NpQo/edit) · [Weekly operations deck](https://docs.google.com/presentation/d/10PG2xrWS4t_X1vxiJKlluKM8Fc5-2iAc4dMR7eF_tKo/edit) · [Sample policy document](https://docs.google.com/document/d/1-EsEw6k9T1YPh9kzoJ-qmhIQepxJu7NTSB-kdOATBlw/edit)
+
 ## Try the prototype
 
-1. Open the console and choose **Golden demo**. The caller reports an AC cooling fault and interrupts to request tomorrow at 10 AM India time.
-2. Open the execution log. Expand an action to see its inputs, receipt, mode and provider. The eight sandbox actions cover sensor read, soft reset, ticket, dispatch, warranty lookup, service ledger, receipt and weekly slide deck.
-3. Trigger the **₹6,500 escalation**. The supervisor receives the refund and safety reasons. Take over the call to freeze autonomous actions and retain its context.
-4. Open **Analytics** for the seven-day metrics and weekly slide preview or download. A dispatched visit counts as a first-contact miss. Unknown outcomes are excluded from the fix-rate denominator.
-5. Start a fresh session and ask about an AC, refrigerator or washing-machine warranty in the transcript. Use the microphone for a real Gemini conversation when live access is configured.
+1. Choose **Start live judge demo**, then enable the microphone. Ask “Mera AC cooling nahi kar raha, kal subah 10 baje technician bhej do.” Choose a free appointment time if that slot is already booked.
+2. Expand the **MCP execution console** to inspect the real ticket, Calendar event, public Sheet row and service document. Gmail returns an acceptance ID. The demo sends mail only to the configured mailbox. A booking error or partial result remains visible.
+3. In a fresh call, open a paired supervisor window, then request a ₹6,500 refund. The caller stays in warm standby while Firestore pushes the case to the second window. Inspect the routing receipts and choose **Accept & Take Over Call**. An operator key opens the team-wide inbox. A guest sees only their own case.
+4. Ask for device diagnostics, a soft reset, the AC warranty, or the weekly operations deck to exercise the other providers. Device state and tickets persist in Firestore. The deck uses seven days of Firestore counts.
+5. **Golden demo** and the scripted escalation are repeatable sandbox scenarios. Their synthetic receipts are explicitly labeled.
 
-Sandbox calls use a scripted transcript and isolated synthetic service records. Gemini microphone calls carry actual 16 kHz PCM input and native audio output. An operator can run live speech with sandbox connectors, then enable credentialed actions separately. The UI identifies the source of each action.
+The anonymous judge allowance is shared across the service and resets at midnight UTC. Each call has a 280-second voice limit. Public demo files contain service references, appliance categories, times and aggregate counts. The operational Drive folder, calendar, mail and transcripts require the appropriate account or session capability.
 
 ## Run locally
 
-Use Python 3.12 and Node.js 22 with npm. One process serves the compiled console, API, SSE and WebSockets. The default local configuration needs no cloud credentials.
+Use Python 3.12 and Node.js 22 with npm. Linux live voice also needs the `espeak-ng` executable for verified speech readback. The Cloud Run image includes it. One process serves the compiled console, API, SSE and WebSockets. The default local configuration needs no cloud credentials.
 
 ```sh
 ./run-local.sh
@@ -52,40 +54,40 @@ flowchart LR
   Desk --> Policy[Transcript policy and action reservations]
   Policy --> Store[(Firestore sessions and daily counters)]
   Policy --> Hub[MCP action hub]
-  Hub --> Home[Authorized Home device bridge]
-  Hub --> Support[Zendesk]
+  Hub --> Home[Firestore demo device state or enrolled Home bridge]
+  Hub --> Support[Firestore ticketing or configured Zendesk]
   Hub --> Workspace[Workspace APIs]
   Hub --> SOP[Local SOP index / Drive / Vertex AI Search]
   Hub --> Fixtures[Deterministic sandbox receipts]
   Store --> Slides[Weekly aggregate slides]
 ```
 
-* The browser streams microphone audio through an AudioWorklet. Local voice activity and upstream interruption notifications clear queued playback. The latency display measures server-side end-of-speech to first native audio; sandbox runs have no provider latency.
-* Caller input is evaluated throughout the call. A hazard, refund above ₹5,000, or two consecutive angry turns pauses autonomous actions. Only the owner of the session can access its transcript and tool history. A private operator key gates public-cloud live voice access.
-* Firestore transactions reserve live operations, advance the demo, and update aggregate daily counters. Uncertain writes keep a review receipt. An active SSE client can resume the sandbox sequence after an instance change.
-* Cost comparison uses the brief’s ₹15 AI and ₹95 human assumptions. Dialect instructions cover 10+ languages. Language accuracy and the sub-700 ms latency goal require measured field trials.
+* A browser AudioWorklet converts mono input to 16 kHz PCM16. The browser schedules 24 kHz output, clears playback on interruption and sends WebSocket heartbeats.
+* The bridge handles every Gemini function call explicitly, records tool start and completion, and returns the matching function ID, name and provider receipt. It compares model output with permitted speech before release. When a model paraphrase could change a verified action, the server renders the vetted words with local speech synthesis. The console identifies the audio source.
+* A safety hazard, refund above ₹5,000, sustained anger or explicit supervisor request opens a Firestore escalation and dispatches its notifications. The caller can continue speaking while the supervisor reviews the handoff. The team inbox and per-call capabilities enforce separate access scopes.
+* Firestore transactions reserve actions and update daily counters. An ambiguous provider response retains a review receipt. Connected clients observe shared state through Firestore listeners. Dialect accuracy and conversational latency depend on the caller, network and provider.
 
 ## GCP deployment
 
-Sign in to the authorized GCP account and export `VYLKOR_PROJECT`, `VYLKOR_ACCOUNT`, and optionally `VYLKOR_REGION` (default `us-central1`). The deployment selects the specified account and project on every cloud command.
+The deployment pins the authorized account and project on each cloud command. The owner creates a Desktop OAuth client in the project's Google Auth Platform, adds their account as a test user if applicable, and downloads its JSON outside the checkout. The following setup uses the local machine's loopback callback, a PKCE challenge and Secret Manager. The three Workspace permissions cover app-created Drive files, app-created calendars, and Gmail send. On an empty GCP project, run `infra/deploy.sh build` first to enable the APIs, create the runtime identity and initialize Firestore. Reuse its printed immutable image with `VYLKOR_IMAGE` when running `apply`.
 
 ```sh
+.venv/bin/python infra/workspace_auth.py --account "$VYLKOR_ACCOUNT" --project "$VYLKOR_PROJECT"
+.venv/bin/python infra/provision_workspace.py --account "$VYLKOR_ACCOUNT" --project "$VYLKOR_PROJECT"
 infra/deploy.sh plan
 infra/deploy.sh apply
-.venv/bin/python infra/smoke.py "https://YOUR-SERVICE.run.app"
 ```
 
-The plan inventories the five APIs, short-lived source staging, one Cloud Build, runtime and builder identities, Firestore Native Standard, a one-image Artifact Registry policy and the Cloud Run service. Cloud Run uses request-based billing, min 0, max 2, 1 vCPU, 512 MiB, concurrency 40 and timeout 300 seconds. Idle compute scales to zero. Retained data and images, build time, requests and live model calls can use credits. [Cloud Run pricing](https://cloud.google.com/run/pricing) · [Artifact Registry pricing](https://cloud.google.com/artifact-registry/pricing)
+The deployer binds the Workspace secrets, operator key and fixed destination from Secret Manager to the dedicated runtime service account. Vertex Gemini Live uses the same service identity. A private operational folder holds the resources. A separate public reader directory provides shortcuts to the ledger, deck and approved policy documents. The hosted OAuth app is published to Production. Its offline owner grant was renewed after publication. Google has not independently verified the OAuth application. Judges never enter the OAuth flow. [Google OAuth token expiration](https://developers.google.com/identity/protocols/oauth2#expiration)
 
-The deployment generates the private live-voice operator key in `.local/operator-key` with owner-only permissions. Keep it on the operator’s machine. The public console runs the sandbox without it.
+Cloud Run uses request-based CPU, min 0, max 2, 1 vCPU, 512 MiB, concurrency 40 and a 300-second timeout. Firestore Standard, Artifact Registry, Secret Manager, builds, active requests and model usage can incur charges. The application requires no idle VM, SQL instance, Kubernetes cluster or deployed vector index.
 
-## Connect live services
+### Optional integrations
 
-* **Gemini** uses Vertex with an authorized runtime identity, `GOOGLE_GENAI_USE_VERTEXAI=true`, project and location, or the Gemini Developer API with `GEMINI_API_KEY`. Override `GEMINI_LIVE_MODEL` as needed.
-* **Twilio** requires `PUBLIC_BASE_URL`, `TWILIO_ACCOUNT_SID`, and `TWILIO_AUTH_TOKEN`. Point the inbound number’s POST webhook to `/api/twilio/voice`. Configure authorized callers and an optional supervisor number for a telephone transfer with a spoken briefing.
-* **Zendesk, Workspace and Home** use explicit connector mode and server-side credentials. Home requires an enrolled Google Home/Matter bridge exposing the documented diagnostic and reset contract. Configure the permitted recipient, calendar, sheet, SOP folder, Zendesk tenant, and device allowlist before enabling live writes. [Connector operations and setup](mcp-servers/README.md)
-* **Analytics exports** can use an existing on-demand BigQuery table and Pub/Sub topic through a separately invoked operator CLI. The regular demo uses session aggregates. [Analytics export](docs/analytics-export.md)
+* A Google Home bridge requires an enrolled device and server credentials. The hosted prototype uses Firestore demo device state. Zendesk requires a configured tenant and queue credentials. The hosted prototype uses Firestore ticketing.
+* Twilio Media Streams require a signed inbound webhook, configured caller allowlist and a Twilio number. Browser voice works independently.
+* Analytics can export to an existing on-demand BigQuery table and Pub/Sub topic through a separately invoked operator CLI. [Connector setup](mcp-servers/README.md) · [Analytics export](docs/analytics-export.md)
 
 ## Verification
 
-[Deployment and verification report](docs/verification.md)
+[Live release verification](docs/production-verification.md) · [Machine-readable voice and provider results](docs/live-verification.json) · [Resource inventory](docs/production-resources.json) · [Earlier sandbox release](docs/verification.md)

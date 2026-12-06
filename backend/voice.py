@@ -5,12 +5,22 @@ import audioop
 import base64
 import binascii
 import contextlib
+import hashlib
 import json
+import io
+import shutil
+import subprocess
+import tempfile
+import unicodedata
+import wave
 import os
 import re
 import time
 from collections import deque
 from contextlib import asynccontextmanager
+from pathlib import Path
+from datetime import UTC, datetime
+from zoneinfo import ZoneInfo
 from typing import Any, AsyncIterator
 from urllib.parse import parse_qsl, urlencode, urlsplit
 from xml.etree import ElementTree as ET
@@ -40,8 +50,87 @@ VOICE_PROMPT = (
     "a device or booking a visit. Never instruct someone to open energized equipment or "
     "perform hazardous repairs. Hand off hazards, refunds above INR 5000 and sustained anger. "
     "Only describe an action as complete when its tool returns a successful receipt. "
-    "Distinguish simulated and provider actions. Do not invent customer addresses or email."
+    "For a request to send a technician, ask only for the missing appliance or visit time, "
+    "then call book_service_visit with the appliance and the requested ISO slot. "
+    "For an explicit human handoff call escalate_to_supervisor. Never request the same action twice. "
+    "Distinguish simulated and provider actions. Do not invent customer addresses or email. "
+    "After a tool response, speak only its server-authored confirmation verbatim, including the "
+    "ticket and actual time. On failures explain that completion could not be verified. "
+    "When greeting a caller say exactly 'Hello! How can I help you today?' or its listed local opening. "
+    "For an ambiguous issue ask 'Which appliance needs service?' or 'What problem are you seeing?'."
 )
+
+
+# Native audio may be released only when the complete provider transcript matches
+# a non-transactional sentence below or a receipt that THIS turn actually earned.
+# Unrecognized, incomplete or overlong generations use our own spoken response.
+OPENINGS = {
+    "ENGLISH": "Hello! How can I help you today?",
+    "HINGLISH": "Namaste! Aapko kis appliance mein help chahiye?",
+    "TANGLISH": "Vanakkam! Endha appliance-ku help venum?",
+    "HINDI": "नमस्ते! किस उपकरण में मदद चाहिए?",
+    "TAMIL": "வணக்கம்! எந்த சாதனத்தில் உதவி வேண்டும்?",
+    "TELUGU": "నమస్కారం! ఏ పరికరంలో సహాయం కావాలి?",
+    "KANNADA": "ನಮಸ್ಕಾರ! ಯಾವ ಉಪಕರಣಕ್ಕೆ ಸಹಾಯ ಬೇಕು?",
+    "MALAYALAM": "നമസ്കാരം! ഏത് ഉപകരണത്തിനാണ് സഹായം വേണ്ടത്?",
+    "MARATHI": "नमस्कार! कोणत्या उपकरणासाठी मदत हवी आहे?",
+    "GUJARATI": "નમસ્તે! કયા ઉપકરણ માટે મદદ જોઈએ છે?",
+    "BENGALI": "নমস্কার! কোন যন্ত্রের জন্য সাহায্য লাগবে?",
+    "PUNJABI": "ਸਤ ਸ੍ਰੀ ਅਕਾਲ! ਕਿਸ ਉਪਕਰਣ ਲਈ ਮਦਦ ਚਾਹੀਦੀ ਹੈ?",
+    "ODIA": "ନମସ୍କାର! କେଉଁ ଉପକରଣ ପାଇଁ ସାହାଯ୍ୟ ଦରକାର?",
+    "ASSAMESE": "নমস্কাৰ! কোনটো সঁজুলিৰ বাবে সহায় লাগে?",
+}
+QUESTIONS = (
+    "Which appliance needs service?", "What problem are you seeing?", "What time would work for you?",
+    "When would you like a technician to visit?", "Do you want me to book a technician?",
+    "May I reset the appliance?", "Could you please repeat that?", "How can I help?",
+    "Hello!", "Hello! How can I help you?", "How can I help you today?",
+)
+FAILURE = "I could not verify that action. There is no confirmed result to announce."
+WAITING = "Your call is still open. I am waiting for a supervisor and listening for any further details."
+
+
+def _words(text: str) -> str:
+    # Only punctuation and spacing vary. Digits, diacritics and identifiers remain significant.
+    return " ".join("".join(ch if (ch.isalnum() or unicodedata.category(ch).startswith("M")) else " "
+                            for ch in unicodedata.normalize("NFC", text).casefold()).split())
+
+
+SAFE_NATIVE = {_words(phrase) for phrase in (*OPENINGS.values(), *QUESTIONS)}
+
+
+def _trusted_pcm(text: str) -> bytes:
+    """Render vetted, server-owned text into 24 kHz PCM for either transport."""
+    if engine := shutil.which("espeak-ng"):
+        lang = "en"
+        for script, choice in (("DEVANAGARI", "hi"), ("TAMIL", "ta"), ("TELUGU", "te"),
+                               ("BENGALI", "bn"), ("GUJARATI", "gu"), ("KANNADA", "kn"),
+                               ("MALAYALAM", "ml"), ("GURMUKHI", "pa"), ("ORIYA", "or")):
+            if any(script in unicodedata.name(ch, "") for ch in text):
+                lang = choice
+                break
+        result = subprocess.run([engine, "--stdout", "--stdin", "-v", lang, "-s", "165"],
+                                input=text.encode(), capture_output=True, check=True, timeout=7)
+        wave_bytes = result.stdout
+    elif shutil.which("say") and shutil.which("afconvert"):
+        with tempfile.TemporaryDirectory() as folder:
+            phrase, aiff, wav = (Path(folder) / name for name in ("phrase.txt", "output.aiff", "output.wav"))
+            phrase.write_text(text)
+            subprocess.run(["say", "-o", str(aiff), "-f", str(phrase)], check=True, capture_output=True, timeout=7)
+            subprocess.run(["afconvert", "-f", "WAVE", "-d", "LEI16@24000", "-c", "1", str(aiff), str(wav)],
+                           check=True, capture_output=True, timeout=5)
+            wave_bytes = wav.read_bytes()
+    else:
+        raise RuntimeError("Local speech renderer unavailable.")
+    with wave.open(io.BytesIO(wave_bytes)) as source:
+        if source.getsampwidth() != 2 or source.getnchannels() != 1:
+            raise ValueError("Local speech renderer returned an unsupported audio format.")
+        pcm = source.readframes(source.getframerate() * 90)
+        if source.getframerate() != 24000:
+            pcm, _ = audioop.ratecv(pcm, 2, 1, source.getframerate(), 24000, None)
+    if not pcm:
+        raise ValueError("Local speech renderer returned no audio.")
+    return bytes(pcm)
 
 
 def _vertex() -> bool:
@@ -69,7 +158,9 @@ async def _connect_gemini(dialect: str) -> AsyncIterator[AsyncSession]:
     config = types.LiveConnectConfig(
         response_modalities=[types.Modality.AUDIO], input_audio_transcription=types.AudioTranscriptionConfig(),
         output_audio_transcription=types.AudioTranscriptionConfig(),
-        system_instruction=f"{VOICE_PROMPT} Preferred language selection: {dialect}.",
+        system_instruction=(f"{VOICE_PROMPT} Preferred language selection: {dialect}. "
+                            f"Opening: {OPENINGS.get(dialect, OPENINGS['ENGLISH'])} "
+                            f"India local date and time: {datetime.now(ZoneInfo('Asia/Kolkata')).isoformat(timespec='minutes')}."),
         tools=[types.Tool(function_declarations=declarations)],
         realtime_input_config=types.RealtimeInputConfig(
             automatic_activity_detection=types.AutomaticActivityDetection(disabled=True),
@@ -96,7 +187,7 @@ class AudioChannel:
     async def control(self, kind: str, **payload: Any) -> None:
         async with self.send_lock:
             if self.stream_sid:
-                if kind in {"clear", "handoff"}:
+                if kind == "clear":
                     self.down_state = None
                     await self.ws.send_json({"event": "clear", "streamSid": self.stream_sid})
             else:
@@ -140,7 +231,7 @@ class AudioChannel:
                 pcm16, self.up_state = audioop.ratecv(pcm8, 2, 1, 8000, 16000, self.up_state)
                 return "audio", pcm16
             return "ignore", b""
-        if event.get("type") not in {"interrupt", "end_input", "stop"}:
+        if event.get("type") not in {"interrupt", "end_input", "stop", "ping"}:
             raise ValueError("Unknown voice control")
         if event["type"] == "stop":
             raise CallEnded
@@ -148,29 +239,69 @@ class AudioChannel:
 
 
 class Bridge:
-    def __init__(self, service: Desk, sid: str, channel: AudioChannel, live: AsyncSession):
+    def __init__(self, service: Desk, sid: str, channel: AudioChannel, live: AsyncSession, dialect: str = "AUTO"):
         self.service, self.sid, self.channel, self.live = service, sid, channel, live
+        self.dialect = dialect
         self.turn = 0
-        self.speaking = False
-        self.playing = False
-        self.suppress = False
-        self.cleared = False
-        self.caller = ""
-        self.final_input = False
-        self.agent: list[str] = []
+        self.epoch = 0
+        self.speaking = self.playing = self.closed = self.standby = False
+        self.muted_generation = False
         self.last_voiced: float | None = None
+        self.queued_until = 0.0
         self.awaiting_audio = False
         self.silent_samples = 0
         self.leading: deque[bytes] = deque(maxlen=3)
+        self.caller = ""
+        self.checked_input = asyncio.Event()
+        self.text: list[str] = []
+        self.buffer = bytearray()
+        self.overflow = False
+        self.attempted = False
+        self.confirmations: dict[str, str] = {}
+        self.spoken: set[str] = set()
         self.canceled: set[str] = set()
-        self.results: dict[str, Doc] = {}
+        self.active_calls: dict[str, int] = {}
+        self.results: dict[str, tuple[str, Doc]] = {}
+        self.jobs: set[asyncio.Task[None]] = set()
+        self.provider_jobs: set[asyncio.Task[None]] = set()
+        self.failure: Exception | None = None
+        self.crashed = asyncio.Event()
+        self.play_lock = asyncio.Lock()
+        self.policy_lock = asyncio.Lock()
+        self.operation_lock = asyncio.Lock()
+        self.revision = -1
+        self.standby_notice: tuple[str, str] | None = None
+        self.wait_reply_turn = -1
+        self.interrupted_turn = -1
 
-    async def clear(self) -> None:
+    def schedule(self, coroutine: Any, *, provider: bool = False) -> None:
+        task = asyncio.create_task(coroutine)
+        self.jobs.add(task)
+        if provider:
+            self.provider_jobs.add(task)
+        def finished(done: asyncio.Task[None]) -> None:
+            self.jobs.discard(done)
+            self.provider_jobs.discard(done)
+            if not done.cancelled() and (error := done.exception()) is not None and not self.closed:
+                self.failure = error if isinstance(error, Exception) else RuntimeError("Voice processing stopped.")
+                self.crashed.set()
+        task.add_done_callback(finished)
+
+    def discard_audio(self) -> None:
+        self.buffer.clear()
+        self.text.clear()
+        self.overflow = False
+
+    async def clear(self, *, record: bool = True) -> None:
+        self.epoch += 1
+        self.discard_audio()
+        self.queued_until = 0.0
         self.playing = False
-        if not self.cleared:
-            self.cleared = True
-            await self.channel.control("clear")
-            await self.service.interrupt(self.sid)
+        await self.channel.control("clear")
+        if record and not self.standby and self.interrupted_turn != self.turn:
+            self.interrupted_turn = self.turn
+            with contextlib.suppress(DeskError):
+                await self.service.interrupt(self.sid)
 
     async def end_input(self) -> None:
         if self.speaking:
@@ -189,19 +320,26 @@ class Bridge:
         else:
             self.silent_samples += len(data) // 2
         if not self.speaking:
+            prior_turn = self.turn
             self.speaking = True
-            self.turn += 1
-            self.caller = ""
-            self.final_input = False
-            self.awaiting_audio = False
-            if self.playing:
-                self.suppress = True
+            self.canceled.update(k for k, t in self.active_calls.items() if t == prior_turn)
+            if self.queued_until > time.monotonic() or self.buffer:
+                self.muted_generation = bool(self.buffer)
                 await self.clear()
+            self.epoch += 1
+            self.discard_audio()
+            self.turn += 1
+            self.checked_input.set()  # Wake jobs from the obsolete caller turn.
+            self.checked_input = asyncio.Event()
+            self.caller = ""
+            self.confirmations.clear()
+            self.attempted = False
+            self.awaiting_audio = False
             await self.live.send_realtime_input(activity_start=types.ActivityStart())
             data = b"".join(self.leading) + data
             self.leading.clear()
         await self.live.send_realtime_input(audio=types.Blob(data=data, mime_type="audio/pcm;rate=16000"))
-        if self.silent_samples >= 3200:
+        if self.silent_samples >= 3600:
             await self.end_input()
 
     async def read_caller(self) -> None:
@@ -212,111 +350,282 @@ class Bridge:
             elif kind == "end_input":
                 await self.end_input()
             elif kind == "interrupt":
-                if self.playing:
-                    self.suppress = True
+                self.muted_generation = bool(self.buffer)
+                self.canceled.update(self.active_calls)
                 await self.clear()
+            elif kind == "ping":
+                await self.channel.control("pong")
 
-    async def handoff(self) -> None:
-        await self.channel.control("handoff", message="Agent paused. Your call summary is ready for the supervisor.")
-        raise CallEnded
+    async def deliver(self, text: str, epoch: int, *, native: bytes = b"", waiting: bool = False) -> bool:
+        """This is the sole path to the speaker; the caller supplies approved text."""
+        if not text or self.closed or epoch != self.epoch:
+            return False
+        pcm = native or await asyncio.to_thread(_trusted_pcm, text)
+        async with self.play_lock:
+            if self.closed or epoch != self.epoch or (self.speaking and not waiting):
+                return False
+            state = await self.service.get(self.sid)
+            if state["status"] != ("escalated" if waiting else "active") or epoch != self.epoch:
+                return False
+            if not waiting:
+                # Records only words that actually passed the audible-response gate.
+                try:
+                    await self.service.agent_text(self.sid, text)
+                except DeskError:
+                    return False
+            if self.closed or epoch != self.epoch:
+                return False
+            await self.channel.control("audio_start", source="gemini-native" if native else "verified-tts", text=text, bytes=len(pcm))
+            self.queued_until = max(time.monotonic(), self.queued_until) + len(pcm) / 48000
+            self.playing = True
+            first = time.monotonic()
+            for offset in range(0, len(pcm), 9600):
+                if self.closed or epoch != self.epoch:
+                    return False
+                await self.channel.output(pcm[offset:offset + 9600])
+            if self.awaiting_audio and self.last_voiced is not None and not waiting:
+                self.awaiting_audio = False
+                ms = max(0, round((first - self.last_voiced) * 1000))
+                await self.channel.control("latency", ms=ms)
+                with contextlib.suppress(DeskError):
+                    await self.service.latency(self.sid, ms)
+            return True
+
+    async def policy_state(self, snapshot: Doc) -> None:
+        async with self.policy_lock:
+            await self.apply_policy(snapshot)
+
+    async def apply_policy(self, snapshot: Doc) -> None:
+        revision = snapshot.get("revision", 0)
+        if revision < self.revision:
+            return
+        self.revision = revision
+        status = snapshot["status"]
+        if status in {"supervisor", "completed", "resolved"}:
+            self.closed = True
+            await self.clear(record=False)
+            await self.channel.control("taken_over" if status == "supervisor" else "ended",
+                                       message="Supervisor has control." if status == "supervisor" else "Call ended.")
+            raise CallEnded
+        if status != "escalated":
+            return
+        escalation = snapshot.get("escalation") or {}
+        reference = str(escalation.get("reference") or "")
+        # Only the service's own dispatch readback may name a delivered destination.
+        confirmation = str(escalation.get("confirmation") or (f"Escalation {reference} is recorded. " + WAITING if reference else WAITING))
+        key = (reference, confirmation)
+        first = not self.standby
+        self.standby = True
+        self.checked_input.set()
+        self.canceled.update(k for k in self.active_calls if k not in self.results)
+        if key == self.standby_notice:
+            return
+        self.standby_notice = key
+        if first or self.queued_until > time.monotonic():
+            await self.clear(record=False)
+        await self.channel.control("handoff", message=confirmation, reference=reference, standby=True)
+        # An earlier dispatch update may have started synthesizing a different status.
+        self.epoch += 1
+        self.wait_reply_turn = self.turn
+        self.schedule(self.deliver(confirmation, self.epoch, waiting=True))
 
     async def watch_policy(self) -> None:
-        while True:
-            await asyncio.sleep(1)
-            if (await self.service.get(self.sid))["status"] in BLOCKED:
-                await self.handoff()
-
-    async def store_agent(self) -> None:
-        if self.agent:
-            text = "".join(self.agent).strip()
-            self.agent.clear()
-            if text:
-                await self.service.agent_text(self.sid, text[:8000])
+        async for state in self.service.listen(self.sid):
+            await self.policy_state(state)
 
     async def transcript(self, value: types.Transcription | None, interim: bool = False) -> None:
         if not value:
             return
         if interim or value.finished is False:
-            self.final_input = False
+            self.checked_input.clear()
         if value.text:
             if interim:
-                text = value.text  # interim hypotheses can revise the full prefix
+                text = value.text
             else:
                 self.caller += value.text
                 text = self.caller
             if len(text) > 2400:
                 raise ValueError("Spoken turn exceeds the policy evaluation limit")
-            snapshot = await self.service.input_text(self.sid, text, turn_id=f"voice-{self.turn}")
-            if snapshot["status"] in BLOCKED:
-                await self.handoff()
-        # Current Gemini uses a separate interim event for provisional text. Older
-        # native-audio models may explicitly mark individual input chunks unfinished.
+            snapshot = await self.service.input_text(self.sid, text, turn_id=f"voice-{self.turn}", wait_dispatch=False)
+            await self.policy_state(snapshot)
         if not interim and self.caller and (value.finished is True or (value.finished is None and not self.speaking)):
-            self.final_input = True
+            self.checked_input.set()
+            if self.standby and self.wait_reply_turn != self.turn:
+                self.wait_reply_turn = self.turn
+                self.schedule(self.deliver(WAITING, self.epoch, waiting=True))
 
-    async def tool_calls(self, calls: list[types.FunctionCall]) -> None:
-        responses = []
-        for call in calls:
-            if call.id and call.id in self.results:
-                result = self.results[call.id]
-            elif call.id and call.id in self.canceled:
-                result = {"error": "Caller interrupted this request."}
-            elif self.turn == 0 or self.speaking or not self.final_input or not self.caller.strip():
-                result = {"error": "Await a policy-checked caller transcript; ask the caller to confirm."}
-            elif call.name is None or call.name not in TOOLS:
-                result = {"error": "Unknown tool."}
+    def cancel_calls(self, ids: list[str]) -> None:
+        self.canceled.update(ids)
+        for call_id in ids:
+            self.confirmations.pop(call_id, None)
+
+    async def tool_event(self, kind: str, call_id: str, name: str, result: Doc | None = None) -> None:
+        result = result or {}
+        status = str(result.get("status", "running" if kind == "tool_started" else "error"))
+        if status not in {"running", "success", "partial", "error", "review_needed"}:
+            status = "error"
+        raw_id = str(result.get("externalId") or "")
+        external_id = raw_id if re.fullmatch(r"[A-Za-z0-9._-]{1,240}", raw_id) else None
+        proof = str(result.get("proofUrl") or "")
+        parsed = urlsplit(proof)
+        permitted = {"docs.google.com", "calendar.google.com", "drive.google.com", "console.cloud.google.com", "mail.google.com"}
+        safe_url = proof if (parsed.scheme == "https" and parsed.hostname in permitted and not parsed.username
+                             and not re.search(r"token=|signature=|credential=", proof, re.I)) else None
+        timestamp = datetime.now(UTC).isoformat(timespec="milliseconds")
+        # Cloud logs need correlation without arguments, transcripts, proof URLs or mailbox identities.
+        print(json.dumps({"severity": "INFO", "event": kind, "tool": name, "status": status,
+                          "correlation": hashlib.sha256((self.sid + "/" + call_id).encode()).hexdigest()[:20],
+                          "hasExternalId": bool(external_id), "hasProof": bool(safe_url), "timestamp": timestamp}), flush=True)
+        if not self.closed:
+            with contextlib.suppress(RuntimeError, WebSocketDisconnect, OSError):
+                await self.channel.control(kind, callId=call_id, name=name, status=status, externalId=external_id,
+                                           proofUrl=safe_url, timestamp=timestamp)
+
+    async def run_call(self, call: types.FunctionCall, turn: int, checked: asyncio.Event) -> types.FunctionResponse | None:
+        # Preserve IDs all the way through execution and the Gemini response. ID-less
+        # observations and writes on older models get a stable local reservation key.
+        # Never invent a provider response ID when an older model omitted that field.
+        name = call.name or ""
+        args = dict(call.args or {})
+        signature = json.dumps([name, args], sort_keys=True, ensure_ascii=False)
+        call_id = call.id or f"voice-{turn}-{hashlib.sha256(signature.encode()).hexdigest()[:20]}"
+        if call_id in self.canceled:
+            return None
+        if self.standby and name != "escalate_to_supervisor":
+            result: Doc = {"success": False, "error": "Supervisor standby. No business actions are allowed."}
+        elif name not in TOOLS:
+            result = {"success": False, "error": "Unknown tool."}
+        elif call.will_continue or call.partial_args:
+            # Never execute incremental JSON fragments.
+            return None if call.will_continue else types.FunctionResponse(id=call.id, name=name, response={
+                "success": False, "error": "Complete structured arguments are required."})
+        else:
+            if turn > 0 and not checked.is_set():
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(checked.wait(), 1.5)
+            async with self.operation_lock:
+                cached = self.results.get(call_id)
+                if self.closed or turn != self.turn or call_id in self.canceled:
+                    return None
+                if cached:
+                    result = cached[1] if cached[0] == signature else {
+                        "success": False, "error": "Function call ID was reused with different parameters."}
+                elif not turn or self.speaking or not checked.is_set() or not self.caller.strip():
+                    result = {"success": False, "error": "Wait for the completed, policy-checked caller transcript."}
+                else:
+                    await self.tool_event("tool_started", call_id, name)
+                    try:
+                        result = await self.service.invoke(self.sid, name, args, call_id=call_id)
+                    except Exception:
+                        result = {"success": False, "status": "error", "error": FAILURE}
+                    await self.tool_event("tool_completed", call_id, name, result)
+                    self.results[call_id] = (signature, result)
+        if self.closed or call_id in self.canceled or turn != self.turn:
+            return None  # An already started provider write still completed its durable audit above.
+        snapshot = await self.service.get(self.sid)
+        await self.policy_state(snapshot)
+        verified = result.get("success") is True and result.get("status") == "success"
+        partial_visit = name == "book_service_visit" and result.get("status") == "partial" and result.get("bookingVerified") is True
+        if (verified or partial_visit) and result.get("confirmation"):
+            phrase = str(result["confirmation"])
+        else:
+            phrase = FAILURE
+        if not self.standby:
+            self.confirmations[call_id] = phrase
+        # No transcript or provider-supplied content can become a receipt approval.
+        return types.FunctionResponse(id=call.id, name=name, response=result)
+
+    async def tool_calls(self, calls: list[types.FunctionCall], turn: int | None = None,
+                         checked: asyncio.Event | None = None) -> None:
+        turn = self.turn if turn is None else turn
+        checked = self.checked_input if checked is None else checked
+        responses: list[types.FunctionResponse] = []
+        try:
+            for call in calls:
+                response = await self.run_call(call, turn, checked)
+                if response is not None:
+                    responses.append(response)
+            if responses and not self.closed:
+                await self.live.send_tool_response(function_responses=responses)
+                if not self.standby and self.confirmations:
+                    self.schedule(self.fallback_after_model(turn, self.epoch))
+        finally:
+            for call in calls:
+                if call.id and self.active_calls.get(call.id) == turn:
+                    self.active_calls.pop(call.id)
+
+    async def fallback_after_model(self, turn: int, epoch: int) -> None:
+        # Give native Gemini one opportunity to read back the exact receipt. A missing
+        # or unfaithful readback should never leave a successful caller waiting.
+        await asyncio.sleep(2.2)
+        if self.turn == turn and epoch == self.epoch and not self.standby:
+            await self.respond("", b"", epoch, receipt_only=True)
+
+    async def respond(self, transcript: str, pcm: bytes, epoch: int, *, receipt_only: bool = False) -> None:
+        if self.closed or self.standby or epoch != self.epoch or self.speaking:
+            return
+        approved = [(k, v) for k, v in self.confirmations.items() if k not in self.spoken and k not in self.canceled]
+        if approved:
+            phrase = " ".join(dict.fromkeys(v for _, v in approved))
+            self.spoken.update(k for k, _ in approved)
+            exact = " ".join(transcript.split()).casefold().rstrip(".?!।") == " ".join(phrase.split()).casefold().rstrip(".?!।")
+            await self.deliver(phrase, epoch, native=pcm if exact else b"")
+        elif receipt_only or self.active_calls or self.attempted:
+            return
+        elif pcm and _words(transcript) in SAFE_NATIVE:
+            await self.deliver(transcript, epoch, native=pcm)
+        else:
+            # Model speech is neither the authority for tool completion nor suitable
+            # for semantic guesswork across scripts. Offer a contextual, bounded turn.
+            if re.search(r"book|dispatch|technician|reset|ticket|send|email|visit|refund", self.caller, re.I):
+                phrase = FAILURE
+            elif re.search(r"\b(hello|hi|hey|namaste|vanakkam)\b", self.caller, re.I):
+                phrase = OPENINGS.get(self.dialect, OPENINGS["ENGLISH"])
+            elif re.search(r"\b(ac|fridge|refrigerator|washer)\b", self.caller, re.I):
+                phrase = QUESTIONS[1]
             else:
-                if (await self.service.get(self.sid))["status"] in BLOCKED:
-                    await self.handoff()
-                try:
-                    result = await self.service.invoke(self.sid, call.name, dict(call.args or {}))
-                except (ValueError, RuntimeError, HTTPException, DeskError):
-                    if (await self.service.get(self.sid))["status"] in BLOCKED:
-                        await self.handoff()
-                    result = {"error": "Action declined or unverified. Check the execution console."}
-                if call.id:
-                    self.results[call.id] = result
-            responses.append(types.FunctionResponse(id=call.id, name=call.name, response=result))
-        if responses:
-            await self.live.send_tool_response(function_responses=responses)
+                phrase = OPENINGS.get(self.dialect, QUESTIONS[0])
+            await self.deliver(phrase, epoch)
 
     async def handle(self, msg: types.LiveServerMessage) -> None:
-        received_at = time.monotonic()
+        if msg.go_away:
+            await self.channel.control("notice", message="The voice provider is nearing its connection limit. Your call record is saved.")
+        if msg.tool_call_cancellation:
+            self.cancel_calls(msg.tool_call_cancellation.ids or [])
         content = msg.server_content
         if content:
             await self.transcript(getattr(content, "interim_input_transcription", None), interim=True)
             await self.transcript(content.input_transcription)
             if content.interrupted:
-                await self.clear()
-                await self.store_agent()
-                self.suppress = False
-            if content.output_transcription and content.output_transcription.text and not self.suppress:
-                self.agent.append(content.output_transcription.text)
-            parts = content.model_turn.parts if content.model_turn else []
-            for part in parts or []:
-                audio = part.inline_data
-                if (not audio or not audio.data or not (audio.mime_type or "").startswith("audio/pcm")
-                        or self.speaking or self.suppress or content.interrupted):
-                    continue
-                if not self.playing:
-                    await self.channel.control("audio_start")
-                    self.playing, self.cleared = True, False
-                if self.awaiting_audio and self.last_voiced is not None:
-                    # Timestamp at receipt, before browser playback, Firestore writes or any network send.
-                    ms = max(0, round((received_at - self.last_voiced) * 1000))
-                    self.awaiting_audio = False
-                    await self.channel.output(audio.data)
-                    await self.channel.control("latency", ms=ms)
-                    await self.service.latency(self.sid, ms)
-                else:
-                    await self.channel.output(audio.data)
-            if content.turn_complete:
-                await self.store_agent()
-                self.suppress, self.playing = False, False
-        if msg.tool_call_cancellation:
-            self.canceled.update(msg.tool_call_cancellation.ids or [])
-        if msg.tool_call:
-            await self.tool_calls(msg.tool_call.function_calls or [])
+                if self.buffer or self.queued_until > time.monotonic():
+                    await self.clear()
+                self.muted_generation = False
+                self.discard_audio()
+            output_allowed = not (self.closed or self.standby or self.speaking or content.interrupted or self.muted_generation)
+            if output_allowed and not self.overflow:
+                if content.output_transcription and content.output_transcription.text:
+                    self.text.append(content.output_transcription.text)
+                for part in (content.model_turn.parts or []) if content.model_turn else []:
+                    blob = part.inline_data
+                    if blob and blob.data and (blob.mime_type or "").startswith("audio/pcm"):
+                        self.buffer.extend(blob.data)
+                if len(self.buffer) > 1440000 or sum(map(len, self.text)) > 3200:
+                    self.discard_audio()
+                    self.overflow = True
+            if content.generation_complete or content.turn_complete:
+                if output_allowed and (self.buffer or self.text or self.overflow):
+                    text, pcm = "".join(self.text), bytes(self.buffer)
+                    # Prevent a later fragment from claiming words that arrived in an earlier generation.
+                    self.schedule(self.respond(text, pcm, self.epoch))
+                self.discard_audio()
+                self.muted_generation = False
+        if msg.tool_call and msg.tool_call.function_calls:
+            calls = msg.tool_call.function_calls
+            self.attempted = True
+            for call in calls:
+                if call.id:
+                    self.active_calls[call.id] = self.turn
+            self.schedule(self.tool_calls(calls, self.turn, self.checked_input), provider=True)
 
     async def read_model(self) -> None:
         while True:
@@ -325,20 +634,32 @@ class Bridge:
                 received = True
                 await self.handle(msg)
             if not received:
+                await self.channel.control("error", message="The voice provider closed the stream. Reconnect from the voice panel. Your call record is saved.")
                 raise CallEnded
 
     async def run(self) -> None:
-        tasks = [asyncio.create_task(coro) for coro in (self.read_caller(), self.read_model(), self.watch_policy())]
+        tasks = [asyncio.create_task(coro) for coro in (self.read_caller(), self.read_model(), self.watch_policy(),
+                                                        self.crashed.wait())]
         try:
             done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            if self.failure is not None:
+                raise self.failure
             for task in done:
                 task.result()
         finally:
+            self.closed = True
+            self.checked_input.set()
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
-            with contextlib.suppress(DeskError):  # A handoff already closed the agent transcript.
-                await self.store_agent()
+            # Disconnected calls must stop metering promptly. Already submitted tool
+            # writes retain their service task until the transaction records its result.
+            with contextlib.suppress(Exception):
+                await self.live.close()
+            for job in self.jobs - self.provider_jobs:
+                job.cancel()
+            if self.jobs:
+                await asyncio.gather(*list(self.jobs), return_exceptions=True)
 
 
 def _twilio_config() -> tuple[str, RequestValidator, str]:
@@ -372,7 +693,7 @@ async def _session(service: Desk, channel: AudioChannel, sid: str, token: str) -
         await _safe_close(channel.ws, 1008)
         return
     snapshot = await service.get(sid)
-    if snapshot["mode"] != "live" or snapshot["status"] != "ready":
+    if snapshot["mode"] != "live" or snapshot["status"] not in {"ready", "active"}:
         await _notice(channel, "Create a new live voice session to start streaming.")
         await _safe_close(channel.ws, 1008)
         return
@@ -388,7 +709,7 @@ async def _session(service: Desk, channel: AudioChannel, sid: str, token: str) -
         async with asyncio.timeout(MAX_CALL_SECONDS):
             async with _connect_gemini(snapshot["dialect"]) as live:
                 await channel.control("ready")
-                await Bridge(service, sid, channel, live).run()
+                await Bridge(service, sid, channel, live, snapshot["dialect"]).run()
     except (CallEnded, WebSocketDisconnect):
         pass
     except TimeoutError:
@@ -454,8 +775,8 @@ def make_voice_router(service: Desk) -> APIRouter:
             except (ValueError, KeyError):
                 raise HTTPException(404, "Call session unavailable.")
             if phase == "brief":
-                if snapshot["status"] not in BLOCKED:
-                    raise HTTPException(409, "Handoff is no longer pending.")
+                if snapshot["status"] != "supervisor":
+                    raise HTTPException(409, "Supervisor takeover is required.")
                 recent = next((row["text"] for row in reversed(snapshot["transcript"])
                                if row["speaker"] == "caller"), "")
                 ET.SubElement(root, "Say").text = (
@@ -464,7 +785,7 @@ def make_voice_router(service: Desk) -> APIRouter:
                     f"{len(snapshot['actions'])} tool actions are recorded. Connecting you now."
                 )
                 return _xml(root)
-            if snapshot["status"] in BLOCKED:
+            if snapshot["status"] == "supervisor":
                 number = os.getenv("TWILIO_SUPERVISOR_NUMBER", "")
                 if re.fullmatch(r"\+[1-9]\d{6,14}", number):
                     ET.SubElement(root, "Say").text = "Please hold while I connect you to a supervisor."

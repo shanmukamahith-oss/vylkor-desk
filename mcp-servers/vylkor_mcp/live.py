@@ -6,18 +6,37 @@ from email.message import EmailMessage
 import json
 import os
 import re
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 import httpx
 
-from .common import IST, ToolError, configured, fingerprint, slides_from_metrics, slot_time
+from .common import IST, ToolError, configured, fingerprint, public_ref, slides_from_metrics, slot_time
 from .http import Gateway, path_id, required_id, resource_id
 from .schema import JSON
-from .search import DOCS, search, textual_content
+from .search import DOCS, DRIVE, booking_policy, search, textual_content
 
 SLIDES = "https://slides.googleapis.com/v1/presentations"
 CALENDAR = "https://www.googleapis.com/calendar/v3"
 SHEETS = "https://sheets.googleapis.com/v4/spreadsheets"
+
+
+def document_requests(text: str, start_index: int, policy: JSON | None) -> list[JSON]:
+    requests: list[JSON] = [{"insertText": {"location": {"index": start_index}, "text": text}}]
+    if policy:
+        url = policy["url"]
+        start = start_index + len(text[:text.rindex(url)].encode("utf-16-le")) // 2
+        requests.append({"updateTextStyle": {"range": {"startIndex": start, "endIndex": start + len(url)},
+                         "textStyle": {"link": {"url": url}}, "fields": "link"}})
+    return requests
+
+
+def policy_citation(policy: JSON) -> str:
+    return f"\nService policy: {policy['title']}\n{policy['url']}"
+
+
+def document_links(body: JSON) -> set[str]:
+    return {element.get("textRun", {}).get("textStyle", {}).get("link", {}).get("url", "")
+            for block in body.get("content", []) for element in block.get("paragraph", {}).get("elements", [])}
 
 
 class LiveTools:
@@ -105,6 +124,7 @@ class LiveTools:
         if ticket.get("external_id") != self.external_id or ticket.get("subject") != subject:
             raise ToolError("Zendesk ticket readback did not match this session; reconcile the write.")
         return {"ticketId": "ZD-" + resource_id(ticket, "id"), "subject": ticket["subject"], "state": ticket.get("status"),
+                "url": f"https://{configured('ZENDESK_SUBDOMAIN')}.zendesk.com/agent/tickets/{resource_id(ticket, 'id')}",
                 "externalId": self.external_id}
 
     async def update_ticket(self, args: JSON) -> JSON:
@@ -132,11 +152,22 @@ class LiveTools:
         if start <= datetime.now(IST):
             raise ToolError("Choose a technician visit in the future.")
         end = start + timedelta(hours=1)
-        free = await self.gateway.workspace("POST", f"{CALENDAR}/freeBusy", body={
-            "timeMin": start.isoformat(), "timeMax": end.isoformat(), "items": [{"id": target}]})
-        available = free.get("calendars", {}).get(target)
-        if not isinstance(available, dict) or available.get("errors") or available.get("busy") != []:
-            raise ToolError("The selected calendar did not confirm availability for this slot.")
+        events = f"{CALENDAR}/calendars/{path_id(target)}/events"
+        query = {"timeMin": start.isoformat(), "timeMax": end.isoformat(), "singleEvents": "true",
+                 "showDeleted": "false", "maxResults": "250", "fields": "kind,items(status,transparency),nextPageToken"}
+        for _ in range(8):
+            page = await self.gateway.workspace("GET", events, params=query)
+            items = page.get("items", [] if page.get("kind") == "calendar#events" else None)
+            if not isinstance(items, list) or any(
+                not isinstance(item, dict) or (item.get("status") != "cancelled" and item.get("transparency") != "transparent")
+                for item in items
+            ):
+                raise ToolError("The selected calendar did not confirm availability for this slot.")
+            if not page.get("nextPageToken"):
+                break
+            query["pageToken"] = resource_id(page, "nextPageToken")
+        else:
+            raise ToolError("Calendar availability could not be verified across all result pages.")
         event_id = "vd" + fingerprint(target, "dispatch", {"slot": start.isoformat()})[:30]
         payload: JSON = {"id": event_id, "summary": f"Technician visit · {args['ticketId']}",
             "start": {"dateTime": start.isoformat(), "timeZone": "Asia/Kolkata"},
@@ -145,12 +176,12 @@ class LiveTools:
         technician = os.getenv("GOOGLE_DISPATCH_TO")
         if technician:
             payload["attendees"] = [{"email": technician}]
-        events = f"{CALENDAR}/calendars/{path_id(target)}/events"
         await self.gateway.workspace("POST", events, body=payload, params={"sendUpdates": "all" if technician else "none"})
         read = await self.gateway.workspace("GET", f"{events}/{event_id}")
         if (read.get("id") != event_id or read.get("status") != "confirmed" or
                 read.get("extendedProperties", {}).get("private", {}).get("vylkorSession") != self.external_id or
-                slot_time(read.get("start", {}).get("dateTime", "")) != start):
+                read.get("start", {}).get("dateTime") is None or read.get("end", {}).get("dateTime") is None or
+                slot_time(read["start"]["dateTime"]) != start or slot_time(read["end"]["dateTime"]) != end):
             raise ToolError(f"Calendar event {event_id} was submitted but its readback did not match.")
         return {"eventId": event_id, "slot": start.isoformat(), "end": end.isoformat(), "timeZone": "Asia/Kolkata",
                 "ticketId": args["ticketId"], "htmlLink": read.get("htmlLink"), "calendar": target}
@@ -158,16 +189,47 @@ class LiveTools:
     async def append_ledger(self, args: JSON) -> JSON:
         sheet = required_id("GOOGLE_SHEET_ID")
         target = os.getenv("GOOGLE_SHEET_RANGE", "Service!A:F")
-        row = [args["customer"], args["appliance"], args["ticketId"], args["slot"], args.get("cost", 0), self.external_id]
-        url = f"{SHEETS}/{sheet}/values"
-        result = await self.gateway.workspace("POST", f"{url}/{path_id(target)}:append", body={"values": [row]},
-            params={"valueInputOption": "RAW", "insertDataOption": "INSERT_ROWS"})
-        updates = result.get("updates", {})
+        row = [public_ref(self.session), args["appliance"], args["slot"], "BOOKED"]
+        return await self.write_row(sheet, target, row)
+
+    async def write_row(self, sheet: str, target: str, row: list[str], *, highlight: bool = False) -> JSON:
+        sheet_api = f"{SHEETS}/{sheet}"
+        title = target.split("!")[0].strip("'")
+        metadata = await self.gateway.workspace("GET", sheet_api, params={"fields": "sheets(properties(sheetId,title))"})
+        prop = next((s["properties"] for s in metadata.get("sheets", []) if s["properties"].get("title") == title), None)
+        if not prop or type(prop.get("sheetId")) is not int:
+            raise ToolError("The requested service ledger tab does not exist.")
+        gid = prop["sheetId"]
+        url = f"{sheet_api}/values"
+        response = await self.gateway.workspace("POST", f"{url}/{path_id(target)}:append",
+            body={"values": [row]}, params={"valueInputOption": "RAW", "insertDataOption": "INSERT_ROWS"})
+        updates = response.get("updates", {})
         written = resource_id(updates, "updatedRange")
+        address = written.split("!")[-1]
+        match = re.fullmatch(r"[A-Z]+(\d+)(?::[A-Z]+\d+)?", address)
+        if not match:
+            raise ToolError("Sheet accepted a row but its written range needs reconciliation.")
+        number = int(match.group(1))
+        if highlight:
+            await self.gateway.workspace("POST", sheet_api + ":batchUpdate", body={"requests": [{"repeatCell": {
+                "range": {"sheetId": gid, "startRowIndex": number - 1, "endRowIndex": number,
+                          "startColumnIndex": 0, "endColumnIndex": len(row)},
+                "cell": {"userEnteredFormat": {"backgroundColor": {"red": 1, "green": .86, "blue": .70}}},
+                "fields": "userEnteredFormat.backgroundColor"}}]})
+            styles = await self.gateway.workspace("GET", sheet_api, params={"ranges": written, "includeGridData": "true",
+                "fields": "sheets(data(rowData(values(userEnteredFormat/backgroundColor))))"})
+            try:
+                colors = [v["userEnteredFormat"]["backgroundColor"] for v in styles["sheets"][0]["data"][0]["rowData"][0]["values"]]
+                valid = len(colors) >= len(row) and all(float(c.get("red", 0)) >= .99 and .8 < float(c.get("green", 0)) < .9 for c in colors[:len(row)])
+            except (KeyError, IndexError, TypeError, ValueError):
+                valid = False
+            if not valid:
+                raise ToolError(f"Escalation appended at {written} but highlight readback is pending.")
         observed = await self.gateway.workspace("GET", f"{url}/{path_id(written)}", params={"valueRenderOption": "UNFORMATTED_VALUE"})
         if updates.get("updatedRows") != 1 or observed.get("values") != [row]:
             raise ToolError(f"Ledger append submitted. Check the returned range {written} before retrying.")
-        return {"spreadsheetId": sheet, "updatedRange": written, "row": row}
+        return {"spreadsheetId": sheet, "updatedRange": written, "rowNumber": number, "row": row,
+                "highlighted": highlight, "proofAccess": "public", "url": f"https://docs.google.com/spreadsheets/d/{sheet}/edit#gid={gid}&range={quote(address)}"}
 
     async def send_receipt(self, args: JSON) -> JSON:
         approved = configured("GOOGLE_RECEIPT_TO")
@@ -188,30 +250,68 @@ class LiveTools:
         response = await self.gateway.workspace("POST", "https://gmail.googleapis.com/gmail/v1/users/me/messages/send",
             body={"raw": base64.urlsafe_b64encode(msg.as_bytes()).decode("ascii")})
         return {"messageId": resource_id(response, "id"), "recipient": approved, "ticketId": args["ticketId"],
+                "proofAccess": "owner", "url": "https://mail.google.com/mail/u/0/#all/" + path_id(str(response.get("threadId") or resource_id(response, "id"))),
                 "slot": args["slot"], "delivery": "accepted-by-gmail"}
 
     async def create_service_document(self, args: JSON) -> JSON:
-        title = "Service summary · " + args["ticketId"]
-        created = await self.gateway.workspace("POST", DOCS, body={"title": title})
-        doc_id = resource_id(created, "documentId")
+        title = "Service summary · " + public_ref(self.session)
+        folder = os.getenv("GOOGLE_SERVICE_DOC_FOLDER_ID") or os.getenv("GOOGLE_DRIVE_SOP_FOLDER_ID")
+        policy = None
+        if folder:
+            if args.get("appliance") not in {"AC", "refrigerator", "washing machine"}:
+                raise ToolError("A known appliance is required to verify the service policy.")
+            policy = await booking_policy(self.gateway, args["appliance"])
+            created = await self.gateway.workspace("POST", DRIVE, body={"name": title, "parents": [folder],
+                "mimeType": "application/vnd.google-apps.document"}, params={"fields": "id"})
+            doc_id = resource_id(created, "id")
+            text = f"Service reference: {public_ref(self.session)}\nAppliance: {args['appliance']}"
+            if args.get("slot"):
+                text += "\nTechnician visit (IST): " + slot_time(args["slot"]).isoformat()
+            text += policy_citation(policy)
+        else:
+            # Private standalone documents are supported for existing operator installations.
+            created = await self.gateway.workspace("POST", DOCS, body={"title": title})
+            doc_id = resource_id(created, "documentId")
+            text = args["summary"]
         url = f"{DOCS}/{path_id(doc_id)}"
         try:
             await self.gateway.workspace("POST", f"{url}:batchUpdate",
-                body={"requests": [{"insertText": {"location": {"index": 1}, "text": args["summary"]}}]})
+                body={"requests": document_requests(text, 1, policy)})
             doc = await self.gateway.workspace("GET", url)
-            if args["summary"] not in "".join(textual_content(doc.get("body", {}))):
-                raise ToolError("Text readback did not match.")
+            body = doc.get("body", {})
+            if text not in "".join(textual_content(body)) or policy and policy["url"] not in document_links(body):
+                raise ToolError("Document text or policy link failed readback.")
+            if folder:
+                endpoint = f"{DRIVE}/{path_id(doc_id)}/permissions"
+                granted = await self.gateway.workspace("POST", endpoint, body={"type": "anyone", "role": "reader", "allowFileDiscovery": False}, params={"fields": "id"})
+                permission = await self.gateway.workspace("GET", endpoint + "/" + path_id(resource_id(granted, "id")),
+                    params={"fields": "type,role,allowFileDiscovery"})
+                if permission.get("type") != "anyone" or permission.get("role") != "reader" or permission.get("allowFileDiscovery"):
+                    raise ToolError("Doc link-reader permission failed readback.")
         except ToolError as exc:
             raise ToolError(f"Document {doc_id} exists. Reconcile its content before retrying. {exc}") from exc
-        return {"documentId": doc_id, "title": title, "url": f"https://docs.google.com/document/d/{path_id(doc_id)}/edit"}
+        return {"documentId": doc_id, "title": title, "proofAccess": "public" if folder else "private",
+                **({"policySource": policy} if policy else {}), "url": f"https://docs.google.com/document/d/{path_id(doc_id)}/edit"}
 
     async def generate_slides(self, args: JSON) -> JSON:
         deck = slides_from_metrics(args["metrics"])
-        created = await self.gateway.workspace("POST", SLIDES, body={"title": deck["title"]})
-        identity = resource_id(created, "presentationId")
+        fixed_deck = os.getenv("GOOGLE_SLIDES_ID")
+        old: JSON = {}
+        if fixed_deck:
+            identity = required_id("GOOGLE_SLIDES_ID")
+            old = await self.gateway.workspace("GET", f"{SLIDES}/{identity}")
+        else:
+            created = await self.gateway.workspace("POST", SLIDES, body={"title": deck["title"]})
+            identity = resource_id(created, "presentationId")
+        existing = {p.get("objectId") for p in old.get("slides", [])}
         requests: list[JSON] = []
         for index, page in enumerate(deck["slides"]):
             title_id, body_id = f"vd_title_{index}", f"vd_body_{index}"
+            if f"vd_page_{index}" in existing:
+                for shape, content in [(title_id, page["title"]), (body_id, "\n".join(page["bullets"]))]:
+                    requests.extend([{"deleteText": {"objectId": shape, "textRange": {"type": "ALL"}}},
+                                     {"insertText": {"objectId": shape, "text": content}}])
+                continue
             requests.append({"createSlide": {"objectId": f"vd_page_{index}",
                 "slideLayoutReference": {"predefinedLayout": "TITLE_AND_BODY"}, "placeholderIdMappings": [
                     {"layoutPlaceholder": {"type": "TITLE", "index": 0}, "objectId": title_id},
@@ -220,7 +320,10 @@ class LiveTools:
                              {"insertText": {"objectId": body_id, "text": "\n".join(page["bullets"])}}])
         url = f"{SLIDES}/{path_id(identity)}"
         try:
-            await self.gateway.workspace("POST", f"{url}:batchUpdate", body={"requests": requests})
+            update: JSON = {"requests": requests}
+            if old.get("revisionId"):
+                update["writeControl"] = {"requiredRevisionId": old["revisionId"]}
+            await self.gateway.workspace("POST", f"{url}:batchUpdate", body=update)
             presentation = await self.gateway.workspace("GET", url)
             pages = {p["objectId"]: p for p in presentation.get("slides", [])}
             for index, slide in enumerate(deck["slides"]):
@@ -229,4 +332,4 @@ class LiveTools:
                     raise ToolError("Slide content readback did not match.")
         except ToolError as exc:
             raise ToolError(f"Presentation {identity} exists. Reconcile its content before retrying. {exc}") from exc
-        return {**deck, "presentationId": identity, "url": f"https://docs.google.com/presentation/d/{path_id(identity)}/edit"}
+        return {**deck, "presentationId": identity, "proofAccess": "public" if fixed_deck else "private", "url": f"https://docs.google.com/presentation/d/{path_id(identity)}/edit"}

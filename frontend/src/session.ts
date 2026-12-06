@@ -1,32 +1,99 @@
 export type Mode = "supervisor" | "technician" | "kiosk";
-export type Page = "console" | "executions" | "analytics";
+export type Page = "console" | "executions" | "analytics" | "inbox";
 export type Scenario = "golden" | "escalation";
 export type SessionStatus =
   | "ready"
   | "active"
   | "completed"
   | "escalated"
-  | "supervisor";
+  | "supervisor"
+  | "resolved";
 export type TranscriptLine = {
   id: string;
   speaker: "caller" | "agent" | "system" | "supervisor";
   text: string;
   time: string;
 };
-export type ToolAction = {
+export type Receipt = {
+  name?: string;
+  provider?: string;
+  success?: boolean;
+  status?: string;
+  mode?: string;
+  externalId?: string | number;
+  proofUrl?: string;
+  timestamp?: string;
+  data?: Record<string, unknown>;
+  error?: string;
+  confirmation?: string;
+  steps?: Receipt[];
+};
+export type HandoffItem = {
+  ref: string;
+  sessionId: string;
+  status: "waiting" | "taken" | "resolved";
+  createdAt: string;
+  updatedAt: string;
+  summary: string;
+  risks: { kind: string; detail: string }[];
+  mode: "live" | "sandbox";
+  route?: string;
+  dispatches?: Receipt[];
+};
+export type SupervisorDetail = { item: HandoffItem; session: Session };
+export type ConnectorState = {
+  id: string;
+  label: string;
+  status: "verified" | "configured" | "unavailable";
+  detail?: string;
+  verifiedAt?: string;
+};
+export type ConnectorReport = {
+  connectors: ConnectorState[];
+  judgeLive: boolean;
+  proofLinks?: {
+    sheet?: string;
+    slides?: string;
+    doc?: string;
+    folder?: string;
+  };
+};
+export type VoiceToolSignal = {
+  type: "tool_started" | "tool_completed";
+  name: string;
+  callId: string;
+  status?: string;
+  externalId?: string | null;
+  timestamp?: string;
+};
+export type ToolAction = Receipt & {
+  callId?: string;
   id: string;
   tool: string;
   provider: string;
   label: string;
   status: string;
   mode: string;
-  payload: unknown;
+  startedAt?: string;
+  finishedAt?: string;
+  payload: { arguments?: unknown; result?: Receipt & Record<string, unknown> };
   time: string;
 };
 export type Session = {
   id: string;
   createdAt: string;
   updatedAt: string;
+  revision?: number;
+  judge?: boolean;
+  escalation?: {
+    id?: string;
+    reference?: string;
+    ref?: string;
+    route?: string;
+    reason?: string;
+    confirmation?: string;
+    dispatches?: Receipt[];
+  };
   status: SessionStatus;
   scenario: Scenario | null;
   mode: "sandbox" | "live";
@@ -70,6 +137,7 @@ export async function request<T>(
     method?: string;
     data?: unknown;
     token?: string;
+    sessionId?: string;
     operatorKey?: string;
     signal?: AbortSignal;
   } = {},
@@ -78,6 +146,7 @@ export async function request<T>(
   if (options.data !== undefined)
     headers.set("Content-Type", "application/json");
   if (options.token) headers.set("X-Session-Token", options.token);
+  if (options.sessionId) headers.set("X-Session-Id", options.sessionId);
   if (options.operatorKey) headers.set("X-Live-Key", options.operatorKey);
   const response = await fetch(url, {
     method: options.method || (options.data === undefined ? "GET" : "POST"),
@@ -108,11 +177,15 @@ export function savedCredentials(): Credentials | null {
     return null;
   }
 }
-export function saveCredentials(value: Credentials) {
+export function saveCredentials(
+  value: Credentials,
+  storage: Storage = sessionStorage,
+) {
   try {
-    sessionStorage.setItem(storageKey, JSON.stringify(value));
+    storage.setItem(storageKey, JSON.stringify(value));
+    return true;
   } catch {
-    /* Session remains usable in this tab. */
+    return false;
   }
 }
 export function sessionUrl(id: string, suffix = "") {
@@ -134,4 +207,5 @@ export const statusNames: Record<SessionStatus, string> = {
   completed: "Completed",
   escalated: "Escalated",
   supervisor: "Supervisor",
+  resolved: "Resolved",
 };

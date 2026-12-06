@@ -11,21 +11,29 @@ service=vylkor-desk
 repo=vylkor-desk
 runtime="vylkor-runtime@${project}.iam.gserviceaccount.com"
 builder="vylkor-builder@${project}.iam.gserviceaccount.com"
-apis=(run.googleapis.com cloudbuild.googleapis.com artifactregistry.googleapis.com firestore.googleapis.com aiplatform.googleapis.com)
+apis=(run.googleapis.com cloudbuild.googleapis.com artifactregistry.googleapis.com firestore.googleapis.com aiplatform.googleapis.com secretmanager.googleapis.com calendar-json.googleapis.com gmail.googleapis.com sheets.googleapis.com drive.googleapis.com docs.googleapis.com slides.googleapis.com bigquery.googleapis.com)
 cloud() { gcloud --quiet --account="$account" --project="$project" "$@"; }
 number="$(cloud projects describe "$project" --format='value(projectNumber)')"
 bucket="gs://vylkor-build-${number}-${region}${VYLKOR_STAGE_SUFFIX:-}"
 cat <<PLAN
 Account $account, project $project, region $region
 APIs: ${apis[*]}
-Resources: Cloud Run $service (public sandbox, request billing, service/revision min 0 and max 2, 1 vCPU, 512Mi, concurrency 40, timeout 300s)
-Firestore Native Standard (default); two Vylkor collections; Artifact Registry $repo with one-image retention
+Resources: Cloud Run $service (public judge demo, request billing, service/revision min 0 and max 2, 1 vCPU, 512Mi, concurrency 40, timeout 300s)
+Firestore Native Standard (default); sessions, registries, queue, device state, receipts and quota; Artifact Registry $repo with one-image retention
 One on-demand Cloud Build; temporary restricted source bucket $bucket and one source archive
 Runtime and build service accounts with scoped IAM; Cloud Logging build output
-Vertex native voice requires a private operator key. Sandbox connectors by default.
+Vertex uses the Cloud Run service identity. Public judge calls share a daily allowance.
+Workspace uses dedicated resources and pinned Secret Manager versions. Team inbox requires the operator secret.
 Zero minimum compute instances. Stored images/data, builds, active requests and model usage are metered.
 PLAN
-[[ "${1:-plan}" = "apply" ]] || exit 0
+case "${1:-plan}" in
+  plan) exit 0 ;;
+  build|apply) ;;
+  *) echo "Use plan, build or apply." >&2; exit 2 ;;
+esac
+if [[ "$1" = apply ]]; then
+  [[ -r .local/workspace-resources.json ]] || { echo "Complete infra/provision_workspace.py before deploying." >&2; exit 1; }
+fi
 if [[ "$(cloud billing projects describe "$project" --format='value(billingEnabled)')" != "True" ]]; then
   echo "Existing billing must already be enabled for the confirmed project." >&2; exit 1
 fi
@@ -76,6 +84,11 @@ cloud projects add-iam-policy-binding "$project" --member="serviceAccount:$runti
 cloud projects add-iam-policy-binding "$project" --member="serviceAccount:$runtime" --role=roles/aiplatform.user --condition=None --format=none
 cloud projects add-iam-policy-binding "$project" --member="serviceAccount:$builder" --role=roles/logging.logWriter --condition=None --format=none
 cloud artifacts repositories add-iam-policy-binding "$repo" --location="$region" --member="serviceAccount:$builder" --role=roles/artifactregistry.writer --format=none
+image="${VYLKOR_IMAGE:-}"
+if [[ -n "$image" && "$image" != "$region-docker.pkg.dev/$project/$repo/desk@"sha256:* ]]; then
+  echo "VYLKOR_IMAGE must identify an immutable image in this Vylkor repository." >&2; exit 2
+fi
+if [[ -z "$image" ]]; then
 # The staging bucket is dedicated to this project's on-demand Vylkor builds.
 buckets="$(cloud storage buckets list --format='value(name)')"
 if grep -Fxq "${bucket#gs://}" <<< "$buckets"; then
@@ -102,23 +115,46 @@ cloud storage rm "$object"
 object=""
 cloud storage buckets delete "$bucket"
 stage_owned=false
-python3 - "$tmpdir/env.json" "$project" "$region" <<'PY'
+  identity="$(cloud artifacts docker images describe "$image" --format='value(image_summary.fully_qualified_digest)')"
+  [[ -n "$identity" ]]
+  image="$identity"
+fi
+if [[ "$1" = build ]]; then
+  echo "Ready image: $image"
+  exit 0
+fi
+python3 - "$tmpdir/env.json" "$project" "$region" "$number" <<'PYENV'
 import json
 import os
 from pathlib import Path
-import secrets
 import sys
-keyfile = Path(".local/operator-key")
-if not keyfile.exists():
-    with os.fdopen(os.open(keyfile, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w") as stream:
-        stream.write(secrets.token_urlsafe(32))
-values = {"VYLKOR_STORAGE":"firestore","GOOGLE_CLOUD_PROJECT":sys.argv[2],"GOOGLE_CLOUD_LOCATION":sys.argv[3],
-          "GOOGLE_GENAI_USE_VERTEXAI":"true","VYLKOR_CONNECTORS":"sandbox",
-          "VYLKOR_LIVE_ACCESS_KEY":keyfile.read_text().strip()}
-values["GEMINI_LIVE_MODEL"] = os.getenv("GEMINI_LIVE_MODEL") or "gemini-3.8-live"
-Path(sys.argv[1]).write_text(json.dumps(values))
-PY
+env = json.loads(Path(".local/workspace-resources.json").read_text())["env"]
+allowed = {"GOOGLE_DRIVE_SOP_FOLDER_ID", "GOOGLE_SERVICE_DOC_FOLDER_ID", "GOOGLE_CALENDAR_ID",
+           "GOOGLE_SHEET_ID", "GOOGLE_SLIDES_ID", "GOOGLE_PROOF_DOC_ID", "GOOGLE_PROOF_FOLDER_ID",
+           "GOOGLE_ESCALATION_SHEET_NAME", "GOOGLE_SHEET_RANGE"}
+if set(env) != allowed or not all(isinstance(v,str) and v for v in env.values()):
+    raise SystemExit("Incomplete or unexpected workspace resource manifest.")
+env.update({"VYLKOR_STORAGE":"firestore","GOOGLE_CLOUD_PROJECT":sys.argv[2],"GOOGLE_CLOUD_LOCATION":sys.argv[3],
+            "GOOGLE_GENAI_USE_VERTEXAI":"true","VYLKOR_CONNECTORS":"live","VYLKOR_PUBLIC_JUDGE":"1",
+            "VYLKOR_JUDGE_DAILY_LIMIT":os.getenv("VYLKOR_JUDGE_DAILY_LIMIT","24"),
+            "PUBLIC_BASE_URL":f"https://vylkor-desk-{sys.argv[4]}.{sys.argv[3]}.run.app",
+            "GEMINI_LIVE_MODEL":os.getenv("GEMINI_LIVE_MODEL") or "gemini-3.8-live"})
+Path(sys.argv[1]).write_text(json.dumps(env))
+PYENV
+bindings=""
+bind_secret() {
+  local key="$1" name="vylkor-$2" version
+  version="$(cloud secrets versions list "$name" --filter=state:ENABLED --sort-by='~createTime' --limit=1 --format='value(name.basename())')"
+  [[ "$version" =~ ^[0-9]+$ ]] || { echo "No active version of $name" >&2; exit 1; }
+  bindings="${bindings:+$bindings,}$key=$name:$version"
+}
+bind_secret VYLKOR_OPERATOR_SECRET operator-key
+bind_secret GOOGLE_SUPERVISOR_EMAIL supervisor-email
+bind_secret GOOGLE_RECEIPT_TO supervisor-email
+bind_secret GOOGLE_WORKSPACE_CLIENT_ID workspace-client-id
+bind_secret GOOGLE_WORKSPACE_CLIENT_SECRET workspace-client-secret
+bind_secret GOOGLE_WORKSPACE_REFRESH_TOKEN workspace-refresh-token
 cloud run deploy "$service" --image="$image" --region="$region" --service-account="$runtime" \
   --allow-unauthenticated --min=0 --max=2 --min-instances=0 --max-instances=2 --cpu=1 --memory=512Mi \
-  --concurrency=40 --timeout=300 --cpu-throttling --no-cpu-boost --env-vars-file="$tmpdir/env.json" --labels=app=vylkor-desk
+  --concurrency=40 --timeout=300 --cpu-throttling --no-cpu-boost --env-vars-file="$tmpdir/env.json" --update-secrets="$bindings" --labels=app=vylkor-desk
 cloud run services describe "$service" --region="$region" --format='value(status.url)'

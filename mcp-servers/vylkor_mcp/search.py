@@ -41,18 +41,19 @@ def identify(name: str, metadata: JSON) -> tuple[str, str] | None:
     return (appliance, kind) if appliance and kind else None
 
 
-async def drive_passages(gateway: Gateway, only: tuple[str, str] | None = None) -> list[JSON]:
+async def drive_passages(gateway: Gateway, only: tuple[str, str] | None = None, *, public_only: bool = False) -> list[JSON]:
     folder = required_id("GOOGLE_DRIVE_SOP_FOLDER_ID")
     selection = f"'{folder}' in parents and trashed=false and mimeType='application/vnd.google-apps.document'"
-    params = {"q": selection, "pageSize": "100", "fields": "nextPageToken,files(id,name,webViewLink,appProperties)",
+    params = {"q": selection, "pageSize": "100", "fields": "nextPageToken,files(id,name,webViewLink,appProperties,permissions(type,role))",
               "supportsAllDrives": "true", "includeItemsFromAllDrives": "true"}
     docs: list[JSON] = []
     while True:
         listing = await gateway.workspace("GET", DRIVE, params=params)
         for item in listing.get("files", []):
             meta = identify(item["name"], item.get("appProperties", {}))
-            if meta and (not only or only == meta):
-                docs.append({**item, "appliance": meta[0], "kind": meta[1]})
+            readable = any(p.get("type") == "anyone" and p.get("role") == "reader" for p in item.get("permissions", []))
+            if meta and (not only or only == meta) and (not public_only or readable):
+                docs.append({**item, "appliance": meta[0], "kind": meta[1], "linkReadable": readable})
         if len(docs) > 40:
             raise ToolError("This prototype indexes at most 40 matching documents per Drive SOP folder.")
         if not listing.get("nextPageToken"):
@@ -67,8 +68,27 @@ async def drive_passages(gateway: Gateway, only: tuple[str, str] | None = None) 
         chunks = [content[i:i + 1200] for i in range(0, min(len(content), 120000), 1200)]
         return [{"id": f"{item['id']}#{index + 1}", "title": item["name"], "url": item.get("webViewLink") or
                  f"https://docs.google.com/document/d/{path_id(item['id'])}/edit", "kind": item["kind"],
-                 "appliance": item["appliance"], "text": chunk} for index, chunk in enumerate(chunks) if chunk.strip()]
+                 "appliance": item["appliance"], "text": chunk, "linkReadable": item["linkReadable"]} for index, chunk in enumerate(chunks) if chunk.strip()]
     return [p for group in await asyncio.gather(*(fetch(item) for item in docs)) for p in group]
+
+
+async def booking_policy(gateway: Gateway, appliance: str) -> JSON:
+    for kind in ("warranty", "sop"):
+        passages = await drive_passages(gateway, (appliance, kind), public_only=True)
+        matches = rank(passages, appliance, kind, f"{appliance} {kind} service")
+        if matches:
+            source = matches[0]
+            doc_id = source["id"].split("#", 1)[0]
+            if not re.fullmatch(r"[A-Za-z0-9_-]+", doc_id):
+                raise ToolError("The retrieved policy has no valid Drive document ID.")
+            # A renamed source may have a caller's name in its title. Publish only a controlled label.
+            allowed = {"warranty": ("warranty intake", "warranty policy"),
+                       "sop": ("cooling triage", "temperature triage", "cycle triage", "service procedure", "service SOP")}
+            names = {f"{appliance} {label}".casefold() for label in allowed[kind]}
+            title = source["title"] if source["title"].casefold() in names else f"{appliance} {kind.upper() if kind == 'sop' else 'warranty policy'}"
+            return {"documentId": doc_id, "title": title, "url": f"https://docs.google.com/document/d/{doc_id}/edit",
+                    "appliance": appliance, "kind": kind, "sourceMode": "google-drive-docs", "proofAccess": "public"}
+    raise ToolError("No link-readable appliance warranty or SOP was verified in the configured Drive folder.")
 
 
 async def search(gateway: Gateway, appliance: str, kind: str, query: str) -> JSON:
@@ -105,4 +125,5 @@ async def search(gateway: Gateway, appliance: str, kind: str, query: str) -> JSO
         raise ToolError("Configure a Drive SOP folder, Vertex data store, or VYLKOR_SOP_DIR for live grounding.")
     if not sources:
         raise ToolError("No indexed SOP passage matched this request.")
-    return {"appliance": appliance, "kind": kind, "query": question, "sources": sources, "sourceMode": source_mode}
+    return {"appliance": appliance, "kind": kind, "query": question, "sources": sources, "sourceMode": source_mode,
+            "proofAccess": "public" if source_mode == "google-drive-docs" and matches[0].get("linkReadable") else "owner"}

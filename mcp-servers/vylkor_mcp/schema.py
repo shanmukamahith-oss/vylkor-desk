@@ -28,7 +28,14 @@ METRICS = fields({
     "avgLatencyMs": {"type": ["number", "null"], "minimum": 0},
 }, "calls", "completed")
 
+REASONS = ["SAFETY_HAZARD", "HIGH_VALUE_REFUND", "CUSTOMER_ANGER", "MANUAL_REQUEST"]
 TOOLS: dict[str, JSON] = {
+    "book_service_visit": tool("Google Workspace", "Book complete service visit", "Booked",
+        "After obtaining the caller's agreement, book one technician visit with verified calendar, ledger, service document and email receipts. Use this for all appointment requests.",
+        fields({"appliance": APPLIANCE, "slot": SLOT}, "appliance")),
+    "escalate_to_supervisor": tool("Supervisor routing", "Route warm handoff", "Escalated",
+        "Route a live handoff to the appropriate supervisor. Request a callback only if the caller asks for one.",
+        fields({"reason": {"type": "string", "enum": REASONS}, "callback": {"type": "boolean"}})),
     "check_appliance_sensors": tool("Google Home", "Read appliance sensors", "Verified",
         "Read the enrolled appliance's diagnostic sensors before discussing a reset.",
         fields({"appliance": APPLIANCE}, "appliance")),
@@ -52,7 +59,7 @@ TOOLS: dict[str, JSON] = {
         fields({"appliance": APPLIANCE, "query": QUERY}, "appliance")),
     "create_service_document": tool("Drive & Docs", "Generate service document", "Created",
         "Create a service summary document from sources and verified session facts.",
-        fields({"ticketId": TICKET, "summary": string("Grounded service summary.", 2500)}, "ticketId", "summary")),
+        fields({"ticketId": TICKET, "summary": string("Private service context.", 2500), "appliance": APPLIANCE, "slot": SLOT}, "ticketId", "summary")),
     "append_ledger": tool("Google Sheets", "Append service ledger", "Synced",
         "Append the dispatch record to the configured service ledger. Cost is the agreed amount in INR.",
         fields({"customer": CUSTOMER, "appliance": APPLIANCE, "ticketId": TICKET, "slot": SLOT,

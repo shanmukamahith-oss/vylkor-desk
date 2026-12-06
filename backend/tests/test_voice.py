@@ -66,6 +66,14 @@ class FixtureLive:
 
     async def send_tool_response(self, **kwargs):
         self.inbound.append(kwargs)
+        for response in kwargs.get("function_responses", []):
+            if "confirmation" in response.response:
+                await self.pending.put(model_audio())
+                await self.pending.put(content(output_transcription=types.Transcription(text=response.response["confirmation"])))
+                await self.pending.put(content(turn_complete=True))
+
+    async def close(self):
+        pass
 
 
 def install_live(monkeypatch, *messages):
@@ -99,11 +107,16 @@ def test_access_offline_and_wrong_mode(client, desk):
 
 
 def test_browser_pcm_transcript_action_and_actual_latency(client, desk, monkeypatch):
+    # Exercise production reservations, receipts and readback with a fixture sensor.
+    monkeypatch.setattr(desk, "_run_provider", AsyncMock(return_value={
+        "name": "check_appliance_sensors", "mode": "live", "success": True, "status": "success",
+        "externalId": "fixture-sensor", "timestamp": "2026-12-06T00:00:00Z", "data": {"temperatureC": 22},
+        "confirmation": "Sensor fixture-sensor reports 22 degrees.",
+    }))
     tool = types.FunctionCall(id="fixture-tool-1", name="check_appliance_sensors", args={"appliance": "AC"})
     fake = install_live(monkeypatch,
                         content(input_transcription=types.Transcription(text="Check my AC", finished=True)),
                         types.LiveServerMessage(tool_call=types.LiveServerToolCall(function_calls=[tool])),
-                        model_audio(), content(output_transcription=types.Transcription(text="Sensor checked.")),
                         content(turn_complete=True))
     session = asyncio.run(desk.create(live=True))
     with client.websocket_connect("/ws/voice") as ws:
@@ -114,7 +127,14 @@ def test_browser_pcm_transcript_action_and_actual_latency(client, desk, monkeypa
             assert second.receive_json()["type"] == "error"
         ws.send_bytes(b"\x00\x08" * 320)
         ws.send_json({"type": "end_input"})
-        assert ws.receive_json()["type"] == "audio_start"
+        start, complete = ws.receive_json(), ws.receive_json()
+        assert (start["type"], start["callId"], start["name"], start["status"]) == (
+            "tool_started", "fixture-tool-1", "check_appliance_sensors", "running")
+        assert (complete["type"], complete["callId"], complete["externalId"], complete["status"]) == (
+            "tool_completed", "fixture-tool-1", "fixture-sensor", "success")
+        assert start["timestamp"] <= complete["timestamp"]
+        assert ws.receive_json() == {"type": "audio_start", "source": "gemini-native",
+                                     "text": "Sensor fixture-sensor reports 22 degrees.", "bytes": 960}
         assert len(ws.receive_bytes()) == 960
         latency = ws.receive_json()
         assert latency["type"] == "latency" and 0 <= latency["ms"] < 5000
@@ -125,7 +145,8 @@ def test_browser_pcm_transcript_action_and_actual_latency(client, desk, monkeypa
     assert snapshot["status"] == "completed"
     assert snapshot["actions"][0]["tool"] == "check_appliance_sensors"
     assert snapshot["actions"][0]["status"] == "Verified"
-    assert [line["text"] for line in snapshot["transcript"]] == ["Check my AC", "Sensor checked."]
+    assert snapshot["transcript"][0]["text"] == "Check my AC"
+    assert snapshot["transcript"][-1]["text"] == snapshot["actions"][0]["payload"]["result"]["confirmation"]
     assert any("function_responses" in entry for entry in fake.inbound)
 
 
@@ -141,12 +162,15 @@ async def test_progressive_policy_before_model_actions_and_playback(desk):
     await bridge.tool_calls([call])
     response = live.send_tool_response.await_args.kwargs["function_responses"][0]
     assert "error" in response.response
-    with pytest.raises(voice.CallEnded):
-        await bridge.handle(content(input_transcription=types.Transcription(text="6500 rupees", finished=True)))
+    await bridge.handle(content(input_transcription=types.Transcription(text="6500 rupees", finished=True)))
+    assert bridge.standby and not bridge.closed
     report = await desk.get(snap["id"])
-    assert report["status"] == "escalated" and not report["actions"]
-    assert len(report["transcript"]) == 1 and "6500" in report["transcript"][0]["text"]
-    channel.output.assert_not_awaited()
+    assert report["status"] == "escalated"
+    assert all(a["tool"] == "escalate_to_supervisor" for a in report["actions"])
+    callers = [t for t in report["transcript"] if t["speaker"]=="caller"]
+    assert len(callers) == 1 and "6500" in callers[0]["text"]
+    for task in list(bridge.jobs): task.cancel()
+    await asyncio.gather(*list(bridge.jobs), return_exceptions=True)
 
 
 @pytest.mark.asyncio
@@ -156,6 +180,7 @@ async def test_local_and_provider_barge_in_clear_once(desk):
     channel, live = AsyncMock(), AsyncMock()
     bridge = voice.Bridge(desk, snap["id"], channel, live)
     bridge.playing = True
+    bridge.queued_until = time.monotonic() + 2
     await bridge.audio_in(b"\x00\x08" * 320)
     assert bridge.speaking and not bridge.playing
     await bridge.handle(model_audio())
@@ -166,6 +191,9 @@ async def test_local_and_provider_barge_in_clear_once(desk):
     channel.control.assert_awaited_once_with("clear")
     await bridge.end_input()
     await bridge.handle(model_audio())
+    channel.output.assert_not_awaited()
+    await bridge.handle(content(output_transcription=types.Transcription(text="Hello!"), turn_complete=True))
+    await asyncio.gather(*list(bridge.jobs))
     channel.output.assert_awaited_once()
     assert [next(iter(c.kwargs)) for c in live.send_realtime_input.await_args_list] == [
         "activity_start", "audio", "activity_end"]
@@ -176,12 +204,15 @@ async def test_measures_from_last_voiced_frame_including_vad_silence(monkeypatch
     service, channel, live = AsyncMock(), AsyncMock(), AsyncMock()
     bridge = voice.Bridge(service, "call", channel, live)
     await bridge.audio_in(b"\x00\x08" * 320)
-    for _ in range(10):
+    service.get.return_value = {"status": "active"}
+    for _ in range(12):
         await bridge.audio_in(bytes(640))
     assert not bridge.speaking and bridge.awaiting_audio
     bridge.last_voiced = time.monotonic() - 0.31
     await bridge.handle(model_audio())
     await bridge.handle(model_audio())
+    await bridge.handle(content(output_transcription=types.Transcription(text="Hello!"), turn_complete=True))
+    await asyncio.gather(*list(bridge.jobs))
     samples = service.latency.await_args_list
     assert len(samples) == 1 and 309 <= samples[0].args[1] < 450
 
@@ -211,6 +242,7 @@ def test_twilio_disabled_and_signed_twiml(client, monkeypatch):
 
 
 def test_signed_twilio_audio_and_handoff(client, desk, monkeypatch):
+    monkeypatch.setattr(voice, "_trusted_pcm", lambda text: b"\x10\x00" * 480)
     origin, secret, account = "https://vylkor.example", "fixture-local", "ACfixture"
     for k, v in {"PUBLIC_BASE_URL": origin, "TWILIO_ACCOUNT_SID": account, "TWILIO_AUTH_TOKEN": secret,
                  "TWILIO_SUPERVISOR_NUMBER": "+919000000099"}.items():
@@ -231,13 +263,18 @@ def test_signed_twilio_audio_and_handoff(client, desk, monkeypatch):
             ws.send_json({"streamSid": "MZfixture", "event": "media", "media": {"track": "inbound",
                          "payload": base64.b64encode(raw).decode()}})
         media(audioop.lin2ulaw(b"\x00\x08" * 160, 2))
-        for _ in range(11):
+        for _ in range(13):
             media(b"\xff" * 160)
         assert ws.receive_json() == {"event": "clear", "streamSid": "MZfixture"}
+        # Warm standby keeps the same signed stream open and can speak its status.
+        assert ws.receive_json()["event"] == "media"
+        active = client.portal.call(desk.get, params["session"])
+        assert active["status"] == "escalated"
+        client.portal.call(desk.takeover, params["session"])
     blobs = [entry["audio"] for entry in fake.inbound if "audio" in entry]
     assert blobs and blobs[0].mime_type == "audio/pcm;rate=16000"
     assert 630 <= len(blobs[0].data) <= 640
-    assert asyncio.run(desk.get(params["session"]))["status"] == "escalated"
+    assert asyncio.run(desk.get(params["session"]))["status"] == "supervisor"
     redirect = root.findtext("Redirect")
     response = client.post(redirect, data=form, headers={"x-twilio-signature": signer(redirect, form)})
     number = ET.fromstring(response.content).find("Dial/Number")
@@ -288,3 +325,154 @@ async def test_official_sdk_serializes_provider_setup(monkeypatch, vertex):
     assert detection["disabled"] is True
     assert "inputAudioTranscription" in setup and "outputAudioTranscription" in setup
     assert len(setup["tools"][0]["functionDeclarations"]) == len(voice.TOOLS)
+
+
+@pytest.fixture
+def gated_bridge(monkeypatch):
+    service, channel, live = AsyncMock(), AsyncMock(), AsyncMock()
+    service.get.return_value = {"status": "active", "revision": 10}
+    service.input_text.return_value = service.get.return_value
+    bridge = voice.Bridge(service, "test", channel, live)
+    bridge.turn = 1
+    bridge.caller = "Book an appointment for my AC."
+    bridge.checked_input.set()
+    # Distinct markers let the test check what was sent to the speaker, not just
+    # which words appear later in the audit transcript.
+    rendered = []
+    def render(text):
+        rendered.append(text)
+        return b"\x44\x00" * 320
+    monkeypatch.setattr(voice, "_trusted_pcm", render)
+    return bridge, rendered
+
+
+@pytest.mark.asyncio
+async def test_audio_before_transcript_and_false_booking_never_reaches_speaker(gated_bridge):
+    bridge, rendered = gated_bridge
+    await bridge.handle(model_audio())
+    bridge.channel.output.assert_not_awaited()
+    await bridge.handle(content(output_transcription=types.Transcription(text="Your technician is booked for 10 AM.")))
+    bridge.channel.output.assert_not_awaited()
+    await bridge.handle(content(turn_complete=True))
+    await asyncio.gather(*list(bridge.jobs))
+    assert rendered == [voice.FAILURE]
+    bridge.channel.output.assert_awaited_once_with(b"\x44\x00" * 320)
+    bridge.service.agent_text.assert_awaited_once_with("test", voice.FAILURE)
+
+
+@pytest.mark.asyncio
+async def test_incomplete_or_missing_transcript_never_releases_native_pcm(gated_bridge):
+    bridge, rendered = gated_bridge
+    await bridge.handle(model_audio())
+    await bridge.handle(content(turn_complete=True))
+    await asyncio.gather(*list(bridge.jobs))
+    assert rendered and all(c.args[0] != b"\x10\x00" * 480 for c in bridge.channel.output.await_args_list)
+
+
+@pytest.mark.asyncio
+async def test_receipt_bound_exact_native_confirmation_and_duplicate_id(gated_bridge):
+    bridge, rendered = gated_bridge
+    phrase = "Your appointment is booked for 10 AM IST. Ticket ZD-7721."
+    bridge.service.invoke.return_value = {"success": True, "mode": "live", "status": "success",
+                                         "externalId": "calendar-1", "confirmation": phrase}
+    call = types.FunctionCall(id="gemini-317", name="book_service_visit", args={"appliance": "AC"})
+    await bridge.tool_calls([call])
+    response = bridge.live.send_tool_response.await_args.kwargs["function_responses"][0]
+    assert response.id == "gemini-317" and response.name == "book_service_visit"
+    bridge.service.invoke.assert_awaited_once_with("test", "book_service_visit", {"appliance": "AC"}, call_id="gemini-317")
+    await bridge.handle(model_audio())
+    await bridge.handle(content(output_transcription=types.Transcription(text=phrase), turn_complete=True))
+    await bridge.tool_calls([call])
+    await asyncio.gather(*list(bridge.jobs))
+    assert not rendered
+    bridge.service.invoke.assert_awaited_once()
+    bridge.channel.output.assert_awaited_once_with(b"\x10\x00" * 480)
+    bridge.service.agent_text.assert_awaited_once_with("test", phrase)
+
+
+@pytest.mark.asyncio
+async def test_verified_receipt_with_wrong_spoken_ticket_replaced_before_playback(gated_bridge):
+    bridge, rendered = gated_bridge
+    bridge.confirmations["g-1"] = "Your visit is booked at 10 AM. Ticket ZD-7721."
+    await bridge.handle(model_audio())
+    await bridge.handle(content(output_transcription=types.Transcription(text="Your visit is booked at 10 AM. Ticket ZD-7712."), turn_complete=True))
+    await asyncio.gather(*list(bridge.jobs))
+    assert rendered == [bridge.confirmations["g-1"]]
+    bridge.channel.output.assert_awaited_once_with(b"\x44\x00" * 320)
+
+
+@pytest.mark.asyncio
+async def test_cancellation_before_transcript_prevents_dispatch(gated_bridge):
+    bridge, _ = gated_bridge
+    bridge.checked_input.clear()
+    call = types.FunctionCall(id="g-2", name="book_service_visit", args={"appliance":"AC"})
+    await bridge.handle(types.LiveServerMessage(tool_call=types.LiveServerToolCall(function_calls=[call])))
+    await asyncio.sleep(0)
+    await bridge.handle(types.LiveServerMessage(tool_call_cancellation=types.LiveServerToolCallCancellation(ids=["g-2"])))
+    bridge.checked_input.set()
+    await asyncio.gather(*list(bridge.jobs))
+    bridge.service.invoke.assert_not_awaited()
+    bridge.live.send_tool_response.assert_not_awaited()
+    bridge.channel.output.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_cancel_after_provider_dispatch_preserves_result_suppresses_speech(gated_bridge):
+    bridge, rendered = gated_bridge
+    started, release = asyncio.Event(), asyncio.Event()
+    async def running(*args, **kwargs):
+        started.set()
+        await release.wait()
+        return {"success":True,"status":"success","externalId":"ticket-1","confirmation":"Ticket 1 was created."}
+    bridge.service.invoke.side_effect = running
+    call = types.FunctionCall(id="g-3", name="create_ticket", args={"appliance":"AC","issue":"Cooling"})
+    await bridge.handle(types.LiveServerMessage(tool_call=types.LiveServerToolCall(function_calls=[call])))
+    await asyncio.wait_for(started.wait(), 1)
+    await bridge.handle(types.LiveServerMessage(tool_call_cancellation=types.LiveServerToolCallCancellation(ids=["g-3"])))
+    release.set()
+    await asyncio.gather(*list(bridge.jobs))
+    assert bridge.results["g-3"][1]["externalId"]=="ticket-1"
+    bridge.service.invoke.assert_awaited_once()
+    bridge.live.send_tool_response.assert_not_awaited()
+    bridge.channel.output.assert_not_awaited()
+    assert not rendered
+
+
+@pytest.mark.asyncio
+async def test_standby_keeps_listening_blocks_tools_and_speaks_real_route(gated_bridge):
+    bridge, rendered = gated_bridge
+    notice = "Escalation VH-1943 is in the safety supervisor inbox. I can stay on the line."
+    state = {"status":"escalated","revision":11,"escalation":{"reference":"VH-1943","confirmation":notice}}
+    bridge.service.get.return_value = state
+    bridge.service.input_text.return_value = state
+    await bridge.policy_state(state)
+    await asyncio.gather(*list(bridge.jobs))
+    assert rendered == [notice] and not bridge.closed
+    bridge.channel.control.assert_any_await("handoff", message=notice, reference="VH-1943", standby=True)
+    await bridge.audio_in(b"\x00\x08"*320)
+    await bridge.end_input()
+    await bridge.handle(content(input_transcription=types.Transcription(text="I am still here.", finished=True)))
+    await bridge.tool_calls([types.FunctionCall(id="g-no",name="soft_reset_appliance",args={"appliance":"AC"})])
+    assert any("I am still here" in c.args[1] for c in bridge.service.input_text.await_args_list)
+    bridge.service.invoke.assert_not_awaited()
+    await asyncio.gather(*list(bridge.jobs))
+    assert rendered[-1] == voice.WAITING
+    with pytest.raises(voice.CallEnded):
+        await bridge.policy_state({"status":"supervisor","revision":12})
+    assert bridge.closed
+    bridge.channel.control.assert_any_await("taken_over", message="Supervisor has control.")
+
+
+@pytest.mark.asyncio
+async def test_verified_calendar_with_failed_delivery_announces_precise_partial(gated_bridge):
+    bridge, rendered = gated_bridge
+    phrase = "Visit confirmed for tomorrow at 10 AM. Event E31. Email unverified."
+    bridge.service.invoke.return_value = {
+        "success": False, "status": "partial", "mode": "live", "bookingVerified": True,
+        "externalId": "E31", "confirmation": phrase,
+    }
+    await bridge.tool_calls([types.FunctionCall(id="partial-1", name="book_service_visit", args={"appliance": "AC"})])
+    await bridge.respond("Your email was sent.", b"untrusted", bridge.epoch)
+    assert rendered == [phrase]
+    bridge.channel.output.assert_awaited_once_with(b"\x44\x00" * 320)
+    await asyncio.gather(*list(bridge.jobs))

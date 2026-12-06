@@ -1,3 +1,4 @@
+import { ActionProof, ReceiptProof } from "./Proof";
 import { useEffect, useRef, useState } from "react";
 import type { FormEvent, ReactNode } from "react";
 import {
@@ -111,6 +112,12 @@ export function SectionTitle({
 }
 function providerType(action: ToolAction) {
   const text = (action.provider + " " + action.tool).toLowerCase();
+  if (action.mode === "live")
+    return {
+      Icon: Layers3,
+      name: action.payload?.result?.provider || action.provider || action.tool,
+      color: "green",
+    };
   if (/zendesk|ticket/.test(text))
     return { Icon: Ticket, name: "Zendesk", color: "orange" };
   if (/home|sensor|reset/.test(text))
@@ -177,12 +184,24 @@ export function Executions({
   session,
   expanded = false,
   openLog,
+  connectors,
+  signals = [],
 }: {
   session: Session | null;
   expanded?: boolean;
   openLog?: () => void;
+  connectors?: import("./session").ConnectorReport | null;
+  signals?: import("./session").VoiceToolSignal[];
 }) {
   const rows = session?.actions || [];
+  const pendingSignals = signals.filter(
+    (signal) =>
+      !rows.some(
+        (row) =>
+          row.callId === signal.callId &&
+          (signal.type === "tool_started" || row.status !== "Running"),
+      ),
+  );
   const [selected, setSelected] = useState<string | null>(null);
   return (
     <section className={"panel executions " + (expanded ? "expanded" : "")}>
@@ -195,14 +214,50 @@ export function Executions({
           </span>
         }
       />
+      {!!pendingSignals.length && (
+        <div className="tool-signals" aria-live="polite">
+          {pendingSignals.map((signal) => (
+            <div key={signal.callId}>
+              <span className="tiny-pulse" />
+              <strong>{signal.name.replace(/_/g, " ")}</strong>
+              <span>
+                {signal.type === "tool_started"
+                  ? "Running"
+                  : (signal.status || "Finished") +
+                    " · awaiting stored receipt"}
+              </span>
+              {signal.externalId && <code>{signal.externalId}</code>}
+            </div>
+          ))}
+        </div>
+      )}
       {!rows.length ? (
         <>
-          <div className="empty-log">
-            <span className="tiny-pulse" />
-            <span>Waiting for the first tool call</span>
-          </div>
-          <div className="subheading">Available connectors</div>
-          <ConnectorRows />
+          {!pendingSignals.length && (
+            <div className="empty-log">
+              <span className="tiny-pulse" />
+              <span>Waiting for the first tool call</span>
+            </div>
+          )}
+          {session?.mode === "live" ? (
+            <>
+              <div className="subheading">Live connector availability</div>
+              <div className="live-empty-providers">
+                {connectors?.connectors.map((c) => (
+                  <span key={c.id} className={"provider-health " + c.status}>
+                    <i />
+                    {c.label} ·{" "}
+                    {c.status === "verified" ? "verified live" : c.status}
+                  </span>
+                ))}
+              </div>
+            </>
+          ) : (
+            <>
+              <div className="subheading">Sandbox connectors</div>
+              <ConnectorRows />
+            </>
+          )}
         </>
       ) : (
         <div className={"execution-list " + (expanded ? "unbounded" : "")}>
@@ -216,7 +271,10 @@ export function Executions({
             const status = String(action.status);
             const badge = /running|pending/i.test(status)
               ? "working"
-              : /fail|denied|error|blocked|review/i.test(status)
+              : action.success === false ||
+                  /fail|denied|error|blocked|review|partial|unavailable/i.test(
+                    status,
+                  )
                 ? "danger"
                 : "done";
             return (
@@ -243,12 +301,31 @@ export function Executions({
                   </span>
                   <ChevronDown size={13} className={isOpen ? "rotate" : ""} />
                 </button>
+                {action.mode === "live" && !isOpen && (
+                  <div className="inline-proof">
+                    <span className="audit-times">
+                      Started {clockTime(action.startedAt || action.time)}
+                      {action.status !== "Running" &&
+                        (action.finishedAt || action.timestamp) &&
+                        " · Finished " +
+                          clockTime((action.finishedAt || action.timestamp)!)}
+                    </span>
+                    <ReceiptProof
+                      receipt={{
+                        externalId: action.externalId,
+                        proofUrl: action.proofUrl,
+                        data: action.data,
+                      }}
+                    />
+                  </div>
+                )}
                 {isOpen && (
                   <div className="payload">
                     <div>
                       <Braces size={13} /> {action.mode} payload ·{" "}
                       {clockTime(action.time)}
                     </div>
+                    <ActionProof action={action} />
                     <pre>{JSON.stringify(action.payload, null, 2)}</pre>
                   </div>
                 )}
@@ -294,7 +371,8 @@ export function Transcript({
     const text = message.trim();
     if (text && (await send(text))) setMessage("");
   }
-  const closed = session?.status === "completed";
+  const closed =
+    session?.status === "completed" || session?.status === "resolved";
   return (
     <section className="panel transcript">
       <SectionTitle
@@ -341,7 +419,11 @@ export function Transcript({
           </span>
           <div>
             <strong>The conversation starts here</strong>
-            <p>Run a scenario or send a caller message.</p>
+            <p>
+              {session?.mode === "live"
+                ? "Try “Book an AC technician tomorrow at 10 AM.”"
+                : "Run a scenario or send a caller message."}
+            </p>
           </div>
         </div>
       )}
@@ -368,10 +450,12 @@ export function Transcript({
 export function Handoff({
   session,
   onTakeover,
+  onOpen,
   busy,
 }: {
   session: Session | null;
   onTakeover: () => void;
+  onOpen: (ref: string) => void;
   busy: boolean;
 }) {
   const risks = session?.risks || [],
@@ -407,6 +491,18 @@ export function Handoff({
         </p>
       )}
       {session?.summary && <p className="handoff-summary">{session.summary}</p>}
+      {session?.escalation && (
+        <div className="case-handoff-stamp">
+          <strong>{session.escalation.reference}</strong>{" "}
+          {session.escalation.route}
+          {session.escalation.confirmation && (
+            <p>{session.escalation.confirmation}</p>
+          )}
+          {session.escalation.dispatches?.map((r, i) => (
+            <ReceiptProof key={i} receipt={r} />
+          ))}
+        </div>
+      )}
       <button
         className="neutral-btn handoff-btn"
         disabled={
@@ -418,6 +514,15 @@ export function Handoff({
         {taken ? "Supervisor in control" : "Take over call"}
         <ArrowRight size={14} />
       </button>
+      {session?.escalation?.reference && (
+        <button
+          className="neutral-btn handoff-btn"
+          onClick={() => onOpen(session.escalation?.reference || "")}
+        >
+          {taken ? "Reply as supervisor" : "Review handoff"}
+          <ChevronRight size={14} />
+        </button>
+      )}
     </section>
   );
 }

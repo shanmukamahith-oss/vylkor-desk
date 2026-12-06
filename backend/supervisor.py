@@ -46,6 +46,10 @@ def event_stream(source: AsyncIterator[Doc], request: Request,
                              headers={"X-Accel-Buffering": "no", "Cache-Control": "no-store"})
 
 
+def visible_case(row: Doc) -> bool:
+    return bool(row.get("customerUid") or row.get("sourceChannel") == "google-cx")
+
+
 def inbox_item(row: Doc) -> Doc:
     return {**row, "ref": row["reference"], "status": "taken" if row["status"] == "accepted" else row["status"],
             "summary": row.get("summary") or row["route"],
@@ -70,21 +74,21 @@ def supervisor_router(desk: Desk) -> APIRouter:
     @router.get("/inbox")
     async def inbox(request: Request) -> Doc:
         await require_supervisor(request)
-        return {"items": [inbox_item(row) for row in await desk.inbox() if row.get("customerUid")]}
+        return {"items": [inbox_item(row) for row in await desk.inbox() if visible_case(row)]}
 
     @router.get("/inbox/events")
     async def events(request: Request) -> StreamingResponse:
         await require_supervisor(request)
         async def changes() -> AsyncIterator[Doc]:
             async for rows in desk.watch_inbox():
-                yield {"items": [inbox_item(row) for row in rows if row.get("customerUid")]}
+                yield {"items": [inbox_item(row) for row in rows if visible_case(row)]}
         return event_stream(changes(),request)
 
     async def lookup(ref: str, request: Request) -> Doc:
         await require_supervisor(request)
         try:
             row = await desk.escalation_by_reference(ref)
-            if not row.get("customerUid"):
+            if not visible_case(row):
                 raise KeyError(ref)
             return await desk.get(row["sessionId"])
         except KeyError:

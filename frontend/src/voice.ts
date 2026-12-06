@@ -12,7 +12,11 @@ export interface VoiceOptions {
   sessionId: string
   token: string
   dialect?: string
-  noiseFilter?: boolean
+  stressNoise?: boolean
+  onAcoustics?: (ambientDbfs: number) => void
+  onCaptureSettings?: (settings: MediaTrackSettings) => void
+  onCutoff?: (ms: number) => void
+  onFirstAudio?: (ms: number) => void
   onState?: (state: VoiceState) => void
   onLevel?: (level: number) => void
   onLatency?: (ms: number) => void
@@ -25,6 +29,7 @@ export interface VoiceOptions {
 export interface VoiceConnection {
   stop(): void
   setMuted(muted: boolean): void
+  setStressNoise(enabled: boolean): void
   interrupt(): void
 }
 
@@ -43,11 +48,16 @@ export async function connectVoice(options: VoiceOptions, unlocked: ReturnType<t
   const { context } = unlocked
   const playback = new Set<AudioBufferSourceNode>()
   const output = context.createGain()
-  output.connect(context.destination)
+  let outputMeter: AudioWorkletNode | undefined
   let history: PlayingChunk[] = []
   let echoTailUntil = 0
   const candidates: ArrayBuffer[] = []
-  let noiseFloor = 0.003
+  const preRoll: ArrayBuffer[] = []
+  const quietWindow: number[] = []
+  let nextNoiseEstimate = 0
+  let noiseFloor = .003
+  let candidateOnset = 0
+  let lastNearSpeech = -Infinity
   const silence = new Int16Array(320)
   let scheduledUntil = 0
   let blocked = false
@@ -61,8 +71,9 @@ export async function connectVoice(options: VoiceOptions, unlocked: ReturnType<t
   let standby = false
   let lastServerFrame = performance.now()
   let heartbeat: number | undefined
-  const clear = () => {
+  const clear = (onset?: number) => {
     const cut = context.currentTime + 0.003
+    if (onset !== undefined && playback.size) outputMeter?.port.postMessage({onset, cut})
     output.gain.cancelScheduledValues(context.currentTime)
     output.gain.setValueAtTime(output.gain.value, context.currentTime)
     output.gain.linearRampToValueAtTime(0, cut)
@@ -72,6 +83,7 @@ export async function connectVoice(options: VoiceOptions, unlocked: ReturnType<t
     }
     playback.clear()
     candidates.length = 0
+    preRoll.length = 0
     echoTailUntil = context.currentTime + 0.09
     scheduledUntil = context.currentTime
   }
@@ -87,6 +99,11 @@ export async function connectVoice(options: VoiceOptions, unlocked: ReturnType<t
     }
     stream?.getTracks().forEach(track => track.stop())
     output.disconnect()
+    if (outputMeter) {
+      outputMeter.port.onmessage = null
+      outputMeter.port.close()
+      outputMeter.disconnect()
+    }
     history = []
     if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: 'stop' }))
     if (socket && socket.readyState < WebSocket.CLOSING) socket.close(1000)
@@ -99,8 +116,8 @@ export async function connectVoice(options: VoiceOptions, unlocked: ReturnType<t
     reportedError = true
     stop()
   }
-  const interrupt = () => {
-    clear()
+  const interrupt = (onset?: number) => {
+    clear(onset)
     blocked = true
     options.onState?.(standby ? 'standby' : 'interrupted')
     if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: 'interrupt' }))
@@ -122,7 +139,7 @@ export async function connectVoice(options: VoiceOptions, unlocked: ReturnType<t
     }
     // Initial playout headroom absorbs packet jitter. Consecutive frames share exact sample boundaries.
     const fresh = scheduledUntil <= context.currentTime
-    const start = fresh ? context.currentTime + 0.045 : scheduledUntil
+    const start = fresh ? context.currentTime + 0.025 : scheduledUntil
     if (fresh) {
       output.gain.setValueAtTime(0, start)
       output.gain.linearRampToValueAtTime(1, start + 0.003)
@@ -174,8 +191,15 @@ export async function connectVoice(options: VoiceOptions, unlocked: ReturnType<t
       channelCount: 1, noiseSuppression: true,
       echoCancellation: true, autoGainControl: true,
     } })
+    options.onCaptureSettings?.(stream.getAudioTracks()[0]?.getSettings() ?? {})
     await context.audioWorklet.addModule('/vylkor-audio.js')
+    outputMeter = new AudioWorkletNode(context, 'vylkor-cutoff-meter')
+    outputMeter.port.onmessage = ({data}) => {
+      if (!stopped && Number.isFinite(data.cutoffMs)) options.onCutoff?.(data.cutoffMs)
+    }
+    output.connect(outputMeter).connect(context.destination)
     capture = new AudioWorkletNode(context, 'vylkor-capture-16k')
+    capture.port.postMessage({stress: options.stressNoise === true})
     context.createMediaStreamSource(stream).connect(capture)
     // The capture worklet outputs silence while forwarding microphone frames.
     capture.connect(context.destination)
@@ -185,36 +209,64 @@ export async function connectVoice(options: VoiceOptions, unlocked: ReturnType<t
     socket = ws
     ws.binaryType = 'arraybuffer'
     let nextMeter = 0
-    capture.port.onmessage = ({ data }: MessageEvent<ArrayBuffer>) => {
-      if (stopped || !ready || muted || ws.readyState !== WebSocket.OPEN) return
+    capture.port.onmessage = ({ data: frame }: MessageEvent<{pcm: ArrayBuffer; end: number}>) => {
+      const data = frame.pcm
+      if (stopped || muted) return
       const pcm = new Int16Array(data)
       let squares = 0
       for (const sample of pcm) squares += (sample / 32768) ** 2
       const rms = Math.sqrt(squares / Math.max(1, pcm.length))
       const duringPlayback = playback.size > 0 || context.currentTime < echoTailUntil
-      if (!duringPlayback && rms < 0.018) noiseFloor = 0.96 * noiseFloor + 0.04 * rms
+      // Estimate ambient level using low-energy, non-echo windows. Once a caller
+      // is active, freeze the floor so a sustained vowel does not become "noise".
+      const frameTime = frame.end
+      if ((!duringPlayback && frameTime - lastNearSpeech > .20) || rms < 1.5 * noiseFloor || quietWindow.length < 5) {
+        quietWindow.push(rms)
+        if (quietWindow.length > 80) quietWindow.shift()
+      }
+      if (frameTime >= nextNoiseEstimate && quietWindow.length >= 5) {
+        const levels = [...quietWindow].sort((a,b) => a-b)
+        noiseFloor = levels[Math.floor(levels.length * .20)]
+        options.onAcoustics?.(Math.max(-96, Math.round(20 * Math.log10(Math.max(1e-6, noiseFloor)))))
+        nextNoiseEstimate = frameTime + .25
+      }
       const now = performance.now()
       if (now >= nextMeter) {
         options.onLevel?.(Math.min(1, rms * 8))
         nextMeter = now + 60
       }
+      // Record the floor during the setup handshake when the microphone is already open.
+      if (!ready || ws.readyState !== WebSocket.OPEN) return
       if (ws.bufferedAmount > 64000) { fail('Voice connection is too slow to stream in real time.'); return }
       if (duringPlayback && !blocked) {
-        if (rms < Math.max(0.018, 3.5 * noiseFloor) || speakerEcho(pcm, rms)) {
+        const quiet = rms < Math.max(.016, 1.85 * noiseFloor)
+        const echo = !quiet && speakerEcho(pcm, rms)
+        if (quiet || echo) {
           // Preserve capture time for the server VAD, including buffered candidates
           // that subsequently proved to be speaker leakage.
           for (let i = 0; i <= candidates.length; i++) ws.send(silence.buffer)
+          preRoll.push(...candidates, echo ? silence.buffer : data)
+          if (preRoll.length > 25) preRoll.splice(0, preRoll.length - 25)
           candidates.length = 0
           return
         }
+        if (!candidates.length) candidateOnset = frameTime - .020
         candidates.push(data)
-        if (candidates.length < 3) return
-        const onset = candidates.splice(0)
-        interrupt()
+        if (candidates.length < 2) return
+        // Recover weak opening consonants that preceded two confirmed foreground
+        // frames. Replay at most 500 ms, and exclude identified speaker leakage.
+        const onset = [...preRoll.splice(0), ...candidates.splice(0)]
+        lastNearSpeech = frameTime
+        interrupt(candidateOnset)
         for (const frame of onset) ws.send(frame)
       } else {
+        preRoll.length = 0
         for (const frame of candidates.splice(0)) ws.send(frame)
-        ws.send(data)
+        const foreground = rms >= Math.max(.006, 1.85 * noiseFloor)
+        if (foreground) lastNearSpeech = frameTime
+        // Leave the onset, its trailing consonants, and Gemini's cadence intact.
+        // Stationary background alone must not hold a VAD endpoint open indefinitely.
+        ws.send(foreground || frameTime - lastNearSpeech < .12 ? data : silence.buffer)
       }
     }
     await new Promise<void>((resolve, reject) => {
@@ -223,7 +275,7 @@ export async function connectVoice(options: VoiceOptions, unlocked: ReturnType<t
       ws.onmessage = ({ data }: MessageEvent<string | ArrayBuffer>) => {
         lastServerFrame = performance.now()
         if (typeof data !== 'string') { play(data); return }
-        let event: Partial<Omit<VoiceToolEvent, 'type'>> & { type?: string; message?: string; ms?: number }
+        let event: Partial<Omit<VoiceToolEvent, 'type'>> & { type?: string; message?: string; ms?: number; turn?: number }
         try { event = JSON.parse(data) } catch { return }
         if (event.type === 'ready') {
           ready = true
@@ -246,6 +298,8 @@ export async function connectVoice(options: VoiceOptions, unlocked: ReturnType<t
           blocked = false
         } else if (event.type === 'model_latency' && typeof event.ms === 'number') {
           options.onModelLatency?.(event.ms)
+        } else if (event.type === 'model_audio_latency' && typeof event.ms === 'number' && (event.turn ?? 0) > 0) {
+          options.onFirstAudio?.(event.ms)
         } else if (event.type === 'workspace_latency' && typeof event.ms === 'number') {
           options.onToolLatency?.(event.ms)
         } else if (event.type === 'latency' && typeof event.ms === 'number') {
@@ -283,6 +337,12 @@ export async function connectVoice(options: VoiceOptions, unlocked: ReturnType<t
     })
     return {
       stop, interrupt,
+      setStressNoise(enabled) {
+        capture?.port.postMessage({stress: enabled})
+        quietWindow.length = 0
+        nextNoiseEstimate = 0
+        lastNearSpeech = -Infinity
+      },
       setMuted(value) {
         muted = value
         if (value) {

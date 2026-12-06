@@ -13,6 +13,7 @@ import {
   Timer,
 } from "lucide-react";
 import { Signal } from "./Signal";
+import "./acoustics.css";
 import { Actions, Transcript } from "./Panels";
 import { connectVoice, unlockCallAudio } from "./voice";
 import type { VoiceConnection, VoiceState } from "./voice";
@@ -59,11 +60,13 @@ export function VoicePanel({
   ref,
   uid,
   profile,
+  supervisor = false,
   onProfile,
 }: {
   ref: Ref<VoicePanelControls>;
   uid: string;
   profile: Profile;
+  supervisor?: boolean;
   onProfile: () => void;
 }) {
   const [access, setAccess] = useState<Access | null>(() => restore(uid));
@@ -87,6 +90,11 @@ export function VoicePanel({
     [toolMs, setToolMs] = useState<number | null>(null),
     [dialect, setDialect] = useState("AUTO");
   const [help, setHelp] = useState(false);
+  const [firstAudio, setFirstAudio] = useState<number | null>(null);
+  const [cutoff, setCutoff] = useState<number | null>(null);
+  const [floor, setFloor] = useState<number | null>(null);
+  const [captureSettings, setCaptureSettings] = useState<MediaTrackSettings | null>(null);
+  const [stressNoise, setStressNoise] = useState(false);
   const accept = (next: Session) => {
     if (!mounted.current || credentials.current?.id !== next.id) return;
     if (
@@ -222,6 +230,10 @@ export function VoicePanel({
     setNotice("");
     setMuted(false);
     setVoice("connecting");
+    setFirstAudio(null);
+    setCutoff(null);
+    setFloor(null);
+    setCaptureSettings(null);
     let unlocked: ReturnType<typeof unlockCallAudio> | undefined;
     try {
       unlocked = unlockCallAudio(); // The browser gesture is still active here, before any network request.
@@ -236,6 +248,11 @@ export function VoicePanel({
           sessionId: c.id,
           token: c.token,
           dialect,
+          stressNoise: supervisor && stressNoise,
+          onAcoustics: (dbfs) => { if (still()) setFloor(dbfs); },
+          onFirstAudio: (ms) => { if (still()) setFirstAudio(ms); },
+          onCutoff: (ms) => { if (still()) setCutoff(ms); },
+          onCaptureSettings: (settings) => { if (still()) setCaptureSettings(settings); },
           onState: (s) => {
             if (still()) {
               setVoice(s);
@@ -434,14 +451,46 @@ export function VoicePanel({
             <h2>Response timing</h2>
             <dl>
               <div>
+                <dt>Gemini first audio</dt>
+                <dd>{duration(firstAudio)}</dd>
+              </div>
+              <div>
                 <dt>Model first byte</dt>
                 <dd>{duration(modelMs ?? session?.modelFirstByteMs)}</dd>
               </div>
               <div>
-                <dt>Workspace tool execution</dt>
+                <dt>MCP / Workspace + Zendesk</dt>
                 <dd>{duration(toolMs ?? session?.workspaceToolMs)}</dd>
               </div>
             </dl>
+          </section>
+          <section className="card acoustics" aria-label="Acoustic resilience">
+            <AudioLines size={19} />
+            <h2>Acoustic resilience</h2>
+            <dl>
+              <div><dt>Ambient noise floor</dt><dd>{floor === null ? "—" : floor + " dBFS"}</dd></div>
+              <div><dt>Barge-in cutoff</dt><dd>{duration(cutoff)}</dd></div>
+            </dl>
+            <ul aria-label="Microphone processing">
+              {([["AEC", "echoCancellation"], ["NS", "noiseSuppression"], ["AGC", "autoGainControl"]] as const).map(([label, key]) => {
+                const value = captureSettings?.[key];
+                return <li key={key} data-active={value === true}>
+                  {label} {value === true ? "on" : value === false ? "off" : "unreported"}
+                </li>;
+              })}
+            </ul>
+            {supervisor && <details>
+              <summary>Supervisor diagnostics</summary>
+              <label>
+                <input type="checkbox" checked={stressNoise} disabled={voice === "connecting"}
+                  onChange={e => {
+                    setStressNoise(e.target.checked);
+                    connection.current?.setStressNoise(e.target.checked);
+                  }}/>
+                Street / workshop noise mix
+              </label>
+              <p>Adds generated noise to the microphone stream for this call.</p>
+            </details>}
           </section>
         </aside>
       </div>

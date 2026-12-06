@@ -17,6 +17,7 @@ import {
   CookingPot,
   Waves,
 } from "lucide-react";
+import Hotline from "./Hotline";
 import { ApiError, errorMessage, request } from "./session";
 import type { Account } from "./session";
 
@@ -267,6 +268,7 @@ export function Welcome({
     <div className="public-site">
       <header className="public-header">
         <Brand />
+        <Hotline />
         <a className="text-link" href="#services">
           Our services <ArrowDownRight size={16} />
         </a>

@@ -10,10 +10,13 @@ from .common import IST, ToolError, configured, fingerprint
 from .http import path_id, required_id, resource_id
 from .live import CALENDAR, LiveTools
 from .schema import JSON
+from .zendesk import Zendesk
 
 
 async def dispatch(provider: LiveTools, channel: str, case: JSON, context: JSON) -> JSON:
     ref, reason = case["reference"], case["reason"]
+    if channel == "zendesk":
+        return await Zendesk(provider.gateway.client).escalate(case, context)
     if channel == "ledger":
         title = os.getenv("GOOGLE_ESCALATION_SHEET_NAME", "Escalations")
         return await provider.write_row(required_id("GOOGLE_SHEET_ID"), f"'{title}'!A:D",

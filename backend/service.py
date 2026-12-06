@@ -23,10 +23,12 @@ from datetime import datetime, timedelta
 from vylkor_mcp.live import LiveTools
 from vylkor_mcp.search import booking_policy
 from vylkor_mcp.routing import dispatch
+from vylkor_mcp.zendesk import Zendesk, enabled as zendesk_enabled
 
 from .operations import CHANNELS, ROUTES, attach_escalation, durable_resource, handoff_phrase, is_connected, normalized, safe_failure
 
 from .customer_auth import read as read_user_resource
+from .devices import diagnose_or_reset
 from .guardrails import evaluate
 from .storage import Doc, Store, now
 from .text_intent import CANCEL, confirmed, intent, resolved_text
@@ -55,6 +57,8 @@ def caller_input(doc: Doc, text: str, turn_id: str | None = None) -> None:
         doc["status"] = "active"
     previous = next((t for t in reversed(doc["transcript"])
                      if turn_id and t["id"] == turn_id and t["speaker"] == "caller"), None)
+    if previous is not None and doc.get("sourceChannel") == "google-cx" and previous["text"] != text[:2400]:
+        raise DeskError("This telephone turn was already recorded.", 409)
     if previous is None:
         line(doc, "caller", text, turn_id)
     else:
@@ -93,6 +97,15 @@ def payload_for_export(data: Doc) -> Doc:
     return data
 
 
+def new_call_document(sid: str, dialect: str, profile: Doc, recent: list[Doc], storage: str, token: str) -> Doc:
+    timestamp = now()
+    return dict(id=sid, createdAt=timestamp, updatedAt=timestamp, status="ready", customerUid=str(profile.get("uid","")), customerProfile=profile, recentRecords=recent[:8],
+               mode="live", dialect=dialect, transcript=[], actions=[],
+               risks=[], interruptions=0, latencyMs=None, summary="", escalation=None, _storage=storage,
+               _token=hashlib.sha256(token.encode()).hexdigest(), _rev=0, _fixed=None,
+               _latencySum=0, _latencyCount=0, modelFirstByteMs=None, workspaceToolMs=None)
+
+
 class Desk:
     def __init__(self, store: Store):
         self.store = store
@@ -106,12 +119,7 @@ class Desk:
         owner = str(profile.get("uid", ""))
         recent = await self.store.read_customer_records(owner) if owner else []
         token = secrets.token_urlsafe(32)
-        timestamp = now()
-        doc: Doc = dict(id=uid(), createdAt=timestamp, updatedAt=timestamp, status="ready", customerUid=owner, customerProfile=profile, recentRecords=recent[:8],
-                   mode="live", dialect=dialect, transcript=[], actions=[],
-                   risks=[], interruptions=0, latencyMs=None, summary="", escalation=None, _storage=self.store.name,
-                   _token=hashlib.sha256(token.encode()).hexdigest(), _rev=0, _fixed=None,
-                   _latencySum=0, _latencyCount=0, modelFirstByteMs=None, workspaceToolMs=None)
+        doc = new_call_document(uid(), dialect, profile, recent, self.store.name, token)
         await self.store.create(doc)
         return {**await self.snapshot(doc), "accessToken": token}
 
@@ -292,7 +300,11 @@ class Desk:
         def done(doc: Doc) -> None:
             if token and not hmac.compare_digest(doc["_token"], hashlib.sha256(token.encode()).hexdigest()):
                 return
-            if doc.get("escalation") and doc.get("_voiceClaim") and doc["escalation"].get("callerConnected", True):
+            if doc.get("sourceChannel") == "google-cx":
+                doc["_phoneEnded"] = True
+                if doc["status"] == "ready":
+                    doc["status"] = "completed"
+            if doc.get("escalation") and (doc.get("_voiceClaim") or doc.get("_phoneEnded")) and doc["escalation"].get("callerConnected", True):
                 doc["escalation"].update(callerConnected=False, updatedAt=now())
             if doc["status"] == "active":
                 doc["status"] = "completed"
@@ -363,6 +375,8 @@ class Desk:
         case = doc["escalation"]
         route_reason = case["reason"]
         channels = ["gmail", "ledger"]
+        if zendesk_enabled():
+            channels.append("zendesk")
         if case.get("callbackRequested"):
             channels.append("calendar")
         async def send(channel: str) -> None:
@@ -370,6 +384,10 @@ class Desk:
             def reserve(current: Doc) -> None:
                 record = current["escalation"]
                 if record["reason"] != route_reason or any(r["name"] == channel and r.get("reason") == route_reason for r in record["dispatches"]):
+                    return
+                if channel == "zendesk" and any(r["name"] == "zendesk" and r["status"] == "running"
+                                                 for r in record["dispatches"]):
+                    # The original sender will dispatch the upgraded route after its ticket readback.
                     return
                 stamp = now()
                 record["dispatches"].append({"id": attempt, "name": channel, "reason": route_reason,
@@ -382,6 +400,9 @@ class Desk:
             try:
                 raw = await self._notify(channel, claimed)
                 result = normalized(channel, raw, claimed["mode"], CHANNELS[channel])
+                if channel == "zendesk" and not raw.get("routingVerified"):
+                    result.update(status="partial", success=False,
+                                  error=f"Verify the Zendesk priority, tags and assignment to {case['route']}.")
             except Exception as exc:
                 result = {"name": channel, "status": "review_needed", "success": False, "provider": CHANNELS[channel],
                           "externalId": None, "proofUrl": None, "timestamp": now(), "data": {},
@@ -390,6 +411,9 @@ class Desk:
                 record = current["escalation"]
                 item = next(r for r in record["dispatches"] if r["id"] == attempt)
                 item.update(result)
+                if channel == "zendesk" and result.get("zendeskTicketId"):
+                    for field in ("zendeskTicketId", "zendeskTenant", "zendeskExternalId"):
+                        record[field] = result[field]
                 record["updatedAt"] = now()
             await self.store.update(sid, finish)
         await asyncio.gather(*(send(channel) for channel in channels))
@@ -518,7 +542,20 @@ class Desk:
             words.append("Assigned to "+str(booked.get("assignedSpecialist") or booked["queue"])+".")
         if latest.get("latestUpdate"):
             words.append("Latest update: "+latest["latestUpdate"])
-        return {"externalId":identity, "found":True, "records":related[:4], "confirmation":" ".join(words)}
+        response: Doc = {"externalId":identity, "found":True, "records":related[:4]}
+        linked = next((row for row in related if row.get("zendeskTicketId")), None)
+        if linked:
+            try:
+                async with httpx.AsyncClient(timeout=8) as client:
+                    zd = await Zendesk(client).lookup(linked, email)
+                words.append(f"Zendesk ticket ZD-{zd['zendeskTicketId']} is {zd['zendeskStatus']}.")
+                response.update(zendeskTicketId=zd["zendeskTicketId"], zendeskStatus=zd["zendeskStatus"],
+                                zendeskVerified=True, customerZendeskUrl=zd["customerUrl"])
+            except ToolError:
+                response["zendeskVerified"] = False
+                words.append("The linked Zendesk ticket status could not be verified.")
+        response["confirmation"] = " ".join(words)
+        return response
 
     async def _reserve_slot(self, sid: str, slot: str) -> None:
         start = slot_time(slot)
@@ -584,22 +621,24 @@ class Desk:
                 await self.store.record_booking({"customerUid":owner, "sessionId":sid, "reference":ref,
                     "ticketId":tid, "appliance":args["appliance"], "slot":booking["slot"], "status":"scheduled",
                     "eventId":booking["eventId"], "queue":"Technical Specialist Dispatch", "latestUpdate":summary, "updatedAt":now()})
-                async def document_and_mail() -> list[Doc]:
+                async def document_and_zendesk() -> list[Doc]:
                     if isinstance(source,BaseException):
                         # A failed source read is safe to retry within document creation.
                         selected = None
                     else:
                         selected = source
-                    document, mirror = await asyncio.gather(
-                        step("create_service_document", {**details,"appliance":args["appliance"],"summary":summary},selected),
-                        step("publish_visit_reference", details))
-                    emails = await asyncio.gather(step("send_receipt",details),step("send_dispatch",details)) if document["success"] else []
-                    return [document,mirror,*emails]
-                # Each email needs the verified service Doc. The ledger can finish independently.
-                ledger, paperwork = await asyncio.gather(
+                    document = await step("create_service_document", {**details,"appliance":args["appliance"],"summary":summary},selected)
+                    results = [document]
+                    if document["success"] and zendesk_enabled():
+                        results.append(await step("sync_zendesk_booking", details))
+                    return results
+                ledger, mirror, paperwork = await asyncio.gather(
                     step("append_ledger", {**details,"appliance":args["appliance"],"customer":"Service caller"}),
-                    document_and_mail())
-                parts.extend([ledger,*paperwork])
+                    step("publish_visit_reference", details), document_and_zendesk())
+                parts.extend([ledger, mirror, *paperwork])
+                if paperwork[0]["success"]:
+                    # Both recipients need verified links; an unavailable integration is identified in the mail.
+                    parts.extend(await asyncio.gather(step("send_receipt",details),step("send_dispatch",details)))
         elapsed = round((time.monotonic()-started)*1000)
         await self.store.update(sid, lambda current: current.update(workspaceToolMs=elapsed))
         outputs = [self._short(p) for p in parts]
@@ -608,7 +647,7 @@ class Desk:
                     "externalId":ticket.get("ticketId"), "proofUrl":None, "steps":outputs, "data":{"steps":outputs},
                     "confirmation":"An appointment has not been verified.", "error":parts[-1].get("error","Booking failed."), "workspaceToolMs":elapsed}
         by_name = {p["name"]:p for p in parts if p["success"]}
-        complete = len(by_name)==7
+        complete = len(by_name) == (8 if zendesk_enabled() else 7)
         ledger = by_name.get("append_ledger",{})
         document = by_name.get("create_service_document",{})
         email = by_name.get("send_receipt",{})
@@ -624,6 +663,8 @@ class Desk:
                "publicCalendarEventId":mirror.get("eventId"),"publicCalendarUrl":mirror.get("url"),
                "dispatchMessageId":specialist.get("messageId"),"documentId":document.get("documentId"),"policySource":document.get("policySource"),
                "workspaceToolMs":elapsed}
+        if zd := by_name.get("sync_zendesk_booking"):
+            raw.update(zendeskTicketId=zd["zendeskTicketId"], customerZendeskUrl=zd["customerUrl"])
         result = normalized("book_service_visit",raw,mode,"Google Workspace")
         if not complete:
             result.update(success=False,status="partial",error="Calendar booked. One or more dependent steps require review.")
@@ -636,10 +677,21 @@ class Desk:
             return await self._book(sid,args,"live")
         if name == "get_ticket_status":
             raw = await self._ticket_status(args,doc)
+        elif name == "diagnose_or_reset_appliance":
+            raw = await diagnose_or_reset(self.store, doc, args, sid)
         elif name == "record_first_contact_fix":
             raw = await self._record_resolution(sid,args,doc)
         elif name == "prepare_service_visit":
             raw = await self._prepare_visit(sid,args,doc)
+        elif name == "sync_zendesk_booking":
+            async with httpx.AsyncClient(timeout=12) as client:
+                raw = await Zendesk(client).booking(doc, args)
+            def link(ticket: Doc) -> None:
+                if ticket.get("customerUid") != doc.get("customerUid") or ticket.get("sessionId") != sid:
+                    raise ToolError("Cannot bind a Zendesk ticket outside this customer session.")
+                for field in ("zendeskTicketId", "zendeskTenant", "zendeskExternalId"):
+                    ticket[field] = raw[field]
+            await self.store.resource("tickets", args["ticketId"], link)
         elif name in {"create_ticket","update_ticket"}:
             raw = await durable_resource(self.store,name,args,sid,doc.get("customerUid",""))
         else:
@@ -661,7 +713,7 @@ class Desk:
             args = validated(name, args, sid)
         except ToolError as exc:
             raise DeskError(str(exc), 422) from exc
-        if name in {"book_dispatch", "publish_visit_reference", "create_service_document", "append_ledger", "send_receipt", "send_dispatch"} and not _within_booking:
+        if name in {"book_dispatch", "publish_visit_reference", "create_service_document", "append_ledger", "send_receipt", "send_dispatch", "sync_zendesk_booking"} and not _within_booking:
             raise DeskError("This action runs inside a customer-confirmed specialist booking.",422)
         if name == "book_service_visit":
             current = await self.store.get(sid)
@@ -675,7 +727,9 @@ class Desk:
                                                             call_id=call_id, model_args=args))
         aid = uid()
         reads = {"check_appliance_sensors", "get_warranty", "search_sop", "get_ticket_status", "prepare_service_visit", "generate_slides"}
-        once = {"book_service_visit", "create_ticket", "book_dispatch", "publish_visit_reference", "append_ledger", "create_service_document", "send_receipt", "send_dispatch"}
+        if name == "diagnose_or_reset_appliance" and args["operation"] == "diagnose":
+            reads.add(name)
+        once = {"book_service_visit", "create_ticket", "book_dispatch", "publish_visit_reference", "append_ledger", "create_service_document", "send_receipt", "send_dispatch", "sync_zendesk_booking"}
         semantic = {} if name in once else args
         key = fingerprint(sid, name, semantic) if name not in reads else fingerprint(sid, name, {"observation": call_id or aid})
         def reserve(doc: Doc) -> None:
@@ -736,7 +790,8 @@ class Desk:
         except Exception as exc:
             msg = safe_failure(exc, doc["mode"] == "live")
             result = {"name": name, "mode": doc["mode"], "success": False, "status": "error", "timestamp": now(), "data": {},
-                      "externalId": None, "proofUrl": None, "error": msg, "confirmation": "The action could not be verified."}
+                      "externalId": None, "proofUrl": None, "error": msg,
+                      "confirmation": msg if name == "diagnose_or_reset_appliance" else "The action could not be verified."}
             status = "Review needed" if doc["mode"] == "live" else "Failed"
         def finish(current: Doc) -> None:
             item = next(a for a in current["actions"] if a["id"] == aid)

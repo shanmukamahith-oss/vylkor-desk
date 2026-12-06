@@ -74,7 +74,7 @@ def inventory(project: str, account: str, region: str) -> dict:
           "firestore":{k:database.get(k) for k in ("type","locationId","databaseEdition","freeTier")},
           "assetSearchAcrossProject":asset_types, "artifactDigests":image_digests,"projectBuckets":bucket_count,"regionalProvisionedCapacity":resources,
           "projectApis":{a:a+".googleapis.com" in enabled for a in ["compute","container","sqladmin","alloydb","discoveryengine",
-             "aiplatform","run","bigquery","firestore","secretmanager","gmail","calendar-json","sheets","slides","docs","drive"]},
+             "aiplatform","run","bigquery","firestore","secretmanager","gmail","calendar-json","sheets","slides","docs","drive","ces","dialogflow","smartdevicemanagement"]},
           "scope":"Regional Cloud Run, Vertex, BigQuery capacity and Vylkor images. Project-wide Cloud Asset Inventory search, API enablement and buckets. Asset search is eventually consistent."}
 
 

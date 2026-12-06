@@ -8,9 +8,11 @@ import re
 from vylkor_mcp.common import IST, slot_time
 from vylkor_mcp.categories import CATEGORIES
 
+from .device_intent import telemetry_intent
 from .storage import Doc
 
 APPLIANCES = {alias:name for name,(aliases, _, _) in CATEGORIES.items() for alias in (name.casefold(), *aliases)}
+APPLIANCES.update({name: "AC" for name in ("एसी", "ए.सी.", "ஏசி", "ஏ.சி.", "ஏ சி")})
 CONSENT = re.compile(r"^(?:yes|yeah|yep|sure|ok(?:ay)?|confirm(?:ed)?|please (?:book|schedule|proceed)|go ahead|book it|haan|hanji|ji haan|theek hai|aama|seri|ஆம்|சரி|हाँ|हां|ठीक है)(?:[.! ,]|$)", re.I)
 FIXED = re.compile(r"(?:\b(?:works now|working (?:normally|now|again)|(?:is|it's|that) (?:now )?(?:fixed|resolved)|that fixed it|problem is gone|issue is gone|that worked|it works|ab (?:theek|thik) hai|sari aayiduchu)\b|ठीक हो गया|சரி ஆகிவிட்டது)", re.I)
 NEGATIVE = re.compile(r"\b(?:no|not|still|never|don't|do not|but|except|isn't|isn.t|cancel|different|instead|maybe|wait|change|unless|if|nahi|nahin|illai)\b|नहीं|இல்லை", re.I)
@@ -26,12 +28,18 @@ def resolved_text(text: str) -> bool:
 VISIT = re.compile(r"\b(?:book|reserve|schedule|arrange)\b.{0,36}\b(?:visit|appointment|service|dispatch|technician|engineer|specialist)|"
                    r"\b(?:send|bhejo|anuppunga|need)\b.{0,28}\b(?:technician|engineer|specialist)|"
                    r"\b(?:technician|engineer|specialist)\b.{0,32}\b(?:bhej\w*|anupp\w*|venum|chahiye|visit|tomorrow|at)\b", re.I)
+# A visit request in either script still requires the separate prepared-offer confirmation.
+INDIC_VISIT = re.compile(r"भेज दो|भेजना|भेज दीजिए|டெக்னீஷியன்.{0,24}அனுப்ப|டெக்னிஷியன்.{0,24}அனுப்ப|அனுப்புங்க|\bbhej do\b|\banuppung[a-z]*\b", re.I)
 CANCEL = re.compile(r"\b(?:cancel|never mind|nevermind|no need (?:for|to)|mat bhej\w*|"
                     r"(?:don't|do not)\s+(?:book|send|schedule|proceed|dispatch))\b", re.I)
 
 
 def appliance_in(history: str) -> str | None:
-    hits = re.findall(r"\b(?:" + "|".join(re.escape(a) for a in APPLIANCES) + r")\b", history.casefold())
+    # Live ASR chunks may meet without whitespace ("Deskएसी" or "என்AC").
+    # Split script transitions for name matching while preserving the source transcript.
+    indic = r"[\u0900-\u097f\u0b80-\u0bff]"
+    history = re.sub(rf"(?<=[a-zA-Z])(?={indic})|(?<={indic})(?=[a-zA-Z])", " ", history)
+    hits = re.findall(r"(?<!\w)(?:" + "|".join(re.escape(a) for a in sorted(APPLIANCES, key=len, reverse=True)) + r")(?!\w)", history.casefold())
     return APPLIANCES[hits[-1]] if hits else None
 
 
@@ -63,7 +71,7 @@ STATUS = re.compile(
     r"(?:ticket|complaint|booking) (?:ka|ki|oda|kya|eppadi)|check (?:my |the )?(?:ticket|complaint|booking))\b"
     r"|(?:स्थिति|நிலை)", re.I
 )
-REFERENCE = re.compile(r"\b(?:VKT|ESC|VD)-[a-zA-Z0-9]+\b", re.I)
+REFERENCE = re.compile(r"\b(?:VKT|ESC|VD|ZD)-[a-zA-Z0-9]+\b", re.I)
 
 
 def dated_text(text: str, today: date) -> tuple[date, str] | None:
@@ -84,7 +92,7 @@ def dated_text(text: str, today: date) -> tuple[date, str] | None:
         text = text[:iso.start()] + " " + text[iso.end():]
     elif re.search(r"day after tomorrow|parso", text):
         day = today + timedelta(days=2)
-    elif re.search(r"\b(?:tomorrow|kal|naalai|naale|nalai)\b|कल|நாளை", text):
+    elif re.search(r"\b(?:tomorrow|kal|naalai|naale|nalai|na+l+ai?kk?u|nalaikku)\b|कल|நாளை", text):
         day = today + timedelta(days=1)
     elif re.search(r"\b(?:today|aaj|indru)\b|आज|இன்று", text):
         day = today
@@ -103,6 +111,8 @@ def dated_text(text: str, today: date) -> tuple[date, str] | None:
 def visit_slot(line: str, today: date | None = None) -> str | None:
     """Require an explicit day and an unambiguous service time in India."""
     text = re.sub(r"(?<=[a-z])-(?=[a-z])", " ", line.casefold())
+    for word in ("दस", "பத்து", "paththu", "pattu", "das"):
+        text = re.sub(r"(?<!\w)" + word + r"(?!\w)", "10", text)
     explicit = re.search(r"\d{4}-\d\d-\d\dt\d\d:\d\d(?::\d\d)?(?:z|[+-]\d\d:\d\d)", text)
     try:
         if explicit:
@@ -154,11 +164,11 @@ def intent(doc: Doc, text: str) -> tuple[str | None, Doc, str, str]:
     changing = re.search(r"\b(?:change|move|reschedule|postpone)\b", current) and re.search(r"visit|appointment|booking|ticket", current)
     if changing:
         return None, {}, "A supervisor can help change an existing visit. Would you like me to connect you?", ""
-    if not VISIT.search(text) and (reference or STATUS.search(text) or re.fullmatch(r"my (?:ticket|booking|appointment)[.?!]?", current.strip())):
+    if not (VISIT.search(text) or INDIC_VISIT.search(text)) and (reference or STATUS.search(text) or re.fullmatch(r"my (?:ticket|booking|appointment)[.?!]?", current.strip())):
         return "get_ticket_status", ({"ticket_id":reference[0].upper()} if reference else {}), "", ""
     if appliance and resolved_text(text):
         return "record_first_contact_fix", {"appliance":appliance, "resolution":text[:400]}, "", ""
-    if VISIT.search(text) or pending:
+    if VISIT.search(text) or INDIC_VISIT.search(text) or pending:
         combined = (pending + " " + text).strip()[-640:]
         slot = visit_slot(combined)
         if not appliance:
@@ -174,6 +184,8 @@ def intent(doc: Doc, text: str) -> tuple[str | None, Doc, str, str]:
         name = (doc.get("customerProfile") or {}).get("name", "").split()
         greeting = f"Hello {name[0]}." if name else "Hello."
         return None, {}, greeting + " Vylkor Desk services ACs, fridges, TVs, washers, microwaves, water purifiers, water heaters, chimneys and hobs, dishwashers, coolers and fans, inverters and UPS units, and motors and pumps. Which appliance needs attention?", ""
+    if operation := telemetry_intent(text):
+        return "diagnose_or_reset_appliance", {"appliance": appliance, "operation": operation}, "", ""
     if re.search(r"warranty|guarantee|coverage|service procedure|service manual",current):
         name = "get_warranty" if re.search(r"warranty|guarantee|coverage", current) else "search_sop"
         return name, {"appliance":appliance,"query":text[:400]}, "", ""

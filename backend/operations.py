@@ -16,7 +16,7 @@ ROUTES = {
     "MANUAL_REQUEST": ("Frontline Escalation Supervisor", "normal"),
 }
 REASON = {"safety": "SAFETY_HAZARD", "refund": "HIGH_VALUE_REFUND", "anger": "CUSTOMER_ANGER", "manual": "MANUAL_REQUEST"}
-CHANNELS = {"gmail": "Gmail", "ledger": "Google Sheets", "calendar": "Google Calendar"}
+CHANNELS = {"gmail": "Gmail", "ledger": "Google Sheets", "calendar": "Google Calendar", "zendesk": "Zendesk Support"}
 
 
 def is_connected(doc: Doc) -> bool:
@@ -68,6 +68,8 @@ def attach_escalation(doc: Doc, reason: str | None = None, callback: bool = Fals
                   "confirmation": f"Your escalation reference is {ref}. Assigned to {route}.",
                   "callbackRequested": callback, "routingStatus": "pending",
                   "storage": doc.get("_storage", "unknown")}
+        if doc.get("sourceChannel") == "google-cx":
+            record.update(sourceChannel="google-cx", callerConnected=True)
         doc["escalation"] = record
         record["confirmation"] = handoff_phrase(doc, record, None)
     elif list(ROUTES).index(selected) < list(ROUTES).index(record["reason"]):

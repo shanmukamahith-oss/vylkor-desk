@@ -1,0 +1,13 @@
+.acoustics { padding: 1.25rem; }
+.acoustics > svg { color: #28715a; }
+.acoustics h2 { margin: .45rem 0 .8rem; font-size: 1rem; }
+.acoustics dl { display: grid; gap: .4rem; margin: 0; font-size: .8rem; }
+.acoustics dl div { display: flex; justify-content: space-between; gap: .5rem; }
+.acoustics dd { margin: 0; font-weight: 650; font-variant-numeric: tabular-nums; }
+.acoustics ul { display: flex; flex-wrap: wrap; gap: .35rem; padding: 0; margin: .7rem 0 0; list-style: none; }
+.acoustics li { font-size: .69rem; background: #f2f3f1; color: #4c534f; border-radius: .3rem; padding: .2rem .35rem; }
+.acoustics li[data-active="true"] { background: #e4f0e6; color: #245738; }
+.acoustics details { border-top: 1px solid #dce4dc; padding-top: .6rem; margin: .75rem 0 0; font-size: .78rem; }
+.acoustics summary { cursor: pointer; font-weight: 650; }
+.acoustics label { display: flex; align-items: center; gap: .35rem; margin: .65rem 0 .2rem; }
+.acoustics p { margin: 0; font-size: .74rem; }

@@ -1,15 +1,15 @@
 {
-  "observedAtUtc": "2026-12-06T10:47:34.238312+00:00",
+  "observedAtUtc": "2026-12-06T11:40:21.306458+00:00",
   "project": "project-c8f3baec-98c4-44c8-90d",
   "region": "us-central1",
   "cloudRun": {
-    "readyRevision": "vylkor-desk-00012-dqr",
+    "readyRevision": "vylkor-desk-00014-rht",
     "revisions": [
-      "vylkor-desk-00012-dqr"
+      "vylkor-desk-00014-rht"
     ],
     "traffic": [
       {
-        "revision": "vylkor-desk-00012-dqr",
+        "revision": "vylkor-desk-00014-rht",
         "percent": 100
       }
     ],
@@ -29,7 +29,8 @@
       "GOOGLE_WORKSPACE_REFRESH_TOKEN": "vylkor-workspace-refresh-token",
       "GOOGLE_IDENTITY_CLIENT_ID": "vylkor-identity-client-id",
       "VYLKOR_SESSION_SIGNING_KEY": "vylkor-session-signing-key",
-      "GOOGLE_DISPATCH_TO": "vylkor-supervisor-email"
+      "GOOGLE_DISPATCH_TO": "vylkor-supervisor-email",
+      "VYLKOR_MCP_TOKEN": "vylkor-cx-mcp-token"
     },
     "secretVersions": {
       "GOOGLE_SUPERVISOR_EMAIL": "1",
@@ -38,7 +39,8 @@
       "GOOGLE_WORKSPACE_REFRESH_TOKEN": "2",
       "GOOGLE_IDENTITY_CLIENT_ID": "1",
       "VYLKOR_SESSION_SIGNING_KEY": "1",
-      "GOOGLE_DISPATCH_TO": "1"
+      "GOOGLE_DISPATCH_TO": "1",
+      "VYLKOR_MCP_TOKEN": "1"
     }
   },
   "firestore": {
@@ -59,7 +61,7 @@
     "firestore.googleapis.com/Database": 1
   },
   "artifactDigests": [
-    "sha256:664bdb781a066d26b8651b59a06bf52418f3e174a2843ba005435bbe97dbfd76"
+    "sha256:ddce981c29c7fcb6bb62d1b78e99029df5e8afcb6f29635b948c9826ff198324"
   ],
   "projectBuckets": 0,
   "regionalProvisionedCapacity": {
@@ -85,7 +87,10 @@
     "sheets": true,
     "slides": true,
     "docs": true,
-    "drive": true
+    "drive": true,
+    "ces": true,
+    "dialogflow": true,
+    "smartdevicemanagement": false
   },
   "scope": "Regional Cloud Run, Vertex, BigQuery capacity and Vylkor images. Project-wide Cloud Asset Inventory search, API enablement and buckets. Asset search is eventually consistent."
 }

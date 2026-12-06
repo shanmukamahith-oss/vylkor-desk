@@ -18,6 +18,9 @@ import {
 } from "./session";
 import type { HandoffItem, SupervisorDetail } from "./session";
 import { ReceiptProof } from "./Proof";
+import { PhoneActivity } from "./PhoneActivity";
+
+type Connector = { id: string; label: string; status: string; detail: string };
 
 const detailPath = (ref: string) =>
   "/api/supervisor/escalations/" + encodeURIComponent(ref);
@@ -77,6 +80,24 @@ export default function Supervisor({ initialRef }: { initialRef: string }) {
       window.clearTimeout(timer);
     };
   }, [cycle, visible]);
+  const [connectors, setConnectors] = useState<Connector[]>([]);
+  const [connectorError, setConnectorError] = useState(false);
+  useEffect(() => {
+    if (!visible) return;
+    const ctl = new AbortController();
+    async function readConnectors() {
+      try {
+        const data = await request<{ connectors: Connector[] }>("/api/connectors", { signal: ctl.signal });
+        if (!ctl.signal.aborted) { setConnectors(data.connectors); setConnectorError(false); }
+      } catch {
+        if (!ctl.signal.aborted) { setConnectors([]); setConnectorError(true); }
+      }
+    }
+    void readConnectors();
+    const timer = window.setInterval(readConnectors, 65000);
+    return () => { ctl.abort(); window.clearInterval(timer); };
+  }, [cycle, visible]);
+  const zendeskLive = connectors.some(c => c.id === "zendesk" && c.status === "verified");
   const stamp = rows.find((r) => r.ref === selected)?.updatedAt;
   useEffect(() => {
     wanted.current = selected;
@@ -189,6 +210,12 @@ export default function Supervisor({ initialRef }: { initialRef: string }) {
           {error}
         </p>
       )}
+      <details className="card connector-details">
+        <summary>Service connectors {zendeskLive && <span className="status-pill">ZENDESK LIVE</span>}</summary>
+        {connectorError && <p className="muted">Connector status unavailable.</p>}
+        {connectors.map(c => <p key={c.id}><strong>{c.label}</strong> · {c.status}<br/><small>{c.detail}</small></p>)}
+      </details>
+      <PhoneActivity visible={visible} />
       {incoming && (
         <div className="handoff-note" role="status">
           <BellRing size={20} />

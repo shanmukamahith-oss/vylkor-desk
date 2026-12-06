@@ -1,5 +1,48 @@
 # Vylkor Desk customer-service verification
 
+## December 6 judge build
+
+The production portal runs in the approved project `project-c8f3baec-98c4-44c8-90d`. The recovery tag `v1-working-baseline` resolves to `602fc97825b52b90a2c578169ba818da268431d2`. Google rejected sign-in in an isolated automation browser. The owner’s regular Chrome profile reached the signed-in service desk, operated the deployed companion and accepted a live supervisor handoff using the original Google Identity configuration. [Production portal](https://vylkor-desk-491565698054.us-central1.run.app) · [Recovery tag](https://github.com/shanmukamahith-oss/vylkor-desk/tree/v1-working-baseline)
+
+### Telephone service and supervisor routing
+
+Google CX Agent Studio in the US multi-region authenticated to the public Cloud Run `/mcp` and independently discovered all eight tools. The official Python MCP client also initialized, negotiated protocol `2025-11-25`, listed the catalog and ran a read-only handoff lookup. An anonymous request returned HTTP 401. Google accepted English (US and India), Hindi and Tamil with multilingual support and barge-in. The project rejected `en-hi` and the preview Gemini telephone synthesizer. GTP uses the language-specific Chirp 3 HD Kore voice. Browser calls use native Gemini Live Kore.
+
+A real Google CES API test sent a labeled ₹7,200 refund scenario through the agent to the production MCP endpoint. Firestore created `ESC-5B8068AD1391` for **Billing & Refund Supervisor**. Google Sheets readback returned that reference and queue at `Escalations!A6:D6`. Gmail accepted message `1a24b2013ef2be66`. The approved mailbox showed the urgent email at 5:02 p.m. IST with the correct To, Cc, trigger and queue. In the live Chrome console, the supervisor saw the waiting case, took control and sent a reply. The case was still connected at takeover. This scenario performed no financial transaction. [Escalation ledger](https://docs.google.com/spreadsheets/d/1IikIGv4IQaVE3hZhgaLT66SSHL3Rd-BZui6lhF2NpQo/edit)
+
+Early CX turns exposed a provider-prefixed function naming requirement and a wrapped tool response. One early reply suggested routing before Firestore had a receipt. A later attempt produced the durable case but announced that it could not verify the action. Both attempts are excluded from successful caller-facing confirmation evidence. The final callback uses the names returned by Google's tool catalog and an after-tool hook to carry the authenticated receipt into its reply. Version `vylkor-a6a541a5ea` delivered the verified queue confirmation through the Google session API. After takeover, a quiet-line poll invoked `get_phone_handoff` and returned the exact second supervisor message, “The Vylkor phone handoff check is complete. The billing case remains open.” This run used a versioned API channel. The explicit remote-disconnect event on turn 8 closed the Google session and changed Firestore’s caller-connected flag to false. The operator case stayed open. A handset call requires a Standard PSTN channel and Google-issued number.
+
+The web and telephone transcript handlers were also exercised at ₹5,000, ₹5,001 and with a reported electrical hazard. They agreed on the boundary and the destination queues. Earlier hosted native-voice billing and safety runs are documented below.
+
+**Zendesk** is awaiting the tenant owner's credentials. The three named Secret Manager slots exist. The live connector status reported unavailable, and production ticketing used Firestore. Controlled Zendesk HTTP contract tests cover booking creation, idempotent retries, owner-bound lookup, urgent tags and exact group verification. No live Zendesk ticket ID was available. No physical Google SDM device was linked.
+
+### Connected telemetry
+
+Two signed-in tabs on the deployed service connected a real browser collector to its controller through WebSocket and Firestore. On revision `00013-t9h`, diagnosis took 411 ms from dispatch to recorded acknowledgement. It read 66.4473 seconds of uptime and a browser-estimated network RTT of 250 ms. The restart took 379 ms, changed the collector boot ID and returned 0.0002 seconds of uptime. Firestore reported the collector offline after deliberate disconnection. On final revision `00014-rht`, a fresh two-tab run and independent Firestore readback matched diagnosis `83a01211-b030-4983-bbac-cc694c815e37` at 497 ms and restart `1112b9d6-5674-4d66-8b65-298cc5deebe0` at 421 ms. Uptime changed from 12.0325 to 0.0015 seconds and the boot ID changed. In another hosted test, a signed-in caller typed requests to diagnose and restart their connected AC collector. The two commands took 381 ms and 359 ms, respectively. The browser-reported uptime changed from 29.863 seconds to 0.0001 seconds and the collector acknowledged both requests. The supervisor also saw the CX call transition from escalated to supervisor in **Telephone MCP activity**. These are collector measurements. Refrigerant pressure, electrical current and temperatures require instrumented hardware. [Open the companion](https://vylkor-desk-491565698054.us-central1.run.app/device-node)
+
+### Noisy interruptions and operations
+
+The exact requested AC/next-day/10 a.m. interruptions were injected during sustained Kore speech in Chrome with a real regional Vertex session. Both final direct trials pivoted to the localized AC diagnostic and retained the appliance, symptom, day and time. Earlier attempts missed words, and some lacked a measurable playback cutoff. The browser ran against a local application process for these controlled audio measurements.
+
+| Direct interruption | Noise SNR | Detector to silence | Injected speech onset to silence | End of speech to first Gemini PCM | End of speech to first rendered reply |
+|---|---:|---:|---:|---:|---:|
+| Hinglish | 6 dB | 45 ms | 69 ms | 2,084 ms | 2,946 ms |
+| Tanglish | 9 dB | 44 ms | 69 ms | 2,041 ms | 2,888 ms |
+
+These measurements did not reach sub-700 ms response latency. The public Google Slides export had four physical slides. Its cover read **Vylkor Desk — Weekly Operations Report**, credited Team Genz Innovators, and slide 3 showed **50% first-contact fix**. This was a fresh read of the published deck at 16:57 IST. The deck had last been refreshed at 16:15 IST. [All acoustic trials and reproduction steps](acoustic-verification.md) · [Weekly deck](https://docs.google.com/presentation/d/10PG2xrWS4t_X1vxiJKlluKM8Fc5-2iAc4dMR7eF_tKo/edit)
+
+### Judge capacity
+
+The previously approved five verified reservations brought the counter from 23 to 18 on December 6 UTC. Two further metered acceptance sessions were credited once each under separate Firestore adjustments. One exercised the real CES handoff and the other exercised typed AC diagnostics and restart. At 17:09 IST the counter read 18 used and six available. Direct companion checks and the controlled acoustic benchmark consumed zero hosted starts. Web and telephone admissions share a hard maximum of 24 per UTC day.
+
+### Release checks
+
+`vylkor-desk-00014-rht` serves 100% of the public Cloud Run traffic. All 41 checked runtime files matched the deployed image, including the compiled UI. The backend suite passed 146 tests. Strict mypy checked 30 source files. ESLint and the production TypeScript/Vite build passed. Gitleaks found no matches in the staged release or repository history, and a separate exact-value scan checked the enabled application credential versions in Git blobs. The backend test runner reported deprecations for Python 3.12’s `audioop` and the OpenTelemetry logs API.
+
+Cloud Run uses request-based CPU with service and revision bounds of zero to two instances, one vCPU, 512 MiB and a 300-second timeout. After the prior revisions drained, the final inventory found one serving revision, one retained container image, zero staging buckets, one Cloud Run service, one Standard Firestore database and zero Compute Engine VMs, GKE clusters, Cloud SQL instances and provisioned Vertex endpoints. Google CX lists voice sessions at US$0.50 for up to five minutes and US$0.0025 per second afterward. Separate number rental was unconfirmed. Workspace, Vertex, storage and active requests have their own metering. [Resource inventory](production-resources.json) · [Google CX pricing](https://cloud.google.com/products/gemini-enterprise-for-customer-experience/cx-agent-studio/pricing)
+
+## Baseline release evidence
+
 The acceptance run used an owner-authorized Google account, a labeled test address and a fictional phone number. The customer and dispatch mailboxes both pointed to the approved owner during testing. The portal is open to Google sign-in. [Customer portal](https://vylkor-desk-491565698054.us-central1.run.app)
 
 ## Customer identity and onboarding

@@ -91,6 +91,13 @@ def booking_message(session: str, args: JSON, context: JSON, *, specialist: bool
             ("Ticket", ticket), ("Service reference", ref), ("Scheduled visit", date_label)]
     links = [("Navigate to the service address", maps_link(profile)), ("Service summary", doc["url"]),
              ("Google Calendar event", booking["htmlLink"]), ("Appointment verification", configured("PUBLIC_BASE_URL").rstrip("/")+"/visits/"+ref)]
+    zd = proofs.get("sync_zendesk_booking")
+    if zd:
+        number = zd["zendeskTicketId"]
+        rows.append(("Zendesk ticket", "#ZD-" + str(number)))
+        links.append(("Open Zendesk ticket #ZD-" + str(number), zd["url"] if specialist else zd["customerUrl"]))
+    elif any(a["tool"] == "sync_zendesk_booking" for a in context.get("actions", [])):
+        rows.append(("Zendesk ticket", "Pending verification"))
     mirror = proofs.get("publish_visit_reference") or {}
     if mirror.get("url"):
         links.append(("Public Calendar event", mirror["url"]))

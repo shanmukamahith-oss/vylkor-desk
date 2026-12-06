@@ -1209,3 +1209,17 @@ hr {
     transition-duration: 0.001ms !important;
   }
 }
+
+.connector-details { padding: 12px 18px; margin-bottom: 16px; }
+.connector-details summary { cursor: pointer; font-weight: 650; }
+.connector-details .status-pill { margin-left: 8px; }
+.phone-activity section { margin-top: .8rem; border-top: 1px solid var(--border); }
+.phone-activity h3 { font-size: .94rem; }
+.phone-activity h3 small { margin-left: .45rem; font-weight: 450; }
+.phone-activity ol { padding-inline-start: 1.35rem; font-size: .85rem; line-height: 1.8; overflow-wrap: anywhere; }
+
+.hotline {display:flex; flex-wrap:wrap; align-items:center; gap:.4rem 1rem}
+.hotline button.text-link {background:transparent;border:0;cursor:pointer;font:inherit;text-decoration:underline}
+.call-verification {max-width:min(26rem,90vw);padding:1.5rem;border:1px solid #94a3b8;border-radius:12px;color:#192e3f}
+.call-verification::backdrop {background:rgb(15 30 42 / 45%)}
+.phone-code {display:block;font-size:2rem;letter-spacing:.12em}

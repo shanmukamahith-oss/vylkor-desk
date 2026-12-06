@@ -1,3 +1,5 @@
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 import os
 import re
 from html import escape
@@ -6,11 +8,16 @@ from typing import Annotated
 
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
-from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.middleware.base import RequestResponseEndpoint
 
+from starlette.routing import Route
+
+from .devices import device_bearer_request, device_router
+from .phone import phone_router
+from .phone_mcp import phone_mcp
 from .service import Desk, DeskError
 from .storage import Doc, Store, configured_store
 from .connectivity import ConnectorStatus, reserve_customer_call
@@ -38,7 +45,14 @@ class Message(Body):
 
 def create_app(store: Store | None = None) -> FastAPI:
     desk = Desk(store if store is not None else configured_store())
-    api = FastAPI(title="Vylkor Desk", version="2.0.0")
+    mcp_server, mcp_endpoint = phone_mcp(desk)
+    @asynccontextmanager
+    async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        async with mcp_server.session_manager.run():
+            yield
+    api = FastAPI(title="Vylkor Desk", version="2.1.0", lifespan=lifespan)
+    for path in ("/mcp", "/mcp/"):
+        api.router.routes.append(Route(path, endpoint=mcp_endpoint))
     api.state.desk = desk
     connector_status = ConnectorStatus(desk.store)
 
@@ -52,7 +66,7 @@ def create_app(store: Store | None = None) -> FastAPI:
 
     @api.middleware("http")
     async def privacy_headers(request: Request, call_next: RequestResponseEndpoint) -> Response:
-        if request.method not in {"GET", "HEAD", "OPTIONS"} and request.url.path.startswith("/api/"):
+        if request.method not in {"GET", "HEAD", "OPTIONS"} and request.url.path.startswith("/api/") and not device_bearer_request(request):
             try:
                 verify_csrf(request)
             except HTTPException as exc:
@@ -62,7 +76,7 @@ def create_app(store: Store | None = None) -> FastAPI:
         res.headers["X-Content-Type-Options"] = "nosniff"
         res.headers["Cross-Origin-Opener-Policy"] = "same-origin-allow-popups"
         res.headers["Permissions-Policy"] = 'microphone=(self), geolocation=(self), camera=(), identity-credentials-get=(self "https://accounts.google.com")'
-        if request.url.path.startswith("/api/"):
+        if request.url.path.startswith("/api/") or request.url.path.rstrip("/") == "/mcp":
             res.headers["Cache-Control"] = "no-store"
         return res
 
@@ -149,11 +163,16 @@ def create_app(store: Store | None = None) -> FastAPI:
                 f"<h1>Visit confirmation</h1><p>{escape(reference)}</p><p>{info}</p><a href='/'>Open Vylkor Desk</a></main></html>")
         return HTMLResponse(page, headers={"Cache-Control": "no-store", "X-Robots-Tag": "noindex"})
 
+    api.include_router(phone_router(desk))
+    api.include_router(device_router(desk.store))
     api.include_router(auth_router(desk.store))
     api.include_router(supervisor_router(desk))
     api.include_router(make_voice_router(desk))
     dist = ROOT / "frontend" / "dist"
     if dist.is_dir():
+        @api.get("/device-node", include_in_schema=False)
+        async def device_node_page() -> FileResponse:
+            return FileResponse(dist / "index.html")
         api.mount("/", StaticFiles(directory=dist, html=True), name="console")
     else:
         @api.get("/", include_in_schema=False)

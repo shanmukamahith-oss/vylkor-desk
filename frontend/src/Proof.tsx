@@ -7,9 +7,14 @@ export function safeProofUrl(value: unknown) {
   try {
     const u = new URL(value);
     if (u.protocol !== "https:" || u.username || u.password) return null;
+    const zendeskTicket =
+      u.port === "" &&
+      /^[a-z0-9-]+\.zendesk\.com$/.test(u.hostname) &&
+      /^\/(agent\/tickets|hc\/requests)\/[1-9]\d*$/.test(u.pathname) &&
+      !u.search && !u.hash;
     const trusted = ["google.com", "googleapis.com"];
     if (
-      u.origin !== location.origin &&
+      !zendeskTicket && u.origin !== location.origin &&
       !trusted.some(
         (host) => u.hostname === host || u.hostname.endsWith("." + host),
       )

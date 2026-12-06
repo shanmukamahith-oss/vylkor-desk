@@ -1,0 +1,149 @@
+"""Authenticated Google CX service tools over the official MCP Streamable HTTP transport."""
+
+from __future__ import annotations
+
+import hmac
+import os
+from collections.abc import Awaitable, Callable
+from typing import Any, Literal
+from urllib.parse import urlsplit
+
+from mcp.server.fastmcp import FastMCP
+from mcp.server.transport_security import TransportSecuritySettings
+from starlette.requests import Request
+from starlette.responses import JSONResponse
+from starlette.types import ASGIApp, Receive, Scope, Send
+
+from .phone import PhoneCall
+from .service import Desk, DeskError
+from .storage import Doc
+
+
+class PhoneEndpoint:
+    def __init__(self, app: ASGIApp):
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        req = Request(scope)
+        expected = os.getenv("VYLKOR_MCP_TOKEN", "")
+        given = req.headers.get("x-vylkor-mcp-key", "")
+        if not given and req.headers.get("authorization", "").startswith("Bearer "):
+            given = req.headers["authorization"][7:]
+        if len(expected) < 32 or not hmac.compare_digest(given.encode(), expected.encode()):
+            res = JSONResponse(
+                {"error": "MCP service authentication required."},
+                status_code=401,
+                headers={"WWW-Authenticate": "Bearer", "Cache-Control": "no-store"},
+            )
+            await res(scope, receive, send)
+            return
+        await self.app({**scope, "path": "/mcp", "raw_path": b"/mcp"}, receive, send)
+
+
+def phone_mcp(desk: Desk) -> tuple[FastMCP[Any], PhoneEndpoint]:
+    base = os.getenv("PUBLIC_BASE_URL", "")
+    domain = urlsplit(base).netloc
+    hosts = [domain] if domain else ["localhost", "localhost:*", "127.0.0.1", "127.0.0.1:*", "testserver"]
+    server = FastMCP(
+        "Vylkor Desk telephone service",
+        stateless_http=True,
+        json_response=True,
+        transport_security=TransportSecuritySettings(
+            enable_dns_rebinding_protection=True,
+            allowed_hosts=hosts,
+            allowed_origins=[base] if base else ["http://testserver", "http://localhost:*"],
+        ),
+        max_request_body_size=32768,
+    )
+
+    async def run(tool: str, fn: Callable[[PhoneCall], Awaitable[Doc]]) -> Doc:
+        request = server.get_context().request_context.request
+        if not isinstance(request, Request):
+            raise ValueError("Telephone request context unavailable.")
+        call = PhoneCall(
+            desk,
+            request.headers.get("x-vylkor-call", ""),
+            request.headers.get("x-vylkor-ani", ""),
+            request.headers.get("x-vylkor-turn", ""),
+        )
+        try:
+            result = await fn(call)
+        except DeskError:
+            if tool not in {"end_phone_call", "get_phone_handoff"}:
+                await call.activity(tool, "declined", {})
+            raise
+        if "verified" in result:
+            status = "verified" if result["verified"] else "verification required"
+        else:
+            status = str(
+                result.get("status")
+                or result.get("routing")
+                or ("verified" if result.get("success") else "unconfirmed")
+            )
+        if tool != "get_phone_handoff" and status != "no_call":
+            await call.activity(tool, status, result)
+        return result
+
+    @server.tool()
+    async def record_call_turn(utterance: str, previous_agent_reply: str = "") -> Doc:
+        """Apply refund, safety and anger policy to the current real caller transcript. Return the actual handoff state and supervisor message."""
+        return await run(
+            "record_call_turn", lambda c: c.caller_turn(utterance[:1800], previous_agent_reply[:800])
+        )
+
+    @server.tool()
+    async def lookup_caller_profile(verification_code: str = "") -> Doc:
+        """Recognize the inbound telephone number. Pair a private customer account using its current portal verification code."""
+        return await run("lookup_caller_profile", lambda c: c.lookup(verification_code))
+
+    @server.tool()
+    async def get_ticket_status(ticket_id: str = "") -> Doc:
+        """Read the verified caller's ticket, booking or escalation. Omit the ID for the latest service case."""
+        return await run(
+            "get_ticket_status",
+            lambda c: c.action("get_ticket_status", {"ticket_id": ticket_id} if ticket_id else {}),
+        )
+
+    @server.tool()
+    async def diagnose_or_reset_appliance(
+        appliance: str, operation: Literal["diagnose", "soft_reset"] = "diagnose"
+    ) -> Doc:
+        """Read the verified caller's linked device or submit its requested, acknowledged soft reset."""
+        return await run(
+            "diagnose_or_reset_appliance",
+            lambda c: c.action(
+                "diagnose_or_reset_appliance", {"appliance": appliance, "operation": operation}
+            ),
+        )
+
+    @server.tool()
+    async def book_technician_visit(appliance: str, slot: str, issue: str, confirm: bool = False) -> Doc:
+        """Prepare a specialist visit with the saved profile and a timezone-qualified ISO date. Confirm only after a subsequent affirmative caller turn."""
+        return await run(
+            "book_technician_visit",
+            lambda c: c.action(
+                "book_service_visit" if confirm else "prepare_service_visit",
+                {"appliance": appliance, "slot": slot, "issue": issue},
+            ),
+        )
+
+    @server.tool()
+    async def escalate_to_supervisor(
+        reason: Literal["HIGH_VALUE_REFUND", "SAFETY_HAZARD", "CUSTOMER_ANGER", "MANUAL_REQUEST"]
+    ) -> Doc:
+        """Route the call to the actual supervisor. Keep the line open and wait for the verified queue/notification receipt."""
+        return await run(
+            "escalate_to_supervisor", lambda c: c.action("escalate_to_supervisor", {"reason": reason})
+        )
+
+    @server.tool()
+    async def get_phone_handoff() -> Doc:
+        """Read the existing handoff and the latest real supervisor message while this caller waits."""
+        return await run("get_phone_handoff", lambda c: c.handoff())
+
+    @server.tool()
+    async def end_phone_call() -> Doc:
+        """Record a platform-confirmed telephone disconnect. Never use for a caller on supervisor standby."""
+        return await run("end_phone_call", lambda c: c.end())
+
+    return server, PhoneEndpoint(server.streamable_http_app())

@@ -31,7 +31,7 @@ def counters(doc: Doc) -> dict[str, int]:
 
 
 def daily_key(doc: Doc) -> str:
-    scope = "customer" if doc.get("customerUid") else doc["mode"]
+    scope = "customer" if doc.get("customerUid") or doc.get("sourceChannel") == "google-cx" else doc["mode"]
     return f'{scope}-{doc["createdAt"][:10]}'
 
 
@@ -75,6 +75,8 @@ def provider_updates(old: Doc, new: Doc) -> dict[str, Doc]:
             keys = ("docs", "drive")
         elif name in {"check_appliance_sensors", "soft_reset_appliance"}:
             keys = ("home", "firestore") if source == "firestore-device-state" else ("home",)
+        elif name == "diagnose_or_reset_appliance" and source in {"LIVE CONNECTED TELEMETRY NODE", "LIVE GOOGLE SDM"}:
+            keys = ("telemetry",)
         elif name in {"create_ticket", "update_ticket"}:
             keys = ("ticketing", "firestore")
         if result.get("externalId"):
@@ -96,12 +98,13 @@ def customer_history(uid: str, rows: list[tuple[str, Doc]], reference: str | Non
     for collection, row in rows:
         if not uid or row.get("customerUid") != uid:
             continue
-        if reference and reference.upper() not in {row.get("ticketId"), row.get("reference")}:
+        zendesk_id = "ZD-" + str(row["zendeskTicketId"]) if row.get("zendeskTicketId") else None
+        if reference and reference.upper().removeprefix("#") not in {row.get("ticketId"), row.get("reference"), zendesk_id}:
             continue
         history.append({
             "kind": {"tickets":"ticket", "bookings":"booking", "escalations":"escalation"}[collection],
             **({"callerConnected": row["callerConnected"]} if collection == "escalations" and "callerConnected" in row else {}),
-            **{k:row[k] for k in ("ticketId","reference","slot","appliance","assignedSpecialist") if row.get(k)},
+            **{k:row[k] for k in ("ticketId","reference","slot","appliance","assignedSpecialist","zendeskTicketId","zendeskTenant","zendeskExternalId") if row.get(k)},
             "status":row.get("status") or row.get("state", "open"),
             "queue":row.get("queue") or row.get("route") or "",
             "latestUpdate":row.get("latestUpdate") or row.get("issue") or row.get("confirmation", ""),
@@ -287,7 +290,7 @@ class FirestoreStore:
 
 
     async def resource(self, collection: str, key: str, change: Change) -> Doc:
-        if collection not in {"tickets", "bookings", "vylkor_dispatch_slots"}:
+        if collection not in {"tickets", "bookings", "vylkor_dispatch_slots", "appliances", "vylkor_phone_activity", "vylkor_phone_codes"}:
             raise ValueError("Unknown resource collection.")
         ref = self.client.collection(collection).document(key)
         def commit(transaction: Any) -> None:

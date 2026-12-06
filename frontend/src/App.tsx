@@ -3,6 +3,7 @@ import {
   AudioLines,
   ChevronRight,
   CircleAlert,
+  Cpu,
   Headphones,
   LogOut,
   Menu,
@@ -12,23 +13,27 @@ import {
 } from "lucide-react";
 import { Brand, Footer, Welcome } from "./Identity";
 import { ProfileForm, profileComplete } from "./Profile";
+import Hotline from "./Hotline";
 import History from "./History";
+import DeviceNode from "./DeviceNode";
 import { VoicePanel } from "./VoicePanel";
 import type { VoicePanelControls } from "./VoicePanel";
 import Supervisor from "./Supervisor";
 import { errorMessage, readAccount, request } from "./session";
 import type { Account } from "./session";
 
-type Page = "desk" | "tickets" | "profile" | "inbox";
+type Page = "desk" | "tickets" | "profile" | "inbox" | "device-node";
 const links = [
   { key: "desk", title: "Service desk", Icon: AudioLines },
   { key: "tickets", title: "My tickets & bookings", Icon: Ticket },
   { key: "profile", title: "My profile", Icon: UserRound },
   { key: "inbox", title: "Supervisor inbox", Icon: Headphones },
+  { key: "device-node", title: "Connected device node", Icon: Cpu },
 ] as const;
 function selectedPage(): Page {
   const hash = location.hash.slice(1);
   if (links.some((link) => link.key === hash)) return hash as Page;
+  if (location.pathname.replace(/\/$/, "") === "/device-node") return "device-node";
   const p = new URLSearchParams(location.search);
   return p.has("escalation") || p.get("view") === "inbox" ? "inbox" : "desk";
 }
@@ -52,7 +57,7 @@ function Portal({
   const page =
     requested === "inbox" && supervisor
       ? "inbox"
-      : !complete
+      : !complete && requested !== "device-node"
         ? "profile"
         : requested === "inbox"
           ? "desk"
@@ -106,6 +111,7 @@ function Portal({
       <header className="portal-header">
         <Brand />
         <div className="portal-head-actions">
+          <Hotline canVerify={complete} />
           <span className="user-name">{user.name || user.email}</span>
           <button
             className="icon-btn"
@@ -134,7 +140,12 @@ function Portal({
           <nav aria-label="Account navigation">
             {links
               .filter((l) => l.key !== "inbox" || supervisor)
-              .map(({ key, title, Icon }) => (
+              .map(({ key, title, Icon }) => key === "device-node" ? (
+                <a key={key} className="node-nav-link" href="/device-node" target={page === key ? "_self" : "_blank"}
+                  rel="noopener noreferrer" aria-current={page === key ? "page" : undefined}>
+                  <Icon size={18} />{title}
+                </a>
+              ) : (
                 <button
                   key={key}
                   onClick={() => go(key)}
@@ -168,6 +179,7 @@ function Portal({
               <VoicePanel
                 ref={callPanel}
                 uid={user.uid}
+                supervisor={supervisor}
                 profile={account.profile}
                 onProfile={() => go("profile")}
               />
@@ -184,6 +196,7 @@ function Portal({
               }}
             />
           )}
+          {page === "device-node" && <DeviceNode />}
           {page === "tickets" && (
             <History
               onService={() => go("desk")}

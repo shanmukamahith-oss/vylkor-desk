@@ -11,11 +11,13 @@ from fastapi import HTTPException
 from google.cloud import firestore
 
 from vylkor_mcp.http import Gateway
+from vylkor_mcp.common import ToolError
+from vylkor_mcp.zendesk import Zendesk, enabled as zendesk_enabled
 from .storage import Doc, FirestoreStore, Store, now
 
 LABELS = {"calendar": "Calendar", "sheets": "Sheets", "gmail": "Gmail", "drive": "Drive",
           "docs": "Docs", "slides": "Slides", "firestore": "Firestore",
-          "ticketing": "Ticketing"}
+          "ticketing": "Ticketing", "zendesk": "Zendesk", "telemetry": "Connected appliance telemetry"}
 WORKSPACE_SECRETS = ("GOOGLE_WORKSPACE_CLIENT_ID", "GOOGLE_WORKSPACE_CLIENT_SECRET", "GOOGLE_WORKSPACE_REFRESH_TOKEN")
 
 
@@ -24,7 +26,7 @@ async def reserve_customer_call(store: Store) -> None:
         if os.getenv("K_SERVICE"):
             raise HTTPException(503, "Customer call storage is temporarily unavailable.")
         return
-    limit = max(0, min(100, int(os.getenv("VYLKOR_CALLS_PER_DAY", "24"))))
+    limit = max(0, min(24, int(os.getenv("VYLKOR_CALLS_PER_DAY", "24"))))
     day = datetime.now(UTC).date().isoformat()
     ref = store.client.collection("vylkor_customer_usage").document(day)
     def reserve(transaction: Any) -> None:
@@ -67,6 +69,11 @@ class ConnectorStatus:
             except Exception:
                 set_status("firestore", "unavailable", "Firestore readback failed.")
         if live and rows["firestore"]["status"] == "verified":
+            device = proofs.get("telemetry") or {}
+            if device.get("sourceMode") in {"LIVE CONNECTED TELEMETRY NODE", "LIVE GOOGLE SDM"}:
+                set_status("telemetry", "verified", "Last verified reading from " + device["sourceMode"] + ".", device["timestamp"])
+            else:
+                set_status("telemetry", "configured", "Owners can connect a telemetry publisher at /device-node.")
             proof = proofs.get("ticketing")
             set_status("ticketing", "verified" if proof else "configured", "Firestore service tickets", proof.get("timestamp", "") if proof else "")
         links: dict[str, str] = {}
@@ -109,4 +116,11 @@ class ConnectorStatus:
                     set_status("gmail", "verified" if proof else "configured",
                                "Gmail accepted a live message." if proof else "Awaiting first Gmail send receipt.",
                                proof.get("timestamp", "") if proof else "")
+        if live and zendesk_enabled():
+            try:
+                async with httpx.AsyncClient(timeout=5) as client:
+                    await Zendesk(client).verify_connection()
+                set_status("zendesk", "verified", "Authenticated Zendesk agent and ticket access verified.", now())
+            except ToolError as exc:
+                set_status("zendesk", "unavailable", str(exc))
         return {"connectors": list(rows.values()), "proofLinks": links}

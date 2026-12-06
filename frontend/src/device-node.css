@@ -1,0 +1,28 @@
+.node-space { max-width: 900px; margin-inline: auto; color: var(--ink); }
+.node-title,.node-card-head,.node-card h2,.node-buttons { display:flex; align-items:center; gap:.65rem; }
+.node-title h1 { margin:0; font-size:clamp(1.65rem,4vw,2.5rem); line-height:1.1; }
+.node-space p { color:var(--muted); max-width:72ch; line-height:1.55; }
+.node-settings,.node-readings {display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,170px),1fr));gap:1rem;}
+.node-settings {margin:1.3rem 0;}
+.node-settings label,.node-endpoint label {display:grid;gap:.4rem;font-size:.85rem;font-weight:650;}
+.node-settings select,.node-endpoint input {background:white;border:1px solid var(--border);border-radius:.55rem;padding:.6rem;color:var(--ink);min-width:0;}
+.node-card {padding:clamp(.9rem,3vw,1.45rem);background:white;border:1px solid var(--border);border-radius:1rem;margin:.85rem 0;}
+.node-card-head {justify-content:space-between;}
+.node-card h2 {margin:0;font-size:1.05rem;}
+.node-status {border:1px solid var(--border);border-radius:1rem;padding:.18rem .65rem;font-size:.8rem;}
+.node-status.online {background:#e0f2d9;color:#204335;}
+.node-source {font-weight:700;font-size:.75rem;line-height:1.65;margin:1rem 0;}
+.node-source span {font-weight:500;}
+.node-buttons {flex-wrap:wrap;}
+.node-buttons button,.node-endpoint button {min-height:40px;display:inline-flex;align-items:center;gap:.4rem;border:1px solid var(--border);border-radius:.55rem;background:white;padding:.5rem .8rem;color:var(--ink);}
+.node-buttons .primary-btn,.node-endpoint button {background:var(--green);color:white;}
+.node-buttons button:disabled {opacity:.5;cursor:default;}
+.node-readings {margin-bottom:0;}
+.node-readings dt {color:var(--muted);font-size:.8rem;}.node-readings dd {margin:.3rem 0;font-weight:700;}.node-readings .absent {font-weight:450;color:var(--muted);}
+.node-notice,.node-endpoint {background:var(--pale);padding:.8rem;border-radius:.5rem;}
+.node-card .error-text {color:#973a29;}
+.node-endpoint {margin-top:1rem;display:grid;gap:.65rem;}
+.node-endpoint code,.node-receipt code {overflow-wrap:anywhere;}
+
+.side-nav .node-nav-link {display:flex;align-items:center;gap:.65rem;padding:.7rem .85rem;border-radius:.5rem;color:var(--ink);font-size:.85rem;font-weight:650;text-decoration:none;}
+.side-nav .node-nav-link:hover,.side-nav .node-nav-link[aria-current=page] {background:var(--pale);}

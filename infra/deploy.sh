@@ -11,7 +11,7 @@ service=vylkor-desk
 repo=vylkor-desk
 runtime="vylkor-runtime@${project}.iam.gserviceaccount.com"
 builder="vylkor-builder@${project}.iam.gserviceaccount.com"
-apis=(run.googleapis.com cloudbuild.googleapis.com artifactregistry.googleapis.com firestore.googleapis.com aiplatform.googleapis.com secretmanager.googleapis.com calendar-json.googleapis.com gmail.googleapis.com sheets.googleapis.com drive.googleapis.com docs.googleapis.com slides.googleapis.com bigquery.googleapis.com)
+apis=(ces.googleapis.com dialogflow.googleapis.com run.googleapis.com cloudbuild.googleapis.com artifactregistry.googleapis.com firestore.googleapis.com aiplatform.googleapis.com secretmanager.googleapis.com calendar-json.googleapis.com gmail.googleapis.com sheets.googleapis.com drive.googleapis.com docs.googleapis.com slides.googleapis.com bigquery.googleapis.com)
 cloud() { gcloud --quiet --account="$account" --project="$project" "$@"; }
 number="$(cloud projects describe "$project" --format='value(projectNumber)')"
 bucket="gs://vylkor-build-${number}-${region}${VYLKOR_STAGE_SUFFIX:-}"
@@ -123,9 +123,14 @@ if [[ "$1" = build ]]; then
   echo "Ready image: $image"
   exit 0
 fi
+if [[ -z "${VYLKOR_US_HOTLINE:-}" ]] && grep -Fxq "$service" <<< "$services"; then
+  VYLKOR_US_HOTLINE="$(cloud run services describe "$service" --region="$region" --format=json | python3 -c 'import json,sys; e=json.load(sys.stdin)["spec"]["template"]["spec"]["containers"][0].get("env",[]); print(next((v.get("value","") for v in e if v["name"]=="VYLKOR_US_HOTLINE"),""))')"
+  export VYLKOR_US_HOTLINE
+fi
 python3 - "$tmpdir/env.json" "$project" "$region" "$number" "$account" <<'PYENV'
 import json
 import os
+import re
 from pathlib import Path
 import sys
 env = json.loads(Path(".local/workspace-resources.json").read_text())["env"]
@@ -136,9 +141,13 @@ if set(env) != allowed or not all(isinstance(v,str) and v for v in env.values())
     raise SystemExit("Incomplete or unexpected workspace resource manifest.")
 env.update({"VYLKOR_STORAGE":"firestore","VYLKOR_SUPERVISOR_ACCOUNT":sys.argv[5],"GOOGLE_CLOUD_PROJECT":sys.argv[2],"GOOGLE_CLOUD_LOCATION":sys.argv[3],
             "GOOGLE_GENAI_USE_VERTEXAI":"true","VYLKOR_CONNECTORS":"live",
-            "VYLKOR_CALLS_PER_DAY":os.getenv("VYLKOR_CALLS_PER_DAY","24"),
+            "VYLKOR_CALLS_PER_DAY":"24",
             "PUBLIC_BASE_URL":f"https://vylkor-desk-{sys.argv[4]}.{sys.argv[3]}.run.app",
             "GEMINI_LIVE_MODEL":os.getenv("GEMINI_LIVE_MODEL") or "gemini-3.8-live"})
+if hotline := os.environ.get("VYLKOR_US_HOTLINE"):
+    if not re.fullmatch(r"\+1[2-9][0-9]{9}", hotline):
+        raise SystemExit("A US hotline must be a claimed Google PSTN number in E.164 format.")
+    env["VYLKOR_US_HOTLINE"] = hotline
 Path(sys.argv[1]).write_text(json.dumps(env))
 PYENV
 bindings=""
@@ -155,7 +164,29 @@ bind_secret GOOGLE_DISPATCH_TO "${VYLKOR_DISPATCH_SECRET_SUFFIX:-supervisor-emai
 bind_secret GOOGLE_WORKSPACE_CLIENT_ID workspace-client-id
 bind_secret GOOGLE_WORKSPACE_CLIENT_SECRET workspace-client-secret
 bind_secret GOOGLE_WORKSPACE_REFRESH_TOKEN workspace-refresh-token
+bind_secret VYLKOR_MCP_TOKEN cx-mcp-token
+remove_bindings="VYLKOR_OPERATOR_SECRET,GOOGLE_RECEIPT_TO"
+secret_names="$(cloud secrets list --format='value(name.basename())')"
+optional_group() {
+  local group_bindings="" key version enabled=true
+  for key in "$@"; do
+    if ! grep -Fxq "$key" <<< "$secret_names"; then enabled=false; break; fi
+    version="$(cloud secrets versions list "$key" --filter=state:ENABLED --sort-by='~createTime' --limit=1 --format='value(name.basename())')"
+    if ! [[ "$version" =~ ^[0-9]+$ ]]; then enabled=false; break; fi
+    group_bindings="${group_bindings:+$group_bindings,}$key=$key:$version"
+  done
+  if [[ "$enabled" == true ]]; then
+    for key in "$@"; do
+      cloud secrets add-iam-policy-binding "$key" --member="serviceAccount:$runtime" --role=roles/secretmanager.secretAccessor --format=none
+    done
+    bindings="$bindings,$group_bindings"
+  else
+    for key in "$@"; do remove_bindings="$remove_bindings,$key"; done
+  fi
+}
+optional_group ZENDESK_SUBDOMAIN ZENDESK_EMAIL ZENDESK_API_TOKEN
+optional_group SDM_PROJECT_ID SDM_CLIENT_ID SDM_CLIENT_SECRET SDM_REFRESH_TOKEN SDM_DEVICE_MAP
 cloud run deploy "$service" --image="$image" --region="$region" --service-account="$runtime" \
   --allow-unauthenticated --min=0 --max=2 --min-instances=0 --max-instances=2 --cpu=1 --memory=512Mi \
-  --concurrency=40 --timeout=300 --cpu-throttling --no-cpu-boost --env-vars-file="$tmpdir/env.json" --remove-secrets=VYLKOR_OPERATOR_SECRET,GOOGLE_RECEIPT_TO --update-secrets="$bindings" --labels=app=vylkor-desk
+  --concurrency=40 --timeout=300 --cpu-throttling --no-cpu-boost --env-vars-file="$tmpdir/env.json" --remove-secrets="$remove_bindings" --update-secrets="$bindings" --labels=app=vylkor-desk
 cloud run services describe "$service" --region="$region" --format='value(status.url)'

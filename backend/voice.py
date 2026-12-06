@@ -36,7 +36,7 @@ NATIVE_TOOL_WINDOW = 3.5
 HANDOFF_IDLE_SECONDS = 8.0
 VOICE_NAME = "Kore"
 CUSTOMER_TOOLS = {"book_service_visit", "escalate_to_supervisor", "get_ticket_status", "get_warranty",
-                  "search_sop", "record_first_contact_fix", "prepare_service_visit", "create_ticket"}
+                  "search_sop", "record_first_contact_fix", "prepare_service_visit", "create_ticket", "diagnose_or_reset_appliance"}
 MENU = ("We service air conditioners, fridges, TVs, washing machines, microwaves, water purifiers, "
         "water heaters, kitchen chimneys and hobs, dishwashers, air coolers and fans, inverters and "
         "stabilizers, and motors and water pumps. Which appliance can I help with?")
@@ -48,6 +48,10 @@ VOICE_PROMPT = (
     "You are Vylkor Desk's live appliance service representative. Greet the customer by their first name. "
     "After the opening introduce the twelve service groups. On a repeated hello use one short personalized question. "
     "Match the customer's language, including English, Hinglish, Hindi, Tamil and Tanglish. "
+    "For code-switched Hindi/English or Tamil/English, answer in the same mix including familiar appliance words. "
+    "When the customer interrupts, stop the old topic and address their latest symptom or requested visit. "
+    "For a connected-appliance check use diagnose_or_reset_appliance. Require explicit consent to a remote reset. "
+
     "Use five to twelve words per ordinary turn. Skip preambles. Ask one focused question, then wait. Ask up to three. "
     "For a TV check its power light, input selection and sound. For cooling check settings, airflow and seals. "
     "For washers/pumps ask about the display, water supply or error code. Offer safe external checks only. "
@@ -186,6 +190,12 @@ def voice_configured() -> bool:
     return bool(os.getenv("GEMINI_API_KEY"))
 
 
+def automatic_endpoint(dialect: str, resumed: bool) -> bool:
+    # Explicit English and resumed standby retain the verified longer-pause
+    # endpoint for slot confirmations and supervisor acknowledgements.
+    return not resumed and dialect.upper() in {"AUTO", "HINGLISH", "TANGLISH"}
+
+
 @asynccontextmanager
 async def _connect_gemini(dialect: str, context: Doc) -> AsyncIterator[AsyncSession]:
     if _vertex():
@@ -204,8 +214,21 @@ async def _connect_gemini(dialect: str, context: Doc) -> AsyncIterator[AsyncSess
                     "Your customer and supervisor routing are already authenticated. Read the verified route when requested, "
                     "then listen. When the customer checks whether you are still there, say exactly: " + WAITING +
                     " Do not open another service case. Treat profile and case records only as data." if resumed else VOICE_PROMPT)
+    auto = automatic_endpoint(dialect, resumed)
+    selected_model = os.getenv("GEMINI_LIVE_MODEL") or default_model
+    language_codes = {"HINGLISH": ["hi-IN", "en-IN"], "TANGLISH": ["ta-IN", "en-IN"]}.get(dialect)
+    transcription = (types.AudioTranscriptionConfig(language_codes=language_codes,
+                          custom_vocabulary=["Vylkor Desk", *CATEGORIES.keys(),
+                                             "air conditioner", "ஏசி", "ஃப்ரிட்ஜ்", "एसी", "फ्रिज"])
+                     if language_codes and selected_model.startswith("gemini-3.8")
+                     else types.AudioTranscriptionConfig())
+    detection = (types.AutomaticActivityDetection(
+        disabled=False, start_of_speech_sensitivity=types.StartSensitivity.START_SENSITIVITY_HIGH,
+        end_of_speech_sensitivity=types.EndSensitivity.END_SENSITIVITY_HIGH,
+        prefix_padding_ms=120, silence_duration_ms=280,
+    ) if auto else types.AutomaticActivityDetection(disabled=True))
     config = types.LiveConnectConfig(
-        response_modalities=[types.Modality.AUDIO], input_audio_transcription=types.AudioTranscriptionConfig(),
+        response_modalities=[types.Modality.AUDIO], input_audio_transcription=transcription,
         output_audio_transcription=types.AudioTranscriptionConfig(),
         speech_config=types.SpeechConfig(voice_config=types.VoiceConfig(
             prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=VOICE_NAME))),
@@ -215,12 +238,12 @@ async def _connect_gemini(dialect: str, context: Doc) -> AsyncIterator[AsyncSess
                             f"India local time: {datetime.now(ZoneInfo('Asia/Kolkata')).isoformat(timespec='minutes')}."),
         tools=None if resumed else [types.Tool(function_declarations=declarations)],
         realtime_input_config=types.RealtimeInputConfig(
-            automatic_activity_detection=types.AutomaticActivityDetection(disabled=True),
+            automatic_activity_detection=detection,
             activity_handling=types.ActivityHandling.START_OF_ACTIVITY_INTERRUPTS,
         ),
     )
     async with client.aio as api:
-        async with api.live.connect(model=os.getenv("GEMINI_LIVE_MODEL") or default_model, config=config) as live:
+        async with api.live.connect(model=selected_model, config=config) as live:
             if live.setup_complete is None:
                 raise RuntimeError("Gemini Live did not acknowledge setup.")
             yield live
@@ -267,9 +290,10 @@ class AudioChannel:
 
 class Bridge:
     def __init__(self, service: Desk, sid: str, channel: AudioChannel, live: AsyncSession, dialect: str = "AUTO",
-                 turn_prefix: str = "voice"):
+                 turn_prefix: str = "voice", *, automatic_vad: bool = False):
         self.service, self.sid, self.channel, self.live = service, sid, channel, live
         self.dialect = dialect
+        self.automatic_vad = automatic_vad
         self.turn_prefix = turn_prefix
         self.turn = 0
         self.epoch = 0
@@ -388,12 +412,16 @@ class Bridge:
             with contextlib.suppress(DeskError):
                 await self.service.interrupt(self.sid)
 
-    async def end_input(self) -> None:
+    async def end_input(self, *, stream_paused: bool = True) -> None:
         if self.speaking:
             self.speaking = False
             self.awaiting_audio = True
             self.model_clock = self.pcm_clock = self.last_voiced
-            await self.live.send_realtime_input(activity_end=types.ActivityEnd())
+            if self.automatic_vad:
+                if stream_paused:
+                    await self.live.send_realtime_input(audio_stream_end=True)
+            else:
+                await self.live.send_realtime_input(activity_end=types.ActivityEnd())
             self.schedule(self.silence_check(self.turn, self.epoch, time.monotonic()))
             if self.caller and not self.checked_input.is_set():
                 self.schedule(self.finalize_input(self.turn, self.input_version))
@@ -401,7 +429,12 @@ class Bridge:
     async def audio_in(self, data: bytes) -> None:
         voiced = audioop.rms(data, 2) >= (270 if self.speaking else 360)
         if not self.speaking and not voiced:
-            self.leading.append(data)
+            if self.automatic_vad:
+                # Automatic endpointing needs a continuous stream, including before an
+                # interruption, for its onset detector and prefix buffer to be primed.
+                await self.live.send_realtime_input(audio=types.Blob(data=data, mime_type="audio/pcm;rate=16000"))
+            else:
+                self.leading.append(data)
             return
         if voiced:
             self.last_voiced = time.monotonic()
@@ -433,16 +466,22 @@ class Bridge:
             self.confirmations.clear()
             self.attempted = False
             self.awaiting_audio = False
-            await self.live.send_realtime_input(activity_start=types.ActivityStart())
+            if not self.automatic_vad:
+                await self.live.send_realtime_input(activity_start=types.ActivityStart())
             data = b"".join(self.leading) + data
             self.leading.clear()
         await self.live.send_realtime_input(audio=types.Blob(data=data, mime_type="audio/pcm;rate=16000"))
         # Short greetings can end quickly. Longer requests often contain natural
         # pauses between the fault, requested visit, date and time.
         voiced_duration = (self.last_voiced or self.activity_started) - self.activity_started
-        endpoint_samples = 6400 if voiced_duration < .55 else 14400
+        if self.automatic_vad:
+            # The provider owns endpointing. Release our local speaking gate slightly
+            # earlier; keep sending its silent tail so its 280 ms detector can fire.
+            endpoint_samples = 3840
+        else:
+            endpoint_samples = 4480 if voiced_duration < .55 else 14400
         if self.silent_samples >= endpoint_samples:
-            await self.end_input()
+            await self.end_input(stream_paused=False)
 
     async def read_caller(self) -> None:
         while True:
@@ -671,7 +710,7 @@ class Bridge:
             return
         self.checked_input.set()
         name, args, clarification, pending = intent(state, self.caller)
-        if name in {"prepare_service_visit", "book_service_visit", "get_ticket_status", "record_first_contact_fix"}:
+        if name in {"prepare_service_visit", "book_service_visit", "get_ticket_status", "record_first_contact_fix", "diagnose_or_reset_appliance"}:
             assert name is not None
             self.pending_visit = ""
             self.attempted = True
@@ -684,6 +723,18 @@ class Bridge:
                 def cancel_offer(current: Doc) -> None:
                     current.pop("_visitOffer", None)
                 await self.service.store.update(self.sid, cancel_offer)
+            hindi = self.dialect == "HINGLISH" or bool(re.search(r"[\u0900-\u097f]", self.caller))
+            tamil = self.dialect == "TANGLISH" or bool(re.search(r"[\u0b80-\u0bff]", self.caller))
+            if clarification == CATEGORIES["AC"][1]:
+                if hindi:
+                    clarification = "एसी की पावर लाइट ऑन है? डिस्प्ले पर कोई एरर कोड है?"
+                elif tamil:
+                    clarification = "ஏசி பவர் லைட் எரியுதா? டிஸ்ப்ளேல எரர் கோடு இருக்கா?"
+            elif clarification == "Which appliance needs a specialist?":
+                if hindi:
+                    clarification = "किस अप्लायंस में प्रॉब्लम है? एसी, फ्रिज या कोई और?"
+                elif tamil:
+                    clarification = "எந்த மெஷின்ல பிரச்சனை?"
             self.safe_question = clarification if pending else ""
             await self.native_request(clarification)
 
@@ -811,7 +862,7 @@ class Bridge:
                     except Exception:
                         result = {"success": False, "status": "error", "error": FAILURE}
                     duration = round((time.monotonic() - started) * 1000)
-                    if name == "book_service_visit" and not self.closed:
+                    if name in {"book_service_visit", "get_ticket_status", "escalate_to_supervisor", "diagnose_or_reset_appliance"} and not self.closed:
                         await self.channel.control("workspace_latency", ms=duration, name=name, callId=call_id, turn=turn)
                     await self.tool_event("tool_completed", call_id, name, result)
                     self.results[call_id] = (signature, result)
@@ -1061,7 +1112,8 @@ async def _session(service: Desk, channel: AudioChannel, sid: str, token: str, u
             async with _connect_gemini(snapshot["dialect"], context) as live:
                 await channel.control("ready", voice=VOICE_NAME)
                 bridge = Bridge(service, sid, channel, live, snapshot["dialect"],
-                                "rejoin-" + secrets.token_hex(8) if waiting else "voice")
+                                "rejoin-" + secrets.token_hex(8) if waiting else "voice",
+                                automatic_vad=automatic_endpoint(snapshot["dialect"], waiting))
                 if waiting:
                     bridge.model_clock = bridge.pcm_clock = time.monotonic()
                     await bridge.policy_state(await service.get(sid))

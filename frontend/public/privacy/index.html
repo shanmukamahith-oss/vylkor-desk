@@ -1,30 +1,68 @@
 <!doctype html>
 <html lang="en">
-<head>
-  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>Privacy and data use · Vylkor Desk</title>
-  <meta name="description" content="How Vylkor Desk handles live voice, Google Workspace service actions, session records and shared demo evidence.">
-  <link rel="icon" href="/vylkor-mark.svg" type="image/svg+xml"><link rel="stylesheet" href="/information.css">
-</head>
-<body>
-<header><a class="brand" href="/"><img src="/vylkor-mark.svg" alt="" width="32" height="32">Vylkor Desk</a><a href="/">Open console</a></header>
-<main>
-  <h1>Privacy and data use</h1>
-  <p class="date">Updated December 6, 2026</p>
-  <p>Genz Innovators operates Vylkor Desk as a public appliance-service prototype. Use fictional service details when trying the demo.</p>
-  <h2>Voice and text</h2>
-  <p>When you enable live voice and allow microphone access, your browser streams audio to the Vylkor Desk backend. Google Gemini processes speech to produce transcripts and responses. You can end microphone streaming in the console. Messages you type also become part of the session transcript.</p>
-  <h2>Google Workspace access</h2>
-  <p>The live demo uses the operator’s Google authorization. Judges can use it from a signed-out browser. Vylkor Desk reads designated Drive and Docs service guides, checks the demo calendar, books visits, appends service or escalation rows to Sheets, creates service documents, and updates an operations slide deck. Gmail sends booking receipts and supervisor notifications to destinations configured by the operator. A private supervisor notification can include the escalation reason, recent transcript excerpts, tool statuses, and a link to the access-controlled case.</p>
-  <h2>Private service records</h2>
-  <p>The hosted application stores session transcripts, tool requests and receipts, timestamps, voice latency, risk signals, and handoff state in Google Cloud Firestore. It uses these records to track service requests, share call context with supervisors, and summarize operational performance. A caller uses a session-specific access credential. Authorized supervisors can review escalated calls through the team inbox.</p>
-  <p>Your browser retains a current-call credential in tab session storage and a scoped cookie for session updates. A paired supervisor window receives access to that call. Service records can outlast the browser session. Operators manage retention and requests to remove demo records.</p>
-  <h2>Public demo evidence</h2>
-  <p>Anyone with a public proof link can view the designated demo artifacts. Shared records contain fields such as a demo reference, appliance category, appointment time, handoff status, and creation time. The public slide deck contains aggregate operations figures. Full transcripts and detailed tool receipts remain in the access-controlled service workspace.</p>
-  <p>Sandbox scenarios produce scripted conversations and simulated receipts. The console identifies these sessions separately from live service actions.</p>
-  <h2>Support and data requests</h2>
-  <p>To ask about a demo record or request its removal, open a public GitHub issue with the demo reference only. Keep transcripts, personal details, private provider links, and credentials out of the issue. <a href="https://github.com/shanmukamahith-oss/vylkor-desk/issues/new" rel="noreferrer">Open a support issue</a></p>
-</main>
-<footer><span>Genz Innovators</span><nav aria-label="Project information"><a href="/terms/">Demo use</a><a href="/">Console</a></nav></footer>
-</body>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Privacy and data use · Vylkor Desk</title>
+    <link rel="icon" href="/vylkor-mark.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="/information.css" />
+  </head>
+  <body>
+    <header>
+      <a class="brand" href="/"
+        ><img src="/vylkor-mark.svg" alt="" width="32" height="32" />Vylkor
+        Desk</a
+      ><a href="/">Service desk</a>
+    </header>
+    <main>
+      <h1>Privacy and data use</h1>
+      <p>
+        Vylkor Desk uses your account and service details to troubleshoot
+        appliances, book visits and follow up on repairs.
+      </p>
+      <h2>Your account and location</h2>
+      <p>
+        Google sign-in shares your basic identity and verified email. Vylkor
+        stores your service name, mobile phone and address in Firestore. You can
+        choose to save a precise navigation pin using your browser location
+        permission, or enter just your address. My profile lets you change these
+        details or remove the saved pin.
+      </p>
+      <h2>Calls, bookings and handoffs</h2>
+      <p>
+        When you start a voice call, audio is streamed to the Gemini Live
+        service. Call transcripts, ticket updates, provider receipts and
+        supervisor handoffs are stored in Firestore for service follow-up.
+        Authorized staff can review these records. Customer confirmation and
+        dispatch emails include the contact details and service address needed
+        for the visit. Booking and escalation mail is copied to the service
+        operator.
+      </p>
+      <h2>Service records and reporting</h2>
+      <p>
+        Access to your service history uses your signed-in account. The service
+        may publish limited operational records containing service references,
+        appliance categories, visit times and status. The weekly report displays
+        aggregate service metrics. Customer contact details and service
+        addresses belong in private service records and emails.
+      </p>
+      <h2>Browser storage</h2>
+      <p>
+        The service uses secure account cookies and stores your current call
+        reference in this tab. Sign out after using a shared device.
+      </p>
+      <h2>Privacy requests</h2>
+      <p>
+        To request a correction or removal of your information, contact the
+        service operator from your verified account.
+        <a href="mailto:shanmukamahith@gmail.com">Email privacy support</a>
+      </p>
+    </main>
+    <footer>
+      <span>Vylkor Desk</span>
+      <nav aria-label="Service information">
+        <a href="/terms/">Service information</a><a href="/">Service desk</a>
+      </nav>
+    </footer>
+  </body>
 </html>

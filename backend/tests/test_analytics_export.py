@@ -11,18 +11,6 @@ DAY = date(2026, 12, 1)
 FIELDS = ["calls", "completed", "knownOutcomes", "fixed", "latencySum", "latencyCount"]
 
 
-async def test_sandbox_export_is_deterministic_and_stays_offline(monkeypatch):
-    monkeypatch.setenv("VYLKOR_PUBSUB_TOPIC", "existing")
-    def reject(request):
-        pytest.fail("Sandbox sent a request")
-    async with httpx.AsyncClient(transport=httpx.MockTransport(reject)) as client:
-        result = await export(client, day=DAY)
-        assert result == await export(client, day=DAY)
-    assert result["event"]["source"] == "synthetic-fixture"
-    assert result["event"]["callMode"] == "sandbox"
-    assert result["publish"]["mode"] == "sandbox" and "messageId" not in result["publish"]
-
-
 async def test_existing_table_query_and_single_aggregate_publish(monkeypatch):
     for key, value in {"GOOGLE_CLOUD_PROJECT": "sample-project", "VYLKOR_BIGQUERY_TABLE": "ops.daily",
                        "VYLKOR_BIGQUERY_LOCATION": "asia-south1", "VYLKOR_PUBSUB_TOPIC": "reports"}.items():
@@ -77,6 +65,12 @@ async def test_bad_table_rejected_before_request(monkeypatch):
 async def test_pubsub_uncertain_receipt_never_retries(monkeypatch):
     monkeypatch.setenv("GOOGLE_CLOUD_PROJECT", "sample-project")
     monkeypatch.setenv("VYLKOR_PUBSUB_TOPIC", "reports")
+    from datetime import UTC, datetime
+    import backend.analytics_export as module
+    class LiveCounts:
+        async def totals(self, mode):
+            return {field: 0 for field in FIELDS}
+    monkeypatch.setattr(module, "FirestoreStore", LiveCounts)
     count = 0
     def failure(request):
         nonlocal count
@@ -84,7 +78,7 @@ async def test_pubsub_uncertain_receipt_never_retries(monkeypatch):
         raise httpx.ReadTimeout("lost acknowledgement", request=request)
     async with httpx.AsyncClient(transport=httpx.MockTransport(failure)) as client:
         with pytest.raises(ValueError, match="unknown"):
-            await export(client, publish=True, day=DAY, token="fixture")
+            await export(client, publish=True, day=datetime.now(UTC).date(), token="fixture")
     assert count == 1
 
 
@@ -94,7 +88,7 @@ async def test_firestore_message_filters_all_extra_fields(monkeypatch):
     monkeypatch.setenv("GOOGLE_CLOUD_PROJECT", "sample-project")
     class StoredTotals:
         async def totals(self, mode):
-            assert mode == "live"
+            assert mode == "customer"
             return {"calls": 8, "completed": 4, "customer": "private", "transcript": "sensitive"}
     monkeypatch.setattr(module, "FirestoreStore", StoredTotals)
     async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: pytest.fail("unexpected request"))) as client:

@@ -1,8 +1,5 @@
 """Authenticated provider adapters. Destinations come from operator configuration."""
-import base64
 from datetime import datetime, timedelta
-from email.headerregistry import Address
-from email.message import EmailMessage
 import json
 import os
 import re
@@ -11,7 +8,8 @@ from urllib.parse import quote, urlparse
 import httpx
 
 from .common import IST, ToolError, configured, fingerprint, public_ref, slides_from_metrics, slot_time
-from .http import Gateway, path_id, required_id, resource_id
+from .mail import mailbox, send_booking_mail
+from .http import Gateway, ProviderHTTPError, path_id, required_id, resource_id
 from .schema import JSON
 from .search import DOCS, DRIVE, booking_policy, search, textual_content
 
@@ -40,7 +38,8 @@ def document_links(body: JSON) -> set[str]:
 
 
 class LiveTools:
-    def __init__(self, client: httpx.AsyncClient, session: str):
+    def __init__(self, client: httpx.AsyncClient, session: str, context: JSON | None = None):
+        self.context = context or {}
         self.gateway = Gateway(client)
         self.session = session
         self.external_id = "vylkor-" + fingerprint(session, "ticket")[:24]
@@ -51,9 +50,10 @@ class LiveTools:
         if name in ("get_warranty", "search_sop"):
             return await search(self.gateway, args["appliance"], "warranty" if name == "get_warranty" else "sop",
                                 args.get("query", ""))
-        routes = {"create_ticket": self.create_ticket, "update_ticket": self.update_ticket,
-                  "book_dispatch": self.book_dispatch, "append_ledger": self.append_ledger,
-                  "send_receipt": self.send_receipt, "generate_slides": self.generate_slides,
+        if name in {"send_receipt", "send_dispatch"}:
+            return await send_booking_mail(self.gateway, self.session, args, self.context, specialist=name == "send_dispatch")
+        routes = {"publish_visit_reference":self.publish_visit_reference, "book_dispatch": self.book_dispatch, "append_ledger": self.append_ledger,
+                  "generate_slides": self.generate_slides,
                   "create_service_document": self.create_service_document}
         return await routes[name](args)
 
@@ -63,11 +63,14 @@ class LiveTools:
         if address.scheme != "https" or not address.hostname or address.username or address.query or address.fragment:
             raise ToolError("Use an operator-configured HTTPS Home bridge.")
         try:
-            device = json.loads(configured("HOME_DEVICE_MAP"))[appliance]
+            owner = self.context.get("customerUid")
+            if not owner:
+                raise ToolError("No signed-in appliance owner.")
+            device = json.loads(configured("HOME_DEVICE_MAP"))[owner][appliance]
             if not isinstance(device, str) or not device.strip():
                 raise ValueError
         except (KeyError, TypeError, ValueError) as exc:
-            raise ToolError("HOME_DEVICE_MAP requires an enrolled device ID for this appliance.") from exc
+            raise ToolError("No enrolled appliance was found for this customer.") from exc
         url = f"{base}/devices/{path_id(device)}"
         headers = {"Authorization": "Bearer " + configured("HOME_BRIDGE_TOKEN")}
         async def sensors() -> JSON:
@@ -90,61 +93,6 @@ class LiveTools:
             raise ToolError(f"Reset {op_id} submitted; device completion needs reconciliation.")
         return {"deviceId": device, "appliance": appliance, "operationId": op_id, "resetVerified": True,
                 "sensors": after["sensors"], "sourceMode": "enrolled-home-bridge"}
-
-    def zendesk(self) -> tuple[str, dict[str, str]]:
-        domain = configured("ZENDESK_SUBDOMAIN")
-        if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", domain):
-            raise ToolError("ZENDESK_SUBDOMAIN must be a valid account subdomain.")
-        if token := os.getenv("ZENDESK_OAUTH_TOKEN"):
-            auth = "Bearer " + token
-        else:
-            userpass = configured("ZENDESK_EMAIL") + "/token:" + configured("ZENDESK_API_TOKEN")
-            auth = "Basic " + base64.b64encode(userpass.encode()).decode()
-        return f"https://{domain}.zendesk.com/api/v2/tickets", {"Authorization": auth}
-
-    async def create_ticket(self, args: JSON) -> JSON:
-        base, headers = self.zendesk()
-        existing = await self.gateway.request("GET", f"{base}.json", headers=headers,
-                                              params={"external_id": self.external_id})
-        tickets = [t for t in existing.get("tickets", []) if t.get("external_id") == self.external_id]
-        if len(tickets) > 1:
-            raise ToolError("Multiple tickets have this session reference. Reconcile in Zendesk.")
-        subject = f"{args['appliance']} service request"
-        if tickets:
-            ticket = tickets[0]
-            if ticket.get("description", "").strip() != args["issue"].strip() or ticket.get("subject") != subject:
-                raise ToolError("This session already has a different support ticket.")
-        else:
-            new = await self.gateway.request("POST", f"{base}.json", headers=headers,
-                body={"ticket": {"subject": subject, "comment": {"body": args["issue"], "public": False},
-                                 "external_id": self.external_id, "tags": ["vylkor_desk"]}})
-            identity = resource_id(new.get("ticket", {}), "id")
-            data = await self.gateway.request("GET", f"{base}/{path_id(identity)}.json", headers=headers)
-            ticket = data.get("ticket", {})
-        if ticket.get("external_id") != self.external_id or ticket.get("subject") != subject:
-            raise ToolError("Zendesk ticket readback did not match this session; reconcile the write.")
-        return {"ticketId": "ZD-" + resource_id(ticket, "id"), "subject": ticket["subject"], "state": ticket.get("status"),
-                "url": f"https://{configured('ZENDESK_SUBDOMAIN')}.zendesk.com/agent/tickets/{resource_id(ticket, 'id')}",
-                "externalId": self.external_id}
-
-    async def update_ticket(self, args: JSON) -> JSON:
-        base, headers = self.zendesk()
-        identity = args["ticketId"].removeprefix("ZD-")
-        if not identity.isdecimal() or not identity.isascii():
-            raise ToolError("Use the numeric ticket ID returned by Zendesk.")
-        url = f"{base}/{identity}"
-        current = await self.gateway.request("GET", f"{url}.json", headers=headers)
-        if current.get("ticket", {}).get("external_id") != self.external_id:
-            raise ToolError("The ticket does not belong to this session.")
-        await self.gateway.request("PUT", f"{url}.json", headers=headers,
-                                   body={"ticket": {"comment": {"body": args["note"], "public": False}}})
-        comments = await self.gateway.request("GET", f"{url}/comments.json", headers=headers,
-                                              params={"sort_order": "desc"})
-        note = next((c for c in comments.get("comments", []) if c.get("public") is False
-                     and c.get("body", "").strip() == args["note"].strip()), None)
-        if not note:
-            raise ToolError("Zendesk note submitted; matching private comment readback is pending.")
-        return {"ticketId": args["ticketId"], "noteId": resource_id(note, "id"), "note": args["note"], "private": True}
 
     async def book_dispatch(self, args: JSON) -> JSON:
         target = configured("GOOGLE_CALENDAR_ID")
@@ -173,10 +121,10 @@ class LiveTools:
             "start": {"dateTime": start.isoformat(), "timeZone": "Asia/Kolkata"},
             "end": {"dateTime": end.isoformat(), "timeZone": "Asia/Kolkata"},
             "extendedProperties": {"private": {"vylkorSession": self.external_id}}}
-        technician = os.getenv("GOOGLE_DISPATCH_TO")
-        if technician:
-            payload["attendees"] = [{"email": technician}]
-        await self.gateway.workspace("POST", events, body=payload, params={"sendUpdates": "all" if technician else "none"})
+        email = (self.context.get("customerProfile") or {}).get("email")
+        if email:
+            payload.update(attendees=[{"email": str(mailbox(email))}], guestsCanInviteOthers=False, guestsCanSeeOtherGuests=False)
+        await self.gateway.workspace("POST", events, body=payload, params={"sendUpdates": "none"})
         read = await self.gateway.workspace("GET", f"{events}/{event_id}")
         if (read.get("id") != event_id or read.get("status") != "confirmed" or
                 read.get("extendedProperties", {}).get("private", {}).get("vylkorSession") != self.external_id or
@@ -185,6 +133,64 @@ class LiveTools:
             raise ToolError(f"Calendar event {event_id} was submitted but its readback did not match.")
         return {"eventId": event_id, "slot": start.isoformat(), "end": end.isoformat(), "timeZone": "Asia/Kolkata",
                 "ticketId": args["ticketId"], "htmlLink": read.get("htmlLink"), "calendar": target}
+
+    async def publish_visit_reference(self, args: JSON) -> JSON:
+        target = configured("GOOGLE_PUBLIC_CALENDAR_ID")
+        if target == configured("GOOGLE_CALENDAR_ID"):
+            raise ToolError("The public reference calendar must be separate from the operational schedule.")
+        verified: JSON = next((a["payload"]["result"] for a in self.context.get("actions", [])
+                         if a["tool"] == "book_dispatch" and a.get("success")), {})
+        if not verified.get("eventId") or any(verified.get(k) != args[k] for k in ("ticketId","slot")):
+            raise ToolError("A confirmed primary appointment is required for this reference.")
+        ref = public_ref(self.session)
+        title = f"Service visit · {ref}"
+        start = slot_time(verified["slot"])
+        end = start + timedelta(hours=1)
+        eid = "vr"+fingerprint(ref,"public-calendar")[:30]
+        collection = f"{CALENDAR}/calendars/{path_id(target)}/events"
+        endpoint = f"{collection}/{eid}"
+        feed = "https://calendar.google.com/calendar/ical/"+path_id(target)+"/public/basic.ics"
+        # The Workspace owner grant authenticates event writes. This probe is deliberately anonymous.
+        try:
+            async with self.gateway.client.stream("GET",feed,headers={"Range":"bytes=0-4095"}) as source:
+                if source.status_code not in (200,206):
+                    raise ToolError("The reference calendar is awaiting public reader access.")
+                sample = bytearray()
+                async for chunk in source.aiter_bytes(chunk_size=2048):
+                    sample.extend(chunk)
+                    if b"BEGIN:VCALENDAR" in sample or len(sample)>=4096:
+                        break
+                if b"BEGIN:VCALENDAR" not in sample:
+                    raise ToolError("Public calendar feed could not be verified.")
+        except httpx.RequestError as exc:
+            raise ToolError("Public calendar access could not be verified.") from exc
+        try:
+            read = await self.gateway.workspace("GET",endpoint)
+        except ProviderHTTPError as exc:
+            if exc.status_code != 404:
+                raise
+            payload = {"id":eid,"summary":title,"visibility":"public",
+                       "start":{"dateTime":start.isoformat(),"timeZone":"Asia/Kolkata"},
+                       "end":{"dateTime":end.isoformat(),"timeZone":"Asia/Kolkata"}}
+            try:
+                await self.gateway.workspace("POST",collection,body=payload,params={"sendUpdates":"none"})
+            except ToolError:
+                # A lost response or concurrent insertion can still mean success. Reconcile by the original ID.
+                pass
+            try:
+                read = await self.gateway.workspace("GET",endpoint)
+            except ToolError as err:
+                raise ToolError(f"Public calendar event {eid} requires readback. The primary appointment is retained.") from err
+        url = read.get("htmlLink", "")
+        parsed = urlparse(url)
+        if (read.get("id") != eid or read.get("status") != "confirmed" or read.get("summary") != title
+                or read.get("visibility") != "public" or not read.get("start",{}).get("dateTime") or not read.get("end",{}).get("dateTime")
+                or slot_time(read["start"]["dateTime"]) != start or slot_time(read["end"]["dateTime"]) != end
+                or parsed.scheme != "https" or parsed.hostname not in {"www.google.com","calendar.google.com"}
+                or any(read.get(k) for k in ("attendees","location","description","extendedProperties","attachments","conferenceData"))):
+            raise ToolError(f"Public calendar event {eid} has unexpected content. Reconcile before sharing its link.")
+        return {"eventId":eid,"reference":ref,"slot":start.isoformat(),"end":end.isoformat(),
+                "url":url,"calendarFeedUrl":feed,"proofAccess":"public"}
 
     async def append_ledger(self, args: JSON) -> JSON:
         sheet = required_id("GOOGLE_SHEET_ID")
@@ -231,36 +237,14 @@ class LiveTools:
         return {"spreadsheetId": sheet, "updatedRange": written, "rowNumber": number, "row": row,
                 "highlighted": highlight, "proofAccess": "public", "url": f"https://docs.google.com/spreadsheets/d/{sheet}/edit#gid={gid}&range={quote(address)}"}
 
-    async def send_receipt(self, args: JSON) -> JSON:
-        approved = configured("GOOGLE_RECEIPT_TO")
-        if args.get("email", approved).casefold() != approved.casefold():
-            raise ToolError("Recipient must match the configured prototype receipt address.")
-        try:
-            destination = Address(addr_spec=approved)
-            if not destination.domain or not destination.username:
-                raise ValueError
-        except (ValueError, IndexError) as exc:
-            raise ToolError("GOOGLE_RECEIPT_TO must be a single email address.") from exc
-        msg = EmailMessage()
-        msg["To"] = destination
-        msg["Subject"] = f"Your Vylkor Desk booking · {args['ticketId']}"
-        msg["Message-ID"] = f"<{fingerprint(self.session, 'receipt', args)}@vylkor.invalid>"
-        msg.set_content(f"Your technician visit for ticket {args['ticketId']} is booked for "
-                        f"{slot_time(args['slot']).strftime('%d %b %Y, %I:%M %p')} India time.")
-        response = await self.gateway.workspace("POST", "https://gmail.googleapis.com/gmail/v1/users/me/messages/send",
-            body={"raw": base64.urlsafe_b64encode(msg.as_bytes()).decode("ascii")})
-        return {"messageId": resource_id(response, "id"), "recipient": approved, "ticketId": args["ticketId"],
-                "proofAccess": "owner", "url": "https://mail.google.com/mail/u/0/#all/" + path_id(str(response.get("threadId") or resource_id(response, "id"))),
-                "slot": args["slot"], "delivery": "accepted-by-gmail"}
-
     async def create_service_document(self, args: JSON) -> JSON:
         title = "Service summary · " + public_ref(self.session)
         folder = os.getenv("GOOGLE_SERVICE_DOC_FOLDER_ID") or os.getenv("GOOGLE_DRIVE_SOP_FOLDER_ID")
         policy = None
         if folder:
-            if args.get("appliance") not in {"AC", "refrigerator", "washing machine"}:
+            if not args.get("appliance"):
                 raise ToolError("A known appliance is required to verify the service policy.")
-            policy = await booking_policy(self.gateway, args["appliance"])
+            policy = self.context.get("_bookingPolicy") or await booking_policy(self.gateway, args["appliance"])
             created = await self.gateway.workspace("POST", DRIVE, body={"name": title, "parents": [folder],
                 "mimeType": "application/vnd.google-apps.document"}, params={"fields": "id"})
             doc_id = resource_id(created, "id")
@@ -318,6 +302,11 @@ class LiveTools:
                     {"layoutPlaceholder": {"type": "BODY", "index": 0}, "objectId": body_id}]}})
             requests.extend([{"insertText": {"objectId": title_id, "text": page["title"]}},
                              {"insertText": {"objectId": body_id, "text": "\n".join(page["bullets"])}}])
+        page_ids = [f"vd_page_{i}" for i in range(len(deck["slides"]))]
+        if [p.get("objectId") for p in old.get("slides", [])][:len(page_ids)] != page_ids and old:
+            # Move managed slides in reverse order to preserve the intended sequence.
+            for page_id in reversed(page_ids):
+                requests.append({"updateSlidesPosition": {"slideObjectIds": [page_id], "insertionIndex": 0}})
         url = f"{SLIDES}/{path_id(identity)}"
         try:
             update: JSON = {"requests": requests}
@@ -326,6 +315,8 @@ class LiveTools:
             await self.gateway.workspace("POST", f"{url}:batchUpdate", body=update)
             presentation = await self.gateway.workspace("GET", url)
             pages = {p["objectId"]: p for p in presentation.get("slides", [])}
+            if list(pages)[:len(page_ids)] != page_ids:
+                raise ToolError("The report cover and quality slides were not in the expected positions.")
             for index, slide in enumerate(deck["slides"]):
                 read = "".join(textual_content(pages.get(f"vd_page_{index}", {})))
                 if not all(text in read for text in [slide["title"], *slide["bullets"]]):

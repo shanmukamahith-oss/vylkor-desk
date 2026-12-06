@@ -1,33 +1,26 @@
-"""Provider receipts and Firestore-backed prototype resources."""
+"""Provider receipts and customer-owned Firestore resources."""
 from __future__ import annotations
 
-import copy
 import os
 from urllib.parse import quote
 
 from vylkor_mcp import ToolError
 from vylkor_mcp.common import fingerprint, public_ref
-from vylkor_mcp.sandbox import SENSORS
 
 from .storage import Doc, Store, now
 
 ROUTES = {
     "SAFETY_HAZARD": ("Safety & Field Emergency Supervisor", "critical"),
-    "HIGH_VALUE_REFUND": ("Billing & Refund Approval Supervisor", "high"),
+    "HIGH_VALUE_REFUND": ("Billing & Refund Supervisor", "high"),
     "CUSTOMER_ANGER": ("Frontline Escalation Supervisor", "high"),
     "MANUAL_REQUEST": ("Frontline Escalation Supervisor", "normal"),
 }
 REASON = {"safety": "SAFETY_HAZARD", "refund": "HIGH_VALUE_REFUND", "anger": "CUSTOMER_ANGER", "manual": "MANUAL_REQUEST"}
-CHANNELS = {"gmail": "Gmail", "ledger": "Google Sheets", "zendesk": "Zendesk", "calendar": "Google Calendar"}
+CHANNELS = {"gmail": "Gmail", "ledger": "Google Sheets", "calendar": "Google Calendar"}
 
 
 def is_connected(doc: Doc) -> bool:
     return bool(doc["mode"] == "live" and os.getenv("VYLKOR_CONNECTORS") == "live")
-
-
-def zendesk_configured() -> bool:
-    return bool(os.getenv("ZENDESK_SUBDOMAIN") and (os.getenv("ZENDESK_OAUTH_TOKEN") or
-                (os.getenv("ZENDESK_EMAIL") and os.getenv("ZENDESK_API_TOKEN"))))
 
 
 def console_url(collection: str, resource_id: str) -> str | None:
@@ -57,7 +50,7 @@ def handoff_phrase(doc: Doc, record: Doc, accepted: bool | None) -> str:
     else:
         greeting = f"Your escalation reference is {ref}. Assigned to {team}. I am staying on the call."
         delivery = " Gmail accepted the supervisor alert." if accepted else " The supervisor email is unverified."
-    return ("Sandbox simulation. " if doc["mode"] == "sandbox" else "") + greeting + (delivery if accepted is not None else "")
+    return greeting + (delivery if accepted is not None else "")
 
 
 def attach_escalation(doc: Doc, reason: str | None = None, callback: bool = False) -> Doc:
@@ -69,7 +62,7 @@ def attach_escalation(doc: Doc, reason: str | None = None, callback: bool = Fals
         stamp = now()
         ref = "ESC-" + fingerprint(doc["id"], "escalation")[:12].upper()
         route, severity = ROUTES[selected]
-        record = {"id": ref, "reference": ref, "sessionId": doc["id"], "mode": doc["mode"],
+        record = {"id": ref, "reference": ref, "sessionId": doc["id"], "customerUid": doc.get("customerUid",""), "mode": doc["mode"],
                   "reason": selected, "route": route, "severity": severity, "status": "waiting",
                   "createdAt": stamp, "updatedAt": stamp, "dispatches": [],
                   "confirmation": f"Your escalation reference is {ref}. Assigned to {route}.",
@@ -121,30 +114,14 @@ def normalized(name: str, raw: Doc, mode: str, provider: str) -> Doc:
         confirmation = f"Gmail accepted message {external}."
     else:
         confirmation = f"{result['provider']} verified {name.replace('_', ' ')}. Reference {external}."
-    result["confirmation"] = ("Sandbox simulation. " if mode == "sandbox" and not confirmation.startswith("Sandbox simulation.") else "") + confirmation
+    result["confirmation"] = confirmation
     return result
 
 
-async def durable_resource(store: Store, name: str, args: Doc, sid: str) -> Doc:
-    if store.name != "firestore":
-        raise ToolError("Live device and ticket state requires Firestore.")
-    appliance = args.get("appliance", "AC")
-    if name in {"check_appliance_sensors", "soft_reset_appliance"}:
-        key = "desk-" + appliance.lower().replace(" ", "-")
-        operation = "RST-" + fingerprint(sid, "reset", {"appliance": appliance})[:16]
-        def mutate(device: Doc) -> None:
-            if not device:
-                device.update(deviceId=key, appliance=appliance, sensors=copy.deepcopy(SENSORS[appliance][0]),
-                              resetCount=0, updatedAt=now())
-            if name == "soft_reset_appliance" and device.get("lastResetOperationId") != operation:
-                device.update(sensors=copy.deepcopy(SENSORS[appliance][1]), resetCount=device["resetCount"] + 1,
-                              lastResetOperationId=operation, updatedAt=now())
-        doc = await store.resource("vylkor_devices", key, mutate)
-        if doc.get("deviceId") != key or (name == "soft_reset_appliance" and doc.get("lastResetOperationId") != operation):
-            raise ToolError(f"Device {key} could not verify this operation.")
-        return {**doc, **({"operationId": operation, "resetVerified": True} if name == "soft_reset_appliance" else {}),
-                "provider": "LIVE GCP FIRESTORE", "sourceMode": "firestore-device-state", "physicalTelemetry": False,
-                "proofAccess": "owner", "url": console_url("vylkor_devices", key)}
+async def durable_resource(store: Store, name: str, args: Doc, sid: str, customer: str) -> Doc:
+    if store.name != "firestore" or not customer:
+        raise ToolError("A signed-in customer and Firestore are required to manage a ticket.")
+    appliance = args.get("appliance", "Appliance")
     key = "VKT-" + fingerprint(sid, "case")[:14].upper()
     if args.get("ticketId", key) != key:
         raise ToolError("Ticket is outside this call.")
@@ -152,18 +129,21 @@ async def durable_resource(store: Store, name: str, args: Doc, sid: str) -> Doc:
         if not doc:
             if name != "create_ticket":
                 raise ToolError("No ticket exists for this call.")
-            doc.update(ticketId=key, sessionId=sid, reference=public_ref(sid), appliance=appliance,
-                       issue=args["issue"], state="open", createdAt=now(), notes=[])
+            doc.update(ticketId=key, sessionId=sid, customerUid=customer, reference=public_ref(sid), appliance=appliance,
+                       issue=args["issue"], state="open", createdAt=now(), updatedAt=now(), notes=[])
+        if doc.get("customerUid") != customer or doc.get("sessionId") != sid:
+            raise ToolError("Ticket ownership verification failed.")
         if name == "update_ticket":
             note_id = "N-" + fingerprint(sid, "note", {"note": args["note"]})[:12]
             if not any(n["id"] == note_id for n in doc["notes"]):
                 doc["notes"].append({"id": note_id, "text": args["note"], "time": now()})
-    doc = await store.resource("vylkor_tickets", key, ticket)
+                doc.update(updatedAt=now(), latestUpdate=args["note"])
+    doc = await store.resource("tickets", key, ticket)
     if doc.get("sessionId") != sid:
         raise ToolError("Firestore ticket readback did not match the call.")
     updated = {"noteId": doc["notes"][-1]["id"]} if name == "update_ticket" else {}
     return {"ticketId": key, "state": doc["state"], **updated, "provider": "Firestore ticketing",
-            "sourceMode": "firestore-ticket", "proofAccess": "owner", "url": console_url("vylkor_tickets", key)}
+            "sourceMode": "firestore-ticket", "proofAccess": "owner", "url": console_url("tickets", key)}
 
 
 def safe_failure(exc: BaseException, live: bool) -> str:

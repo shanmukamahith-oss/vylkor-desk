@@ -1,285 +1,479 @@
-import { useEffect, useState } from "react";
+import { useEffect, useImperativeHandle, useRef, useState } from "react";
+import type { Ref } from "react";
 import {
   AudioLines,
   ChevronDown,
-  Fingerprint,
-  Hand,
-  Headphones,
+  CircleHelp,
+  MapPin,
   Mic,
   MicOff,
-  Radio,
-  Settings2,
-  Square,
-  Waves,
+  Phone,
+  PhoneOff,
+  ShieldCheck,
+  Timer,
 } from "lucide-react";
-import type { Session } from "./session";
 import { Signal } from "./Signal";
-export type VoiceState =
-  | "connecting"
-  | "listening"
-  | "speaking"
-  | "interrupted"
-  | "standby"
-  | "closed";
-export type Listening = "continuous" | "push";
-const dialects = [
-  "AUTO",
-  "HINGLISH",
-  "TANGLISH",
-  "HINDI",
-  "TAMIL",
-  "TELUGU",
-  "KANNADA",
-  "MALAYALAM",
-  "BENGALI",
-  "MARATHI",
-  "GUJARATI",
-  "PUNJABI",
-  "ODIA",
-  "ASSAMESE",
-  "ENGLISH",
-];
-function duration(session: Session | null, now: number) {
-  if (!session || session.status === "ready") return "00:00";
-  const start = new Date(session.createdAt).getTime(),
-    end = ["active", "escalated"].includes(session.status)
-      ? now
-      : new Date(session.updatedAt).getTime();
-  const seconds = Math.max(0, Math.round((end - start) / 1000)) || 0;
-  return (
-    String(Math.floor(seconds / 60)).padStart(2, "0") +
-    ":" +
-    String(seconds % 60).padStart(2, "0")
-  );
-}
-type Props = {
-  session: Session | null;
-  dialect: string;
-  setDialect: (s: string) => void;
-  live: boolean;
-  state: VoiceState;
-  level: number;
-  busy: boolean;
-  start: () => void;
-  stop: () => void;
-  noise: boolean;
-  toggleNoise: () => void;
-  ambient: boolean;
-  toggleAmbient: () => void;
-  listening: Listening;
-  setListening: (l: Listening) => void;
-  hold: (down: boolean) => void;
-  interrupt: () => void;
-  configured: boolean;
+import { Actions, Transcript } from "./Panels";
+import { connectVoice, unlockCallAudio } from "./voice";
+import type { VoiceConnection, VoiceState } from "./voice";
+import {
+  ApiError,
+  errorMessage,
+  readEvents,
+  request,
+  sessionUrl,
+  waitingCallReference,
+} from "./session";
+import type { Access, Profile, Session } from "./session";
+
+type Created = Session & { accessToken: string };
+export type VoicePanelControls = { rejoin: (reference: string) => void };
+const states: Record<VoiceState, string> = {
+  closed: "Ready to call",
+  connecting: "Connecting…",
+  listening: "Connected · Listening",
+  speaking: "Vylkor is speaking",
+  interrupted: "Listening",
+  standby: "Waiting for supervisor",
 };
-export function VoicePanel(p: Props) {
-  const { session, live } = p;
-  const [now, setNow] = useState(Date.now);
-  const [settings, setSettings] = useState(false);
-  const [pressed, setPressed] = useState(false);
-  useEffect(() => {
-    if (!session || !["active", "escalated"].includes(session.status)) return;
-    const id = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(id);
-  }, [session]);
-  const simulated = Boolean(session?.scenario && session.status === "active");
-  const caption =
-    live && (p.state === "standby" || session?.status === "escalated")
-      ? "Waiting for supervisor · still listening"
-      : live
-        ? p.state === "speaking"
-          ? "Agent speaking"
-          : p.state === "interrupted"
-            ? "Playback interrupted"
-            : p.state === "connecting"
-              ? "Connecting microphone"
-              : "Microphone connected"
-        : simulated
-          ? "Simulated voice session"
-          : session?.status === "completed"
-            ? "Session complete"
-            : session?.status === "escalated"
-              ? "Handoff requested"
-              : session?.status === "supervisor"
-                ? "Supervisor in control"
-                : "Voice engine standby";
-  const signalLabel = live
-    ? "MIC INPUT"
-    : simulated
-      ? "SIMULATED SIGNAL"
-      : "SIGNAL PREVIEW";
-  const effectiveDialect = simulated || live ? session?.dialect : p.dialect;
-  const activeDialect = String(effectiveDialect || "AUTO").toUpperCase();
-  function setHold(value: boolean) {
-    setPressed(value);
-    p.hold(value);
+function duration(ms: number | null | undefined) {
+  if (ms == null || !Number.isFinite(ms)) return "—";
+  return ms < 1000 ? Math.round(ms) + " ms" : (ms / 1000).toFixed(2) + " s";
+}
+function terminal(status?: string) {
+  return status === "completed" || status === "resolved";
+}
+function restore(uid: string): Access | null {
+  try {
+    const data = JSON.parse(
+      sessionStorage.getItem("vylkor.call." + uid) || "null",
+    );
+    return typeof data?.id === "string" && typeof data?.token === "string"
+      ? data
+      : null;
+  } catch {
+    return null;
   }
+}
+export function VoicePanel({
+  ref,
+  uid,
+  profile,
+  onProfile,
+}: {
+  ref: Ref<VoicePanelControls>;
+  uid: string;
+  profile: Profile;
+  onProfile: () => void;
+}) {
+  const [access, setAccess] = useState<Access | null>(() => restore(uid));
+  const credentials = useRef<Access | null>(access),
+    current = useRef<Session | null>(null),
+    creating = useRef<Promise<Access> | null>(null);
+  const mounted = useRef(true),
+    generation = useRef(0);
+  const [session, setSession] = useState<Session | null>(null),
+    [voice, setVoice] = useState<VoiceState>("closed"),
+    [level, setLevel] = useState(0),
+    [muted, setMuted] = useState(false);
+  const connection = useRef<VoiceConnection | null>(null),
+    starting = useRef(false),
+    sending = useRef(false);
+  const [working, setWorking] = useState(false),
+    [error, setError] = useState(""),
+    [notice, setNotice] = useState(""),
+    [streamError, setStreamError] = useState("");
+  const [modelMs, setModelMs] = useState<number | null>(null),
+    [toolMs, setToolMs] = useState<number | null>(null),
+    [dialect, setDialect] = useState("AUTO");
+  const [help, setHelp] = useState(false);
+  const accept = (next: Session) => {
+    if (!mounted.current || credentials.current?.id !== next.id) return;
+    if (
+      current.current?.id === next.id &&
+      (next.revision ?? 0) < (current.current.revision ?? 0)
+    )
+      return;
+    current.current = next;
+    setSession(next);
+  };
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      connection.current?.stop();
+    };
+  }, []);
+  useEffect(() => {
+    if (!access) return;
+    const ctl = new AbortController();
+    let retry = 0;
+    function stop() {
+      ctl.abort();
+      window.clearTimeout(retry);
+    }
+    async function connect() {
+      if (!access) return;
+      try {
+        const state = await request<Session>(sessionUrl(access.id), {
+          token: access.token,
+          signal: ctl.signal,
+        });
+        if (ctl.signal.aborted) return;
+        setStreamError("");
+        accept(state);
+        if (terminal(state.status)) return;
+        await readEvents<Session>(
+          sessionUrl(access.id, "/events"),
+          ctl.signal,
+          (next) => {
+            if (ctl.signal.aborted) return false;
+            accept(next);
+            setStreamError("");
+            return !terminal(next.status);
+          },
+          access.token,
+        );
+        if (!ctl.signal.aborted && !terminal(current.current?.status)) {
+          setStreamError("Reconnecting conversation updates…");
+          retry = window.setTimeout(connect, 1500);
+        }
+      } catch (e) {
+        if (ctl.signal.aborted) return;
+        if (
+          typeof e === "object" &&
+          e !== null &&
+          "status" in e &&
+          [403, 404].includes(Number(e.status))
+        ) {
+          credentials.current = null;
+          current.current = null;
+          setSession(null);
+          setAccess(null);
+          try {
+            sessionStorage.removeItem("vylkor.call." + uid);
+          } catch {
+            /* Tab storage may be disabled. */
+          }
+          return;
+        }
+        setStreamError(errorMessage(e));
+        retry = window.setTimeout(connect, 4000);
+      }
+    }
+    void connect();
+    return stop;
+  }, [access, uid]);
+  async function getCall(rejoin?: string): Promise<Access> {
+    if (creating.current) return creating.current;
+    if (!rejoin && credentials.current && !current.current) {
+      const c = credentials.current;
+      try {
+        accept(await request<Session>(sessionUrl(c.id), { token: c.token }));
+      } catch (error) {
+        if (!(error instanceof ApiError && [403, 404].includes(error.status)))
+          throw error;
+      }
+    }
+    if (
+      !rejoin &&
+      credentials.current &&
+      current.current &&
+      !terminal(current.current.status)
+    )
+      return credentials.current;
+    const endpoint = rejoin
+      ? `/api/me/escalations/${encodeURIComponent(rejoin)}/rejoin`
+      : "/api/sessions";
+    creating.current = request<Created>(endpoint, {
+      data: rejoin ? {} : { dialect },
+    }).then((next) => {
+      if (!mounted.current) throw new Error("The call panel has closed.");
+      const c = { id: next.id, token: next.accessToken };
+      credentials.current = c;
+      setAccess(c);
+      accept(next);
+      try {
+        sessionStorage.setItem("vylkor.call." + uid, JSON.stringify(c));
+      } catch {
+        /* Tab storage may be disabled. */
+      }
+      setNotice("");
+      setModelMs(null);
+      setToolMs(null);
+      return c;
+    });
+    try {
+      return await creating.current;
+    } finally {
+      creating.current = null;
+    }
+  }
+  async function startCall(rejoin?: string) {
+    if (starting.current || connection.current || sending.current) {
+      if (rejoin)
+        setError("Finish the current interaction before rejoining this call.");
+      return;
+    }
+    starting.current = true;
+    const run = ++generation.current;
+    const still = () => mounted.current && generation.current === run;
+    setError("");
+    setNotice("");
+    setMuted(false);
+    setVoice("connecting");
+    let unlocked: ReturnType<typeof unlockCallAudio> | undefined;
+    try {
+      unlocked = unlockCallAudio(); // The browser gesture is still active here, before any network request.
+      await unlocked.resumed;
+      const c = await getCall(rejoin);
+      if (!still()) {
+        await unlocked.context.close();
+        return;
+      }
+      const conn = await connectVoice(
+        {
+          sessionId: c.id,
+          token: c.token,
+          dialect,
+          onState: (s) => {
+            if (still()) {
+              setVoice(s);
+              if (s === "closed") {
+                connection.current = null;
+                setMuted(false);
+                setLevel(0);
+              }
+            }
+          },
+          onLevel: (l) => {
+            if (still()) setLevel(l);
+          },
+          onModelLatency: (ms) => {
+            if (still()) setModelMs(ms);
+          },
+          onToolLatency: (ms) => {
+            if (still()) setToolMs(ms);
+          },
+          onError: (msg) => {
+            if (still()) setError(msg);
+          },
+          onNotice: (msg) => {
+            if (still()) setNotice(msg);
+          },
+          onToolEvent: (event) => {
+            if (!still()) return;
+            if (event.type === "tool_started") {
+              setNotice("Working on " + event.name.replaceAll("_", " ") + "…");
+            } else {
+              setNotice("");
+              void request<Session>(sessionUrl(c.id), { token: c.token })
+                .then(accept)
+                .catch(() => {});
+            }
+          },
+        },
+        unlocked,
+      );
+      if (!still()) {
+        conn.stop();
+        return;
+      }
+      connection.current = conn;
+    } catch (e) {
+      if (unlocked && unlocked.context.state !== "closed")
+        void unlocked.context.close().catch(() => {});
+      if (still()) {
+        setError(errorMessage(e));
+        setVoice("closed");
+      }
+    } finally {
+      starting.current = false;
+    }
+  }
+  useImperativeHandle(ref, () => ({
+    rejoin: (reference) => void startCall(reference),
+  }));
+  function stopCall() {
+    ++generation.current;
+    connection.current?.stop();
+    connection.current = null;
+    setMuted(false);
+    setVoice("closed");
+    setLevel(0);
+    setNotice("Call ended.");
+  }
+  async function send(message: string) {
+    if (sending.current || starting.current) return false;
+    sending.current = true;
+    setWorking(true);
+    setError("");
+    try {
+      const c = await getCall();
+      const next = await request<Session>(sessionUrl(c.id, "/message"), {
+        token: c.token,
+        data: { text: message },
+      });
+      accept(next);
+      return true;
+    } catch (e) {
+      if (mounted.current) setError(errorMessage(e));
+      return false;
+    } finally {
+      sending.current = false;
+      if (mounted.current) setWorking(false);
+    }
+  }
+  const live = voice !== "closed" && voice !== "connecting",
+    active = voice !== "closed";
+  const latest = session?.escalation;
+  const rejoin = waitingCallReference(latest);
   return (
-    <section className="voice-panel" aria-label="Voice session">
-      <div className="voice-heading">
-        <div className="voice-brand">
-          <span className="voice-emblem">
-            <AudioLines size={23} />
-          </span>
-          <div>
-            <div className="voice-word">VYLKOR VOICE</div>
-            <h2>Voice session</h2>
-          </div>
-        </div>
-        <span className="voice-badge">
-          <span className={"light " + (simulated || live ? "bright" : "")} />
-          {live ? "LIVE" : simulated ? "REPLAY" : "STANDBY"}
-        </span>
+    <>
+      <div className="page-intro">
+        <h1>Service desk</h1>
+        <p>Describe your appliance issue or ask about an existing repair.</p>
       </div>
-      <div className="signal-stage">
-        <div className="signal-meta">
-          <span>
-            <i /> {signalLabel}
-          </span>
-          <time>{duration(session, now)}</time>
-        </div>
-        <Signal level={p.level} live={live} simulation={simulated} />
-        <div className="ruler" aria-hidden="true" />
-      </div>
-      <div className="voice-status">
-        <div>
-          <span className="voice-status-dot" />
-          <strong>{caption}</strong>
-        </div>
-        <label className="dialect">
-          <span className="sr-only">Voice dialect</span>
-          <select
-            aria-label="Voice dialect"
-            disabled={live || simulated}
-            value={dialects.includes(activeDialect) ? activeDialect : "AUTO"}
-            onChange={(e) => p.setDialect(e.target.value)}
-          >
-            {dialects.map((d) => (
-              <option key={d} value={d}>
-                {d === "AUTO" ? "AUTO DIALECT" : d}
-              </option>
-            ))}
-          </select>
-          <ChevronDown size={11} />
-        </label>
-      </div>
-      <div className="voice-controls">
-        {!live ? (
-          <button
-            className="mic-btn"
-            disabled={p.busy || simulated}
-            onClick={p.start}
-          >
-            <Mic size={16} /> Start live voice
-          </button>
-        ) : (
-          <>
-            <button className="mic-btn" onClick={p.stop}>
-              <Square size={13} /> End voice
+      {error && (
+        <p className="error-text" role="alert">
+          {error}
+        </p>
+      )}
+      <div className="desk-grid">
+        <section className="call-card">
+          <div className="call-head">
+            <span className="call-mark">
+              <AudioLines size={23} />
+            </span>
+            <button
+              className="help-btn"
+              aria-expanded={help}
+              aria-label="Call help"
+              onClick={() => setHelp((v) => !v)}
+            >
+              <CircleHelp size={19} />
             </button>
-            {p.listening === "push" ? (
-              <button
-                className={"hold-btn " + (pressed ? "pressed" : "")}
-                onPointerDown={(e) => {
-                  e.currentTarget.setPointerCapture(e.pointerId);
-                  setHold(true);
-                }}
-                onPointerUp={() => setHold(false)}
-                onPointerCancel={() => setHold(false)}
-                onKeyDown={(e) => {
-                  if (e.key === " " || e.key === "Enter") {
-                    e.preventDefault();
-                    setHold(true);
-                  }
-                }}
-                onKeyUp={(e) => {
-                  if (e.key === " " || e.key === "Enter") {
-                    e.preventDefault();
-                    setHold(false);
-                  }
-                }}
-                onBlur={() => setHold(false)}
-              >
-                <Mic size={14} /> Hold to talk
-              </button>
+          </div>
+          <h2>Talk to Vylkor</h2>
+          <p>Start a hands-free call with your appliance service assistant.</p>
+          {help && (
+            <div className="call-help">
+              Allow microphone access when prompted. You can interrupt the
+              assistant by speaking, or send a written message below.
+            </div>
+          )}
+          <div
+            className={"call-state" + (live ? " connected" : "")}
+            role="status"
+          >
+            <i />
+            {states[voice]}
+          </div>
+          <Signal level={level} live={live && !muted} />
+          <div className="call-controls">
+            {active ? (
+              <>
+                <button
+                  className="light-btn"
+                  disabled={!live}
+                  onClick={() => {
+                    connection.current?.setMuted(!muted);
+                    setMuted(!muted);
+                  }}
+                >
+                  {muted ? <MicOff size={16} /> : <Mic size={16} />}{" "}
+                  {muted ? "Unmute" : "Mute"}
+                </button>
+                <button className="finish-btn" onClick={stopCall}>
+                  <PhoneOff size={16} />
+                  {voice === "connecting" ? "Cancel" : "End call"}
+                </button>
+              </>
             ) : (
-              <button className="hold-btn" onClick={p.interrupt}>
-                <Hand size={14} /> Interrupt
+              <button
+                className="light-btn"
+                onClick={() => void startCall(rejoin)}
+              >
+                <Phone size={16} />
+                {rejoin ? "Rejoin waiting call" : "Start call"}
               </button>
             )}
-          </>
-        )}
-        <button
-          className={"voice-settings " + (settings ? "open" : "")}
-          aria-label="Audio settings"
-          aria-expanded={settings}
-          title="Audio settings"
-          onClick={() => setSettings((v) => !v)}
-        >
-          <Settings2 size={17} />
-        </button>
-        <button
-          className="noise-filter"
-          aria-pressed={p.noise}
-          onClick={p.toggleNoise}
-        >
-          <Waves size={15} />{" "}
-          <span>
-            Noise filter <strong>{p.noise ? "on" : "off"}</strong>
-          </span>
-        </button>
+            <label className="dialect">
+              <span className="sr-only">Call language</span>
+              <select
+                aria-label="Call language"
+                value={dialect}
+                onChange={(e) => setDialect(e.target.value)}
+                disabled={active}
+              >
+                <option value="AUTO">Auto language</option>
+                <option value="ENGLISH">English</option>
+                <option value="HINGLISH">Hinglish</option>
+                <option value="TANGLISH">Tanglish</option>
+              </select>
+              <ChevronDown size={14} />
+            </label>
+          </div>
+        </section>
+        <aside className="aside-cards">
+          <section className="card address-card">
+            <MapPin size={20} />
+            <h2>Service address</h2>
+            <p>
+              {profile.address.line1}, {profile.address.street}
+              <br />
+              {profile.address.city}, {profile.address.state}{" "}
+              {profile.address.pincode}
+            </p>
+            <button className="text-btn" onClick={onProfile}>
+              Update profile
+            </button>
+          </section>
+          <section className="card timing">
+            <Timer size={19} />
+            <h2>Response timing</h2>
+            <dl>
+              <div>
+                <dt>Model first byte</dt>
+                <dd>{duration(modelMs ?? session?.modelFirstByteMs)}</dd>
+              </div>
+              <div>
+                <dt>Workspace tool execution</dt>
+                <dd>{duration(toolMs ?? session?.workspaceToolMs)}</dd>
+              </div>
+            </dl>
+          </section>
+        </aside>
       </div>
-      {!!session?.actions.length && (
-        <div className="mcp-pills" aria-label="Invoked connectors">
-          <span>MCP</span>
-          {[
-            ["HOME", /home|sensor|reset/i],
-            [
-              "WORKSPACE",
-              /calendar|workspace|drive|sheets|gmail|slides|warranty|dispatch|ledger|receipt|sop/i,
-            ],
-            ["ZENDESK", /zendesk|ticket/i],
-          ].flatMap(([label, matcher]) =>
-            (matcher as RegExp).test(
-              session.actions
-                .map((action) => action.provider + " " + action.tool)
-                .join(" "),
-            )
-              ? [<b key={String(label)}>{String(label)}</b>]
-              : [],
-          )}
+      {streamError && (
+        <div role="status" className="note">
+          {streamError}
         </div>
       )}
-      {settings && (
-        <div className="audio-settings">
-          <label>
-            <Headphones size={15} />
-            <span>Microphone mode</span>
-            <select
-              value={p.listening}
-              onChange={(e) => p.setListening(e.target.value as Listening)}
-            >
-              <option value="continuous">Hands-free</option>
-              <option value="push">Push to talk</option>
-            </select>
-          </label>
-          <label>
-            <Radio size={15} />
-            <span>Simulate street noise</span>
-            <input
-              type="checkbox"
-              checked={p.ambient}
-              onChange={p.toggleAmbient}
-            />
-          </label>
-          <p>
-            {p.configured ? <Fingerprint size={13} /> : <MicOff size={13} />}{" "}
-            {p.configured
-              ? "Gemini Live available"
-              : "Live voice requires Gemini credentials."}
-          </p>
+      {notice && (
+        <div role="status" className="note">
+          {notice}
         </div>
       )}
-    </section>
+      {latest && (
+        <div className="handoff-note">
+          <ShieldCheck size={20} />
+          <div>
+            <strong>
+              {session?.status === "supervisor"
+                ? "Supervisor joined"
+                : "Supervisor handoff"}
+            </strong>
+            <p>
+              {[latest.route, latest.reference || latest.ref]
+                .filter(Boolean)
+                .join(" · ")}
+            </p>
+          </div>
+        </div>
+      )}
+      <Transcript session={session} busy={working} onSend={send} />
+      <Actions session={session} />
+    </>
   );
 }

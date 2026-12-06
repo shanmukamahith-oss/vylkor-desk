@@ -9,7 +9,6 @@ import re
 from .common import ToolError
 from .schema import JSON
 
-FIXTURES = Path(__file__).parent / "catalog"
 TOKEN = re.compile(r"[^\W_]+", re.UNICODE)
 
 
@@ -44,12 +43,9 @@ def load_catalog(folder: Path, versions: tuple[tuple[str, int], ...]) -> list[JS
     return items
 
 
-def local_search(appliance: str, kind: str, query: str, *, custom: bool = False) -> JSON:
-    folder = Path(os.environ["VYLKOR_SOP_DIR"]) if custom else FIXTURES
-    if custom:
-        records = [path for path in folder.glob("*.json") if not path.name.startswith(".") and path.is_file()]
-    else:
-        records = [folder / "demo.json"]
+def local_search(appliance: str, kind: str, query: str) -> JSON:
+    folder = Path(os.environ["VYLKOR_SOP_DIR"])
+    records = [path for path in folder.glob("*.json") if not path.name.startswith(".") and path.is_file()]
     try:
         versions = tuple(sorted((path.name, path.stat().st_mtime_ns) for path in records))
     except OSError as exc:
@@ -60,4 +56,4 @@ def local_search(appliance: str, kind: str, query: str, *, custom: bool = False)
     sources = [{"id": p["id"], "title": p["title"], "excerpt": p["text"][:1800],
                 **({"url": p["url"]} if p.get("url") else {})} for p in passages]
     return {"appliance": appliance, "kind": kind, "query": query,
-            "sourceMode": "local-export" if custom else "illustrative-prototype-policy", "sources": sources}
+            "sourceMode": "local-export", "sources": sources}

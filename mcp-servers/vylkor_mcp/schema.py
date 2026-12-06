@@ -1,6 +1,8 @@
 """Tool contracts shared by Gemini, the HTTP service, and the MCP transport."""
 from typing import Any
 
+from .categories import CATEGORIES
+
 JSON = dict[str, Any]
 
 
@@ -16,7 +18,7 @@ def tool(provider: str, label: str, status: str, description: str, parameters: J
     return dict(provider=provider, label=label, status=status, description=description, parameters=parameters)
 
 
-APPLIANCE = {"type": "string", "enum": ["AC", "refrigerator", "washing machine"]}
+APPLIANCE = {"type": "string", "enum": list(CATEGORIES)}
 TICKET = string("Ticket ID returned by create_ticket for this call.", 80)
 CUSTOMER = string("Service recipient display name.", 100)
 SLOT = string("Start of the technician visit, ISO 8601 with UTC offset.", 48)
@@ -30,9 +32,18 @@ METRICS = fields({
 
 REASONS = ["SAFETY_HAZARD", "HIGH_VALUE_REFUND", "CUSTOMER_ANGER", "MANUAL_REQUEST"]
 TOOLS: dict[str, JSON] = {
+    "prepare_service_visit": tool("Firestore", "Confirm service profile and time", "Verified",
+        "After diagnostic triage, offer the specialist visit for the requested time and read the customer's saved service area and last four phone digits. Wait for explicit agreement before booking.",
+        fields({"appliance": APPLIANCE, "slot": SLOT, "issue": string("Reported symptom and triage notes.", 600)}, "appliance", "slot")),
     "book_service_visit": tool("Google Workspace", "Book complete service visit", "Booked",
         "After obtaining the caller's agreement, book one technician visit with verified calendar, ledger, service document and email receipts. Use this for all appointment requests.",
-        fields({"appliance": APPLIANCE, "slot": SLOT}, "appliance")),
+        fields({"appliance": APPLIANCE, "slot": SLOT, "issue": string("Caller-reported symptom and triage notes.", 600)}, "appliance", "slot")),
+    "get_ticket_status": tool("Firestore", "Check ticket or booking", "Verified",
+        "Read this signed-in customer's ticket, most recent booking or escalation. Without an ID, look up the latest case.",
+        fields({"ticket_id": string("Ticket or escalation reference.", 80), "user_email": string("Must match the signed-in customer.", 254)})),
+    "record_first_contact_fix": tool("Firestore", "Record first-contact resolution", "Resolved",
+        "Record a safe first-contact resolution only after the caller confirms the reported issue is fixed.",
+        fields({"appliance": APPLIANCE, "resolution": string("Confirmed, safe troubleshooting outcome.", 400)}, "appliance", "resolution")),
     "escalate_to_supervisor": tool("Supervisor routing", "Route warm handoff", "Escalated",
         "Route a live handoff to the appropriate supervisor. Request a callback only if the caller asks for one.",
         fields({"reason": {"type": "string", "enum": REASONS}, "callback": {"type": "boolean"}})),
@@ -42,15 +53,18 @@ TOOLS: dict[str, JSON] = {
     "soft_reset_appliance": tool("Google Home", "Soft-reset appliance", "Verified",
         "Request an authorized soft reset and read the result. Do not reset when a safety hazard is present.",
         fields({"appliance": APPLIANCE}, "appliance")),
-    "create_ticket": tool("Zendesk", "Create support ticket", "Created",
+    "create_ticket": tool("Firestore", "Create support ticket", "Created",
         "Open one support ticket for this session using the caller's reported issue.",
         fields({"appliance": APPLIANCE, "issue": string("Reported fault or service request."), "customer": CUSTOMER}, "appliance", "issue")),
-    "update_ticket": tool("Zendesk", "Record escalation note", "Updated",
+    "update_ticket": tool("Firestore", "Record escalation note", "Updated",
         "Add a private note to this session's existing support ticket.",
         fields({"ticketId": TICKET, "note": string("Factual internal handoff note.", 1000)}, "ticketId", "note")),
     "book_dispatch": tool("Google Calendar", "Book technician dispatch", "Booked",
         "Reserve a one-hour technician visit for the agreed time. Omit slot only for tomorrow at 10 AM India time.",
         fields({"ticketId": TICKET, "slot": SLOT}, "ticketId")),
+    "publish_visit_reference": tool("Google Calendar", "Publish anonymous visit reference", "Synced",
+        "Publish an opaque service reference and appointment time on the dedicated public service calendar after the primary event is confirmed.",
+        fields({"ticketId":TICKET, "slot":SLOT}, "ticketId","slot")),
     "get_warranty": tool("Drive & Docs", "Retrieve warranty policy", "Synced",
         "Find cited appliance-specific warranty conditions. Never infer that an individual claim is covered.",
         fields({"appliance": APPLIANCE, "query": QUERY}, "appliance")),
@@ -65,8 +79,11 @@ TOOLS: dict[str, JSON] = {
         fields({"customer": CUSTOMER, "appliance": APPLIANCE, "ticketId": TICKET, "slot": SLOT,
                 "cost": {"type": "number", "minimum": 0, "maximum": 100000}}, "customer", "appliance", "ticketId", "slot")),
     "send_receipt": tool("Gmail", "Send booking receipt", "Sent",
-        "Send the booking receipt to the operator-configured recipient for this prototype.",
-        fields({"ticketId": TICKET, "slot": SLOT, "customer": CUSTOMER, "email": string("Approved recipient address.", 254)}, "ticketId", "slot")),
+        "Send the verified signed-in customer a service confirmation.",
+        fields({"ticketId": TICKET, "slot": SLOT}, "ticketId", "slot")),
+    "send_dispatch": tool("Gmail", "Notify technical specialist", "Sent",
+        "Send a verified specialist dispatch with the customer contact and service address.",
+        fields({"ticketId": TICKET, "slot": SLOT}, "ticketId", "slot")),
     "generate_slides": tool("Google Slides", "Generate weekly operations deck", "Automated",
         "Make a weekly operations deck from session metrics supplied by the supervisor service.",
         fields({"metrics": METRICS}, "metrics")),

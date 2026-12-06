@@ -1,8 +1,6 @@
 """Capability-scoped supervisor views and resumable Firestore streams."""
 import asyncio
-import hmac
 import json
-import os
 import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import suppress
@@ -11,13 +9,9 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
+from .customer_auth import identity_from_connection, is_supervisor
 from .service import Desk
 from .storage import Doc
-
-
-def operator(request: Request) -> bool:
-    expected = os.getenv("VYLKOR_OPERATOR_SECRET") or os.getenv("VYLKOR_LIVE_ACCESS_KEY", "")
-    return bool(expected and hmac.compare_digest(expected.encode(), request.headers.get("X-Live-Key", "").encode()))
 
 
 def event_stream(source: AsyncIterator[Doc], request: Request,
@@ -65,14 +59,9 @@ class Reply(BaseModel):
 def supervisor_router(desk: Desk) -> APIRouter:
     router = APIRouter(prefix="/api/supervisor")
 
-    async def scope(request: Request) -> str | None:
-        if operator(request):
-            return None
-        sid = request.headers.get("X-Session-Id", "")
-        token = request.headers.get("X-Session-Token", "")
-        if not await desk.authorize(sid, token):
-            raise HTTPException(403, "Open your own call or enter the team operator key.")
-        return sid
+    async def require_supervisor(request: Request) -> None:
+        if not is_supervisor(await identity_from_connection(request,desk.store)):
+            raise HTTPException(403,"Supervisor role required.")
 
     def own_rows(session: Doc) -> list[Doc]:
         record = session.get("escalation")
@@ -80,37 +69,26 @@ def supervisor_router(desk: Desk) -> APIRouter:
 
     @router.get("/inbox")
     async def inbox(request: Request) -> Doc:
-        sid = await scope(request)
-        if sid:
-            return {"items": own_rows(await desk.get(sid))}
-        return {"items": [inbox_item(row) for row in await desk.inbox()]}
+        await require_supervisor(request)
+        return {"items": [inbox_item(row) for row in await desk.inbox() if row.get("customerUid")]}
 
     @router.get("/inbox/events")
     async def events(request: Request) -> StreamingResponse:
-        sid = await scope(request)
+        await require_supervisor(request)
         async def changes() -> AsyncIterator[Doc]:
-            if sid:
-                async for session in desk.listen(sid):
-                    yield {"items": own_rows(session)}
-            else:
-                async for rows in desk.watch_inbox():
-                    yield {"items": [inbox_item(row) for row in rows]}
-        return event_stream(changes(), request)
+            async for rows in desk.watch_inbox():
+                yield {"items": [inbox_item(row) for row in rows if row.get("customerUid")]}
+        return event_stream(changes(),request)
 
     async def lookup(ref: str, request: Request) -> Doc:
-        sid = await scope(request)
-        if not sid:
-            try:
-                row = await desk.escalation_by_reference(ref)
-            except KeyError:
-                raise HTTPException(404, "Escalation unavailable.") from None
-            if not row:
-                raise HTTPException(404, "Escalation unavailable.")
-            sid = row["sessionId"]
-        session = await desk.get(str(sid))
-        if (session.get("escalation") or {}).get("reference") != ref:
-            raise HTTPException(404, "Escalation unavailable.")
-        return session
+        await require_supervisor(request)
+        try:
+            row = await desk.escalation_by_reference(ref)
+            if not row.get("customerUid"):
+                raise KeyError(ref)
+            return await desk.get(row["sessionId"])
+        except KeyError:
+            raise HTTPException(404,"Escalation unavailable.") from None
 
     def detail(session: Doc) -> Doc:
         return {"item": own_rows(session)[0], "session": session}

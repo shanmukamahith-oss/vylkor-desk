@@ -3,6 +3,7 @@ from html import unescape
 import os
 import re
 
+from .categories import CATEGORIES
 from .common import ToolError
 from .grounding import local_search, rank
 from .http import Gateway, path_id, required_id
@@ -10,8 +11,7 @@ from .schema import JSON
 
 DOCS = "https://docs.googleapis.com/v1/documents"
 DRIVE = "https://www.googleapis.com/drive/v3/files"
-ALIASES = {"AC": ["ac", "air conditioner", "air conditioning"], "refrigerator": ["refrigerator", "fridge"],
-           "washing machine": ["washing machine", "washer"]}
+ALIASES = {name: entry[0] for name, entry in CATEGORIES.items()}
 
 
 def textual_content(value: object) -> list[str]:
@@ -55,7 +55,7 @@ async def drive_passages(gateway: Gateway, only: tuple[str, str] | None = None, 
             if meta and (not only or only == meta) and (not public_only or readable):
                 docs.append({**item, "appliance": meta[0], "kind": meta[1], "linkReadable": readable})
         if len(docs) > 40:
-            raise ToolError("This prototype indexes at most 40 matching documents per Drive SOP folder.")
+            raise ToolError("A service lookup supports at most 40 matching documents per Drive SOP folder.")
         if not listing.get("nextPageToken"):
             break
         params["pageToken"] = listing["nextPageToken"]
@@ -73,7 +73,7 @@ async def drive_passages(gateway: Gateway, only: tuple[str, str] | None = None, 
 
 
 async def booking_policy(gateway: Gateway, appliance: str) -> JSON:
-    for kind in ("warranty", "sop"):
+    for kind in ("sop", "warranty"):
         passages = await drive_passages(gateway, (appliance, kind), public_only=True)
         matches = rank(passages, appliance, kind, f"{appliance} {kind} service")
         if matches:
@@ -120,7 +120,7 @@ async def search(gateway: Gateway, appliance: str, kind: str, query: str) -> JSO
         sources = [{"id": p["id"], "title": p["title"], "excerpt": p["text"], "url": p["url"]} for p in matches]
         source_mode = "google-drive-docs"
     elif os.getenv("VYLKOR_SOP_DIR"):
-        return local_search(appliance, kind, query, custom=True)
+        return local_search(appliance, kind, query)
     else:
         raise ToolError("Configure a Drive SOP folder, Vertex data store, or VYLKOR_SOP_DIR for live grounding.")
     if not sources:

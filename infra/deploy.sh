@@ -18,12 +18,12 @@ bucket="gs://vylkor-build-${number}-${region}${VYLKOR_STAGE_SUFFIX:-}"
 cat <<PLAN
 Account $account, project $project, region $region
 APIs: ${apis[*]}
-Resources: Cloud Run $service (public judge demo, request billing, service/revision min 0 and max 2, 1 vCPU, 512Mi, concurrency 40, timeout 300s)
+Resources: Cloud Run $service (authenticated customer service, request billing, service/revision min 0 and max 2, 1 vCPU, 512Mi, concurrency 40, timeout 300s)
 Firestore Native Standard (default); sessions, registries, queue, device state, receipts and quota; Artifact Registry $repo with one-image retention
 One on-demand Cloud Build; temporary restricted source bucket $bucket and one source archive
 Runtime and build service accounts with scoped IAM; Cloud Logging build output
-Vertex uses the Cloud Run service identity. Public judge calls share a daily allowance.
-Workspace uses dedicated resources and pinned Secret Manager versions. Team inbox requires the operator secret.
+Vertex uses the Cloud Run service identity. Customer calls share a daily allowance.
+Workspace uses dedicated resources and pinned Secret Manager versions. The team inbox requires an authorized Google account.
 Zero minimum compute instances. Stored images/data, builds, active requests and model usage are metered.
 PLAN
 case "${1:-plan}" in
@@ -123,20 +123,20 @@ if [[ "$1" = build ]]; then
   echo "Ready image: $image"
   exit 0
 fi
-python3 - "$tmpdir/env.json" "$project" "$region" "$number" <<'PYENV'
+python3 - "$tmpdir/env.json" "$project" "$region" "$number" "$account" <<'PYENV'
 import json
 import os
 from pathlib import Path
 import sys
 env = json.loads(Path(".local/workspace-resources.json").read_text())["env"]
 allowed = {"GOOGLE_DRIVE_SOP_FOLDER_ID", "GOOGLE_SERVICE_DOC_FOLDER_ID", "GOOGLE_CALENDAR_ID",
-           "GOOGLE_SHEET_ID", "GOOGLE_SLIDES_ID", "GOOGLE_PROOF_DOC_ID", "GOOGLE_PROOF_FOLDER_ID",
+           "GOOGLE_SHEET_ID", "GOOGLE_SLIDES_ID", "GOOGLE_PUBLIC_CALENDAR_ID", "GOOGLE_PROOF_DOC_ID", "GOOGLE_PROOF_FOLDER_ID",
            "GOOGLE_ESCALATION_SHEET_NAME", "GOOGLE_SHEET_RANGE"}
 if set(env) != allowed or not all(isinstance(v,str) and v for v in env.values()):
     raise SystemExit("Incomplete or unexpected workspace resource manifest.")
-env.update({"VYLKOR_STORAGE":"firestore","GOOGLE_CLOUD_PROJECT":sys.argv[2],"GOOGLE_CLOUD_LOCATION":sys.argv[3],
-            "GOOGLE_GENAI_USE_VERTEXAI":"true","VYLKOR_CONNECTORS":"live","VYLKOR_PUBLIC_JUDGE":"1",
-            "VYLKOR_JUDGE_DAILY_LIMIT":os.getenv("VYLKOR_JUDGE_DAILY_LIMIT","24"),
+env.update({"VYLKOR_STORAGE":"firestore","VYLKOR_SUPERVISOR_ACCOUNT":sys.argv[5],"GOOGLE_CLOUD_PROJECT":sys.argv[2],"GOOGLE_CLOUD_LOCATION":sys.argv[3],
+            "GOOGLE_GENAI_USE_VERTEXAI":"true","VYLKOR_CONNECTORS":"live",
+            "VYLKOR_CALLS_PER_DAY":os.getenv("VYLKOR_CALLS_PER_DAY","24"),
             "PUBLIC_BASE_URL":f"https://vylkor-desk-{sys.argv[4]}.{sys.argv[3]}.run.app",
             "GEMINI_LIVE_MODEL":os.getenv("GEMINI_LIVE_MODEL") or "gemini-3.8-live"})
 Path(sys.argv[1]).write_text(json.dumps(env))
@@ -148,13 +148,14 @@ bind_secret() {
   [[ "$version" =~ ^[0-9]+$ ]] || { echo "No active version of $name" >&2; exit 1; }
   bindings="${bindings:+$bindings,}$key=$name:$version"
 }
-bind_secret VYLKOR_OPERATOR_SECRET operator-key
+bind_secret GOOGLE_IDENTITY_CLIENT_ID identity-client-id
+bind_secret VYLKOR_SESSION_SIGNING_KEY session-signing-key
 bind_secret GOOGLE_SUPERVISOR_EMAIL supervisor-email
-bind_secret GOOGLE_RECEIPT_TO supervisor-email
+bind_secret GOOGLE_DISPATCH_TO "${VYLKOR_DISPATCH_SECRET_SUFFIX:-supervisor-email}"
 bind_secret GOOGLE_WORKSPACE_CLIENT_ID workspace-client-id
 bind_secret GOOGLE_WORKSPACE_CLIENT_SECRET workspace-client-secret
 bind_secret GOOGLE_WORKSPACE_REFRESH_TOKEN workspace-refresh-token
 cloud run deploy "$service" --image="$image" --region="$region" --service-account="$runtime" \
   --allow-unauthenticated --min=0 --max=2 --min-instances=0 --max-instances=2 --cpu=1 --memory=512Mi \
-  --concurrency=40 --timeout=300 --cpu-throttling --no-cpu-boost --env-vars-file="$tmpdir/env.json" --update-secrets="$bindings" --labels=app=vylkor-desk
+  --concurrency=40 --timeout=300 --cpu-throttling --no-cpu-boost --env-vars-file="$tmpdir/env.json" --remove-secrets=VYLKOR_OPERATOR_SECRET,GOOGLE_RECEIPT_TO --update-secrets="$bindings" --labels=app=vylkor-desk
 cloud run services describe "$service" --region="$region" --format='value(status.url)'

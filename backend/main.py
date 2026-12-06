@@ -1,11 +1,8 @@
-
-import asyncio
 import os
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+import re
 from html import escape
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated
 
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
@@ -16,8 +13,9 @@ from starlette.middleware.base import RequestResponseEndpoint
 
 from .service import Desk, DeskError
 from .storage import Doc, Store, configured_store
-from .connectivity import ConnectorStatus, judge_enabled, reserve_judge_call
-from .supervisor import event_stream, operator, supervisor_router
+from .connectivity import ConnectorStatus, reserve_customer_call
+from .customer_auth import auth_router, identity_from_connection, read, verify_csrf
+from .supervisor import event_stream, supervisor_router
 from .voice import make_voice_router, voice_configured
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -32,30 +30,15 @@ class Body(BaseModel):
 
 class NewCall(Body):
     dialect: str = Field(default="AUTO", min_length=1, max_length=20)
-    live: bool = False
-    judge: bool = False
-
-
-class Demo(Body):
-    scenario: Literal["golden", "escalation"]
 
 
 class Message(Body):
     text: str = Field(min_length=1, max_length=2000)
 
 
-def create_app(store: Store | None = None, demo_delay: float = .36) -> FastAPI:
-    desk = Desk(store if store is not None else configured_store(), demo_delay)
-    workers: set[asyncio.Task[None]] = set()
-
-    @asynccontextmanager
-    async def lifespan(_: FastAPI) -> AsyncIterator[None]:
-        yield
-        for worker in workers:
-            worker.cancel()
-        await asyncio.gather(*workers, return_exceptions=True)
-
-    api = FastAPI(title="Vylkor Desk", version="1.0.0", lifespan=lifespan)
+def create_app(store: Store | None = None) -> FastAPI:
+    desk = Desk(store if store is not None else configured_store())
+    api = FastAPI(title="Vylkor Desk", version="2.0.0")
     api.state.desk = desk
     connector_status = ConnectorStatus(desk.store)
 
@@ -69,83 +52,66 @@ def create_app(store: Store | None = None, demo_delay: float = .36) -> FastAPI:
 
     @api.middleware("http")
     async def privacy_headers(request: Request, call_next: RequestResponseEndpoint) -> Response:
+        if request.method not in {"GET", "HEAD", "OPTIONS"} and request.url.path.startswith("/api/"):
+            try:
+                verify_csrf(request)
+            except HTTPException as exc:
+                return JSONResponse({"detail": exc.detail}, status_code=exc.status_code, headers={"Cache-Control": "no-store"})
         res = await call_next(request)
-        res.headers["Referrer-Policy"] = "no-referrer"
+        res.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
         res.headers["X-Content-Type-Options"] = "nosniff"
-        res.headers["Permissions-Policy"] = "microphone=(self), camera=()"
+        res.headers["Cross-Origin-Opener-Policy"] = "same-origin-allow-popups"
+        res.headers["Permissions-Policy"] = 'microphone=(self), geolocation=(self), camera=(), identity-credentials-get=(self "https://accounts.google.com")'
         if request.url.path.startswith("/api/"):
             res.headers["Cache-Control"] = "no-store"
         return res
 
     async def owner(session_id: str, request: Request) -> str:
-        token = request.headers.get("X-Session-Token") or request.cookies.get("vylkor_owner", "")
+        identity = await identity_from_connection(request, desk.store)
+        token = request.headers.get("X-Session-Token", "")
         if not await desk.authorize(session_id, token):
-            raise HTTPException(404, "Session unavailable or session access expired.")
+            raise HTTPException(404, "Session unavailable.")
+        session = await desk.store.get(session_id)
+        if session.get("customerUid") != identity["uid"]:
+            raise HTTPException(404, "Session unavailable.")
         return session_id
 
     @api.get("/api/health")
     async def health() -> Doc:
         return dict(ok=True, storage=desk.store.name, voice="configured" if voice_configured() else "unconfigured",
-                    connectors="configured" if os.getenv("VYLKOR_CONNECTORS") == "live" else "sandbox")
+                    connectors="configured" if os.getenv("VYLKOR_CONNECTORS") == "live" else "unconfigured")
 
     @api.post("/api/sessions", status_code=201)
-    async def new_call(body: NewCall, request: Request, response: Response) -> Doc:
+    async def new_call(body: NewCall, request: Request) -> Doc:
         dialect = body.dialect.upper()
         if dialect not in DIALECTS:
             raise HTTPException(422, "Unknown dialect.")
-        if body.live:
-            if not voice_configured():
-                raise HTTPException(503, "Gemini Live credentials are required for microphone calls.")
-            required = os.getenv("VYLKOR_OPERATOR_SECRET") or os.getenv("VYLKOR_LIVE_ACCESS_KEY", "")
-            if body.judge:
-                if not judge_enabled(desk.store):
-                    raise HTTPException(503, "Public judge calls are unavailable.")
-                await reserve_judge_call(desk.store)
-            elif os.getenv("K_SERVICE") and not required:
-                raise HTTPException(403, "The operator must enable access to live calls.")
-            elif required and not operator(request):
-                raise HTTPException(403, "Enter the live operator key.")
-        elif body.judge:
-            raise HTTPException(422, "A judge call requires live mode.")
-        session = await desk.create(dialect, body.live)
-        if body.judge:
-            await desk.change(session["id"], lambda doc: doc.update(judge=True))
-            session["judge"] = True
-        response.set_cookie("vylkor_owner", session["accessToken"], max_age=86400, httponly=True, samesite="strict",
-                            secure=bool(os.getenv("K_SERVICE")) or request.url.scheme == "https",
-                            path="/api/sessions/" + session["id"])
-        return session
+        identity = await identity_from_connection(request, desk.store)
+        profile = await read(desk.store, "users", identity["uid"])
+        if not profile or not profile.get("phone") or not profile.get("address"):
+            raise HTTPException(409, "Complete your service profile before starting a call.")
+        if not voice_configured():
+            raise HTTPException(503, "The voice service is temporarily unavailable.")
+        await reserve_customer_call(desk.store)
+        return await desk.create(dialect, live=True, customer_profile={**profile, "uid": identity["uid"], "email": identity["email"]})
+
+    @api.post("/api/me/escalations/{reference}/rejoin")
+    async def rejoin(reference: str, request: Request) -> Doc:
+        identity = await identity_from_connection(request, desk.store)
+        return await desk.rejoin(reference, identity["uid"])
 
     @api.get("/api/sessions/{session_id}")
     async def read_call(session_id: Annotated[str, Depends(owner)]) -> Doc:
-        return await desk.advance(session_id)
-
-    @api.post("/api/sessions/{session_id}/demo")
-    async def run_demo(body: Demo, session_id: Annotated[str, Depends(owner)]) -> Doc:
-        started = await desk.start_demo(session_id, body.scenario)
-        async def drive() -> None:
-            while (await desk.advance(session_id))["status"] == "active":
-                await asyncio.sleep(max(.05, desk.demo_delay))
-        task = asyncio.create_task(drive())
-        workers.add(task)
-        task.add_done_callback(workers.discard)
-        return started
+        return await desk.get(session_id)
 
     @api.post("/api/sessions/{session_id}/message")
     async def message(body: Message, session_id: Annotated[str, Depends(owner)]) -> Doc:
         return await desk.message(session_id, body.text)
 
-    @api.post("/api/sessions/{session_id}/takeover")
-    async def take_over(session_id: Annotated[str, Depends(owner)]) -> Doc:
-        return await desk.takeover(session_id)
-
     @api.get("/api/sessions/{session_id}/events")
     async def events(request: Request, session_id: Annotated[str, Depends(owner)]) -> StreamingResponse:
-        await desk.advance(session_id)
         def terminal(doc: Doc) -> bool:
-            return doc["status"] in {"completed", "resolved"} or (
-                doc["mode"] == "sandbox" and request.query_params.get("follow") != "true"
-                and doc["status"] in {"ready", "escalated", "supervisor"})
+            return doc["status"] in {"completed", "resolved"}
         return event_stream(desk.listen(session_id), request, terminal)
 
     @api.get("/api/sessions/{session_id}/slides")
@@ -167,6 +133,23 @@ def create_app(store: Store | None = None, demo_delay: float = .36) -> FastAPI:
                    f"<main>{pages}</main></html>")
         return HTMLResponse(content, headers={"Content-Disposition": 'attachment; filename="vylkor-weekly-operations.html"'})
 
+    @api.get("/visits/{reference}", response_class=HTMLResponse)
+    async def visit(reference: str) -> HTMLResponse:
+        if not re.fullmatch(r"VD-[A-F0-9]{12,32}", reference):
+            raise HTTPException(404, "Visit unavailable.")
+        try:
+            record = await desk.store.public_visit(reference)
+        except KeyError:
+            raise HTTPException(404, "Visit unavailable.") from None
+        if not record:
+            raise HTTPException(404, "Visit unavailable.")
+        info = " ".join(escape(str(record.get(k) or "")) for k in ("status", "slot"))
+        page = ("<!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
+                "<title>Visit confirmation · Vylkor Desk</title><link rel=stylesheet href=/information.css><main>"
+                f"<h1>Visit confirmation</h1><p>{escape(reference)}</p><p>{info}</p><a href='/'>Open Vylkor Desk</a></main></html>")
+        return HTMLResponse(page, headers={"Cache-Control": "no-store", "X-Robots-Tag": "noindex"})
+
+    api.include_router(auth_router(desk.store))
     api.include_router(supervisor_router(desk))
     api.include_router(make_voice_router(desk))
     dist = ROOT / "frontend" / "dist"

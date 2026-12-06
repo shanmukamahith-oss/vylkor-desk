@@ -1,0 +1,170 @@
+[
+  {
+    "id": "ac-sop-01",
+    "title": "AC cooling triage",
+    "appliance": "AC",
+    "kind": "sop",
+    "text": "Confirm that cooling mode is selected and the set point is below room temperature. Ask whether vents are unobstructed and note any displayed error code. Arrange a technical specialist if the cooling issue persists."
+  },
+  {
+    "id": "ac-warranty-01",
+    "title": "AC warranty intake",
+    "appliance": "AC",
+    "kind": "warranty",
+    "text": "Record the invoice date, model and serial number. A service agent must verify the plan and covered parts before promising replacement or a free repair. Refer a claim over ₹5,000 to the supervisor."
+  },
+  {
+    "id": "fridge-sop-01",
+    "title": "Refrigerator temperature triage",
+    "appliance": "refrigerator",
+    "kind": "sop",
+    "text": "Record the displayed compartment temperature and any door-open alarm. Ask whether the door closes normally and whether vents are obstructed. Do not open sealed components. Escalate smoke, a burning smell or suspected refrigerant leak immediately."
+  },
+  {
+    "id": "fridge-warranty-01",
+    "title": "Refrigerator warranty intake",
+    "appliance": "refrigerator",
+    "kind": "warranty",
+    "text": "Capture invoice date, serial number and compressor complaint. Whole-unit and sealed-system cover must be checked against the owner's plan. A supervisor reviews claims above ₹5,000."
+  },
+  {
+    "id": "washer-sop-01",
+    "title": "Washing machine cycle triage",
+    "appliance": "washing machine",
+    "kind": "sop",
+    "text": "Record the cycle, displayed error and door-lock status. Ask whether the load is evenly distributed. Do not remove covers or override the door lock. Arrange technician service for recurring drain errors; escalate water near electrical parts immediately."
+  },
+  {
+    "id": "washer-warranty-01",
+    "title": "Washing machine warranty intake",
+    "appliance": "washing machine",
+    "kind": "warranty",
+    "text": "Obtain the invoice, model, serial number and fault code. Confirm parts and labour eligibility against the owner's plan. Do not authorize reimbursement on the call; send claims above ₹5,000 to a supervisor."
+  },
+  {
+    "id": "television-sop-01",
+    "title": "Television service procedure",
+    "appliance": "television",
+    "kind": "sop",
+    "text": "Is the standby light on? Do you hear sound or see the menu? Use the remote to display the TV menu and select the input for your connected device. If the reported issue persists, arrange a specialist visit."
+  },
+  {
+    "id": "television-warranty-01",
+    "title": "Television warranty intake",
+    "appliance": "television",
+    "kind": "warranty",
+    "text": "Collect the model, serial number and invoice date. The specialist verifies the manufacturer's coverage and any service plan before a repair estimate or reimbursement."
+  },
+  {
+    "id": "microwave-sop-01",
+    "title": "Microwave service procedure",
+    "appliance": "microwave",
+    "kind": "sop",
+    "text": "Does the display light up? Does it show a door or lock message? Check the door is closed and the time and mode are selected. Leave the enclosure intact. If the reported issue persists, arrange a specialist visit."
+  },
+  {
+    "id": "microwave-warranty-01",
+    "title": "Microwave warranty intake",
+    "appliance": "microwave",
+    "kind": "warranty",
+    "text": "Collect the model, serial number and invoice date. The specialist verifies the manufacturer's coverage and any service plan before a repair estimate or reimbursement."
+  },
+  {
+    "id": "water-purifier-sop-01",
+    "title": "Water purifier service procedure",
+    "appliance": "water purifier",
+    "kind": "sop",
+    "text": "Is an indicator flashing, and is the cold-water supply available? Check the indicator against the user guide and confirm the external water supply is available. If the reported issue persists, arrange a specialist visit."
+  },
+  {
+    "id": "water-purifier-warranty-01",
+    "title": "Water purifier warranty intake",
+    "appliance": "water purifier",
+    "kind": "warranty",
+    "text": "Collect the model, serial number and invoice date. The specialist verifies the manufacturer's coverage and any service plan before a repair estimate or reimbursement."
+  },
+  {
+    "id": "water-heater-sop-01",
+    "title": "Water heater service procedure",
+    "appliance": "water heater",
+    "kind": "sop",
+    "text": "Is an error code visible, and does water flow normally? Read the temperature setting and any error code from the normal user controls. If the reported issue persists, arrange a specialist visit."
+  },
+  {
+    "id": "water-heater-warranty-01",
+    "title": "Water heater warranty intake",
+    "appliance": "water heater",
+    "kind": "warranty",
+    "text": "Collect the model, serial number and invoice date. The specialist verifies the manufacturer's coverage and any service plan before a repair estimate or reimbursement."
+  },
+  {
+    "id": "kitchen-chimney-and-hob-sop-01",
+    "title": "Kitchen chimney and hob service procedure",
+    "appliance": "kitchen chimney and hob",
+    "kind": "sop",
+    "text": "Is the problem with the extraction fan or the hob controls? Is there an unusual smell? Read the indicator and check the normal fan setting. Leave gas fittings and internal parts untouched. If the reported issue persists, arrange a specialist visit."
+  },
+  {
+    "id": "kitchen-chimney-and-hob-warranty-01",
+    "title": "Kitchen chimney and hob warranty intake",
+    "appliance": "kitchen chimney and hob",
+    "kind": "warranty",
+    "text": "Collect the model, serial number and invoice date. The specialist verifies the manufacturer's coverage and any service plan before a repair estimate or reimbursement."
+  },
+  {
+    "id": "dishwasher-sop-01",
+    "title": "Dishwasher service procedure",
+    "appliance": "dishwasher",
+    "kind": "sop",
+    "text": "Which cycle stops? Does the panel show a code or door warning? Check that the racks let the door close fully and that the intended cycle is selected. If the reported issue persists, arrange a specialist visit."
+  },
+  {
+    "id": "dishwasher-warranty-01",
+    "title": "Dishwasher warranty intake",
+    "appliance": "dishwasher",
+    "kind": "warranty",
+    "text": "Collect the model, serial number and invoice date. The specialist verifies the manufacturer's coverage and any service plan before a repair estimate or reimbursement."
+  },
+  {
+    "id": "air-cooler-and-fans-sop-01",
+    "title": "Air cooler and fans service procedure",
+    "appliance": "air cooler and fans",
+    "kind": "sop",
+    "text": "Which user control is selected, and do you hear unusual noise? Check the speed or mode on the normal external controls. Keep clear of the blades. If the reported issue persists, arrange a specialist visit."
+  },
+  {
+    "id": "air-cooler-and-fans-warranty-01",
+    "title": "Air cooler and fans warranty intake",
+    "appliance": "air cooler and fans",
+    "kind": "warranty",
+    "text": "Collect the model, serial number and invoice date. The specialist verifies the manufacturer's coverage and any service plan before a repair estimate or reimbursement."
+  },
+  {
+    "id": "inverter-and-ups-sop-01",
+    "title": "Inverter and ups service procedure",
+    "appliance": "inverter and UPS",
+    "kind": "sop",
+    "text": "Which status light or error code is showing? Read the display and note the alarm pattern. Leave batteries, terminals and covers untouched. If the reported issue persists, arrange a specialist visit."
+  },
+  {
+    "id": "inverter-and-ups-warranty-01",
+    "title": "Inverter and ups warranty intake",
+    "appliance": "inverter and UPS",
+    "kind": "warranty",
+    "text": "Collect the model, serial number and invoice date. The specialist verifies the manufacturer's coverage and any service plan before a repair estimate or reimbursement."
+  },
+  {
+    "id": "motors-and-water-pumps-sop-01",
+    "title": "Motors and water pumps service procedure",
+    "appliance": "motors and water pumps",
+    "kind": "sop",
+    "text": "What model is it, and what do the external controls or indicators show? Read any externally visible fault indicator. Keep guards in place and leave wiring and moving parts to a specialist. If the reported issue persists, arrange a specialist visit."
+  },
+  {
+    "id": "motors-and-water-pumps-warranty-01",
+    "title": "Motors and water pumps warranty intake",
+    "appliance": "motors and water pumps",
+    "kind": "warranty",
+    "text": "Collect the model, serial number and invoice date. The specialist verifies the manufacturer's coverage and any service plan before a repair estimate or reimbursement."
+  }
+]

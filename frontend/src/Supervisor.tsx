@@ -1,575 +1,269 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import type { FormEvent } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
-  AlertTriangle,
-  ArrowRight,
-  Bell,
   BellRing,
-  CheckCheck,
-  ChevronRight,
+  Check,
   Headphones,
   Inbox,
-  LockKeyhole,
   RefreshCw,
   Send,
-  Unlock,
   Volume2,
   VolumeX,
-  X,
 } from "lucide-react";
-import { Modal, SectionTitle } from "./Panels";
-import { ReceiptProof } from "./Proof";
-import { ApiError, clockTime, request } from "./session";
-import type {
-  Credentials,
-  HandoffItem,
-  Session,
-  SupervisorDetail,
+import {
+  ApiError,
+  clockTime,
+  errorMessage,
+  readEvents,
+  request,
 } from "./session";
+import type { HandoffItem, SupervisorDetail } from "./session";
+import { ReceiptProof } from "./Proof";
 
-type RoleAuth = { operatorKey?: string; token?: string; sessionId?: string };
-type InboxResult = { items: HandoffItem[] };
-const textOf = (err: unknown) =>
-  err instanceof Error ? err.message : "Unable to load handoff information.";
-const detailUrl = (ref: string) =>
+const detailPath = (ref: string) =>
   "/api/supervisor/escalations/" + encodeURIComponent(ref);
-
-async function watchInbox(
-  auth: RoleAuth,
-  signal: AbortSignal,
-  update: (rows: InboxResult) => void,
-) {
-  const headers = new Headers({ Accept: "text/event-stream" });
-  if (auth.operatorKey) headers.set("X-Live-Key", auth.operatorKey);
-  else if (auth.token && auth.sessionId) {
-    headers.set("X-Session-Id", auth.sessionId);
-    headers.set("X-Session-Token", auth.token);
-  }
-  const response = await fetch("/api/supervisor/inbox/events", {
-    headers,
-    signal,
-    cache: "no-store",
-  });
-  if (!response.ok)
-    throw new ApiError(
-      response.status,
-      "Supervisor inbox stream unavailable (" + response.status + ").",
-    );
-  if (!response.body) throw new Error("Browser streaming is unavailable.");
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true }).replace(/\r/g, "");
-      let boundary;
-      while ((boundary = buffer.indexOf("\n\n")) >= 0) {
-        const event = buffer.slice(0, boundary);
-        buffer = buffer.slice(boundary + 2);
-        const data = event
-          .split("\n")
-          .filter((line) => line.startsWith("data:"))
-          .map((line) => line.slice(5).trimStart())
-          .join("\n");
-        if (data) {
-          const parsed = JSON.parse(data);
-          if (Array.isArray(parsed.items)) update(parsed);
-        }
-      }
-    }
-  } finally {
-    reader.releaseLock();
-  }
-}
-
-export function useSupervisorInbox(
-  creds: Credentials | null,
-  watch: boolean,
-  initialRef: string,
-) {
-  const [teamKey, setTeamKey] = useState("");
-  const [selected, setSelected] = useState(initialRef);
-  const [counter, setCounter] = useState(0);
-  const [network, setNetwork] = useState<
-    "idle" | "loading" | "watching" | "reconnecting" | "unavailable"
-  >("idle");
-  const [data, setData] = useState<{ scope: string; items: HandoffItem[] }>({
-    scope: "",
-    items: [],
-  });
-  const [message, setMessage] = useState("");
+export default function Supervisor({ initialRef }: { initialRef: string }) {
+  const [rows, setRows] = useState<HandoffItem[]>([]),
+    [selected, setSelected] = useState(initialRef),
+    [detail, setDetail] = useState<SupervisorDetail | null>(null);
+  const [sync, setSync] = useState("Connecting…"),
+    [error, setError] = useState(""),
+    [detailError, setDetailError] = useState(""),
+    [cycle, setCycle] = useState(0),
+    [busy, setBusy] = useState(false),
+    [reply, setReply] = useState("");
+  const [sound, setSound] = useState(false),
+    audio = useRef<AudioContext | null>(null),
+    announced = useRef(new Set<string>());
+  const wanted = useRef(selected);
   const [visible, setVisible] = useState(!document.hidden);
-  const [dismissed, setDismissed] = useState("");
-  const [sound, setSound] = useState(true);
-  const audio = useRef<AudioContext | null>(null);
-  const notified = useRef("");
-  const scope = teamKey ? "operator" : creds?.id || "";
-  const auth: RoleAuth = teamKey
-    ? { operatorKey: teamKey }
-    : creds
-      ? { token: creds.token, sessionId: creds.id }
-      : {};
-  const armed = watch || Boolean(teamKey);
-  const rows = data.scope === scope ? data.items : [];
-  const incoming = rows.find(
-    (item) => item.status === "waiting" && item.ref !== dismissed,
-  );
   useEffect(() => {
-    const onChange = () => setVisible(!document.hidden);
-    document.addEventListener("visibilitychange", onChange);
-    return () => document.removeEventListener("visibilitychange", onChange);
+    const change = () => setVisible(!document.hidden);
+    document.addEventListener("visibilitychange", change);
+    return () => document.removeEventListener("visibilitychange", change);
   }, []);
   useEffect(() => {
-    if (!armed || !visible || !scope) {
-      setNetwork("idle");
-      return;
-    }
+    if (!visible) return;
     const ctl = new AbortController();
-    let retry = 0;
-    let failures = 0;
-    const currentAuth: RoleAuth = teamKey
-      ? { operatorKey: teamKey }
-      : { sessionId: creds?.id, token: creds?.token };
-    function update(record: InboxResult) {
+    let timer = 0;
+    function update(data: { items: HandoffItem[] }) {
       if (!ctl.signal.aborted) {
-        setData({ scope, items: record.items });
-        setNetwork("watching");
-        setMessage("");
-        failures = 0;
+        setRows(data.items);
+        setSync("Receiving updates");
+        setError("");
       }
     }
-    async function connect() {
+    async function listen() {
       try {
-        setNetwork(failures ? "reconnecting" : "loading");
-        update(
-          await request<InboxResult>("/api/supervisor/inbox", {
-            ...currentAuth,
-            signal: ctl.signal,
-          }),
-        );
+        update(await request("/api/supervisor/inbox", { signal: ctl.signal }));
+        await readEvents("/api/supervisor/inbox/events", ctl.signal, update);
+      } catch (e) {
         if (ctl.signal.aborted) return;
-        await watchInbox(currentAuth, ctl.signal, update);
-      } catch (error) {
-        if (ctl.signal.aborted) return;
-        if (
-          error instanceof ApiError &&
-          [401, 403, 404].includes(error.status)
-        ) {
-          setData({ scope, items: [] });
-          setNetwork("unavailable");
-          setMessage(error.message);
+        if (e instanceof ApiError && [401, 403].includes(e.status)) {
+          setRows([]);
+          setSync("Access unavailable");
+          setError(e.message);
           return;
         }
-        failures++;
-        setMessage(textOf(error));
+        setError(errorMessage(e));
       }
       if (!ctl.signal.aborted) {
-        setNetwork("reconnecting");
-        retry = window.setTimeout(
-          connect,
-          Math.min(20000, 2000 * Math.max(1, failures)),
-        );
+        setSync("Reconnecting…");
+        timer = window.setTimeout(listen, 2500);
       }
     }
-    void connect();
+    void listen();
     return () => {
       ctl.abort();
-      window.clearTimeout(retry);
+      window.clearTimeout(timer);
     };
-  }, [armed, visible, scope, teamKey, creds?.id, creds?.token, counter]);
+  }, [cycle, visible]);
+  const stamp = rows.find((r) => r.ref === selected)?.updatedAt;
   useEffect(() => {
-    if (!sound) return;
-    const enable = () => {
-      if (!audio.current && window.AudioContext)
-        audio.current = new AudioContext();
-      void audio.current?.resume().catch(() => {});
-    };
-    document.addEventListener("pointerdown", enable, { once: true });
-    document.addEventListener("keydown", enable, { once: true });
-    return () => {
-      document.removeEventListener("pointerdown", enable);
-      document.removeEventListener("keydown", enable);
-    };
-  }, [sound]);
+    wanted.current = selected;
+    setDetail(null);
+    setDetailError("");
+    setReply("");
+    if (!selected) return;
+    const ctl = new AbortController();
+    void request<SupervisorDetail>(detailPath(selected), { signal: ctl.signal })
+      .then((row) => {
+        if (!ctl.signal.aborted) setDetail(row);
+      })
+      .catch((e) => {
+        if (!ctl.signal.aborted) setDetailError(errorMessage(e));
+      });
+    return () => ctl.abort();
+  }, [selected, stamp, cycle]);
+  const incoming = rows.find((r) => r.status === "waiting");
+  useEffect(() => {
+    const ctx = audio.current;
+    if (
+      !sound ||
+      !incoming ||
+      !ctx ||
+      ctx.state !== "running" ||
+      announced.current.has(incoming.ref)
+    )
+      return;
+    announced.current.add(incoming.ref);
+    [640, 835].forEach((hz, index) => {
+      const osc = ctx.createOscillator(),
+        amp = ctx.createGain(),
+        t = ctx.currentTime + index * 0.17;
+      osc.frequency.value = hz;
+      amp.gain.setValueAtTime(0.0001, t);
+      amp.gain.exponentialRampToValueAtTime(0.05, t + 0.015);
+      amp.gain.exponentialRampToValueAtTime(0.0001, t + 0.16);
+      osc.connect(amp).connect(ctx.destination);
+      osc.start(t);
+      osc.stop(t + 0.17);
+      osc.onended = () => {
+        osc.disconnect();
+        amp.disconnect();
+      };
+    });
+  }, [incoming, sound]);
   useEffect(
     () => () => {
       void audio.current?.close().catch(() => {});
     },
     [],
   );
-  useEffect(() => {
-    const signature = scope + "/" + (incoming?.ref || "");
-    if (!incoming || notified.current === signature) return;
-    notified.current = signature;
-    const context = audio.current;
-    if (!sound || !visible || !context || context.state !== "running") return;
-    [640, 835].forEach((frequency, i) => {
-      const oscillator = context.createOscillator(),
-        amplitude = context.createGain(),
-        from = context.currentTime + i * 0.16;
-      oscillator.frequency.value = frequency;
-      amplitude.gain.setValueAtTime(0.0001, from);
-      amplitude.gain.exponentialRampToValueAtTime(0.05, from + 0.018);
-      amplitude.gain.exponentialRampToValueAtTime(0.0001, from + 0.17);
-      oscillator.connect(amplitude);
-      amplitude.connect(context.destination);
-      oscillator.start(from);
-      oscillator.stop(from + 0.18);
-      oscillator.onended = () => {
-        oscillator.disconnect();
-        amplitude.disconnect();
-      };
-    });
-  }, [scope, incoming, sound, visible]);
-  const refresh = useCallback(() => setCounter((c) => c + 1), []);
-  async function unlock(key: string) {
-    const result = await request<InboxResult>("/api/supervisor/inbox", {
-      operatorKey: key,
-    });
-    setData({ scope: "operator", items: result.items });
-    setMessage("");
-    setDismissed("");
-    setTeamKey(key);
-  }
-  function lock() {
-    setTeamKey("");
-    setSelected("");
-    setData({ scope: "", items: [] });
-    setDismissed("");
-  }
-  return {
-    auth,
-    scope,
-    team: Boolean(teamKey),
-    rows,
-    incoming,
-    selected,
-    select: setSelected,
-    network,
-    message,
-    refresh,
-    unlock,
-    lock,
-    sound,
-    toggleSound: () => setSound((s) => !s),
-    dismiss: () => setDismissed(incoming?.ref || ""),
-  };
-}
-type InboxController = ReturnType<typeof useSupervisorInbox>;
-function initialRequested(ref: string) {
-  return new URLSearchParams(location.search).get("escalation") === ref;
-}
-
-export function IncomingHandoff({
-  inbox,
-  onOpen,
-}: {
-  inbox: InboxController;
-  onOpen: () => void;
-}) {
-  const item = inbox.incoming;
-  if (!item) return null;
-  return (
-    <div className="incoming-handoff" role="status">
-      <BellRing size={19} />
-      <div>
-        <strong>Incoming warm handoff</strong>
-        <span>
-          {item.mode === "live" ? "Live call" : "Sandbox call"} · {item.ref}
-          {item.route ? " · " + item.route : ""}
-        </span>
-      </div>
-      <button
-        className="neutral-btn"
-        onClick={() => {
-          inbox.select(item.ref);
-          onOpen();
-        }}
-      >
-        Open handoff <ArrowRight size={13} />
-      </button>
-      <button
-        className="icon-btn"
-        aria-label="Dismiss handoff alert"
-        onClick={inbox.dismiss}
-      >
-        <X size={14} />
-      </button>
-    </div>
-  );
-}
-
-export function SupervisorInbox({
-  inbox,
-  storage,
-  onSession,
-}: {
-  inbox: InboxController;
-  storage: string;
-  onSession: (s: Session) => void;
-}) {
-  const { selected, scope, team, rows } = inbox;
-  const [login, setLogin] = useState(false),
-    [key, setKey] = useState("");
-  const [problem, setProblem] = useState(""),
-    [loginProblem, setLoginProblem] = useState(""),
-    [working, setWorking] = useState(false);
-  const [reply, setReply] = useState("");
-  const [record, setRecord] = useState<{
-    identity: string;
-    value: SupervisorDetail;
-  } | null>(null);
-  const identity = scope + "/" + selected;
-  const detail = record?.identity === identity ? record.value : null;
-  const auth = inbox.auth;
-  const chosen = rows.find((row) => row.ref === selected);
-  const stamp = chosen?.updatedAt || "";
-  const [detailRetry, setDetailRetry] = useState(0);
-  const promptedFor = useRef("");
-  useEffect(() => {
-    if (!scope || !selected) return;
-    const controller = new AbortController();
-    setProblem("");
-    void request<SupervisorDetail>(detailUrl(selected), {
-      operatorKey: auth.operatorKey,
-      sessionId: auth.sessionId,
-      token: auth.token,
-      signal: controller.signal,
-    })
-      .then((value) => {
-        if (!controller.signal.aborted) setRecord({ identity, value });
-      })
-      .catch((err) => {
-        if (!controller.signal.aborted) {
-          setProblem(textOf(err));
-          setRecord(null);
-          if (
-            !team &&
-            initialRequested(selected) &&
-            err instanceof ApiError &&
-            [401, 403, 404].includes(err.status) &&
-            promptedFor.current !== selected
-          ) {
-            promptedFor.current = selected;
-            setLogin(true);
-          }
-        }
-      });
-    return () => controller.abort();
-  }, [
-    scope,
-    selected,
-    identity,
-    auth.operatorKey,
-    auth.sessionId,
-    auth.token,
-    stamp,
-    detailRetry,
-    team,
-  ]);
-  useEffect(() => {
-    setReply("");
-  }, [identity]);
-  async function loginNow(event: FormEvent) {
-    event.preventDefault();
-    setWorking(true);
-    setLoginProblem("");
+  async function toggleSound() {
+    if (sound) {
+      setSound(false);
+      return;
+    }
     try {
-      await inbox.unlock(key.trim());
-      setKey("");
-      setLogin(false);
-    } catch (err) {
-      setLoginProblem(textOf(err));
-    } finally {
-      setWorking(false);
+      audio.current ??= new AudioContext();
+      await audio.current.resume();
+      setSound(true);
+    } catch (e) {
+      setError(errorMessage(e));
     }
   }
-  async function change(action: "takeover" | "message" | "resolve") {
-    if (!detail || working) return;
-    setWorking(true);
-    setProblem("");
+  async function change(action: "message" | "takeover" | "resolve") {
+    if (!selected || busy) return;
+    const target = selected;
+    setBusy(true);
+    setDetailError("");
     try {
-      const value = await request<SupervisorDetail>(
-        detailUrl(detail.item.ref) + "/" + action,
-        { ...auth, data: action === "message" ? { text: reply.trim() } : {} },
+      const next = await request<SupervisorDetail>(
+        detailPath(target) + "/" + action,
+        { data: action === "message" ? { text: reply.trim() } : {} },
       );
-      setRecord({ identity, value });
-      onSession(value.session);
-      if (action === "message") setReply("");
-      inbox.refresh();
-    } catch (err) {
-      setProblem(textOf(err));
+      if (wanted.current === target) {
+        setDetail(next);
+        setReply("");
+      }
+      setRows((old) => old.map((r) => (r.ref === target ? next.item : r)));
+    } catch (e) {
+      if (wanted.current === target) setDetailError(errorMessage(e));
     } finally {
-      setWorking(false);
+      setBusy(false);
     }
   }
-  const active =
-    detail?.item.status === "taken" || detail?.session.status === "supervisor";
   return (
-    <div className="inbox-workspace">
-      <div className="inbox-toolbar">
+    <>
+      <div className="page-intro intro-actions">
         <div>
-          <span className="scope-icon">
-            {team ? <Unlock size={16} /> : <LockKeyhole size={16} />}
-          </span>
-          <div>
-            <strong>
-              {team ? "Team supervisor inbox" : "Current call inbox"}
-            </strong>
-            <small>
-              {storage === "firestore" ? "Firestore" : "Session store"} ·{" "}
-              {inbox.network === "watching"
-                ? "Watching for handoffs"
-                : inbox.network === "loading"
-                  ? "Connecting"
-                  : inbox.network === "reconnecting"
-                    ? "Reconnecting"
-                    : inbox.network === "unavailable"
-                      ? "Unavailable"
-                      : "Idle"}
-            </small>
-          </div>
+          <h1>Supervisor inbox</h1>
+          <p>Review escalations and join callers waiting for a handoff.</p>
         </div>
-        <div>
+        <div className="button-line">
+          <button className="neutral-btn" onClick={toggleSound}>
+            {sound ? <Volume2 size={15} /> : <VolumeX size={15} />}Alerts{" "}
+            {sound ? "on" : "off"}
+          </button>
           <button
-            type="button"
             className="icon-btn"
             aria-label="Refresh inbox"
-            onClick={() => {
-              inbox.refresh();
-              setDetailRetry((v) => v + 1);
-            }}
+            onClick={() => setCycle((v) => v + 1)}
           >
-            <RefreshCw size={14} />
-          </button>
-          <button
-            type="button"
-            className="icon-btn"
-            aria-label={
-              inbox.sound ? "Mute handoff alerts" : "Enable handoff alerts"
-            }
-            aria-pressed={inbox.sound}
-            onClick={inbox.toggleSound}
-          >
-            {inbox.sound ? <Volume2 size={15} /> : <VolumeX size={15} />}
-          </button>
-          <button
-            className="neutral-btn"
-            onClick={() => {
-              if (team) {
-                inbox.lock();
-                setRecord(null);
-              } else {
-                setLoginProblem("");
-                setLogin(true);
-              }
-            }}
-          >
-            {team ? "Lock team inbox" : "Unlock team inbox"}
+            <RefreshCw size={16} />
           </button>
         </div>
       </div>
-      {inbox.message && (
-        <p role="alert" className="inbox-alert">
-          {inbox.message}
+      {error && (
+        <p role="alert" className="error-text">
+          {error}
         </p>
       )}
+      {incoming && (
+        <div className="handoff-note" role="status">
+          <BellRing size={20} />
+          <div>
+            <strong>Incoming warm escalation</strong>
+            <p>
+              {incoming.route} · {incoming.ref}
+            </p>
+          </div>
+          <button
+            className="neutral-btn"
+            onClick={() => setSelected(incoming.ref)}
+          >
+            Review
+          </button>
+        </div>
+      )}
       <div className="inbox-grid">
-        <section className="panel handoff-queue">
-          <SectionTitle
-            title="Handoff queue"
-            icon={Inbox}
-            trailing={<span className="count-label">{rows.length} calls</span>}
-          />
-          {!rows.length ? (
-            <div className="queue-empty">
-              <Bell size={21} />
-              <strong>
-                {inbox.network === "loading"
-                  ? "Loading handoffs…"
-                  : inbox.network === "unavailable"
-                    ? "Inbox unavailable"
-                    : "No handoffs in this inbox"}
-              </strong>
-              <p>
-                {team
-                  ? "Incoming escalations appear here."
-                  : "An escalation from your current session will appear here."}
-              </p>
-            </div>
-          ) : (
-            <ol>
-              {rows.map((row) => (
-                <li key={row.ref}>
+        <section className="card inbox-list">
+          <h2>
+            <Inbox size={19} />
+            Handoff queue
+          </h2>
+          <small className="muted">{sync}</small>
+          {rows.length ? (
+            <ul>
+              {rows.map((r) => (
+                <li key={r.ref}>
                   <button
-                    className={row.ref === selected ? "chosen" : ""}
-                    onClick={() => inbox.select(row.ref)}
-                    aria-pressed={row.ref === selected}
+                    aria-pressed={r.ref === selected}
+                    onClick={() => setSelected(r.ref)}
                   >
-                    <span>
-                      <strong>{row.ref}</strong>
-                      <small>
-                        {row.route || "Service desk"} · {row.mode}
-                      </small>
-                    </span>
-                    <span className={"queue-badge " + row.status}>
-                      {row.status}
-                    </span>
-                    <ChevronRight size={13} />
+                    <strong>{r.route || "Service desk"}</strong>
+                    <small>
+                      {r.ref} · {r.status}
+                    </small>
                   </button>
                 </li>
               ))}
-            </ol>
+            </ul>
+          ) : (
+            <p className="empty-note">No escalations in this queue.</p>
           )}
         </section>
-        <section className="panel case-detail">
-          <SectionTitle
-            title="Call handoff"
-            icon={Headphones}
-            trailing={
-              detail && <span className="count-label">{detail.item.ref}</span>
-            }
-          />
-          {problem && (
-            <p className="inbox-alert" role="alert">
-              {problem}
-              {!team &&
-                " Team supervisors can unlock the team inbox for assigned calls."}
+        <section className="card case-detail">
+          <h2>
+            <Headphones size={19} />
+            Call handoff
+          </h2>
+          {detailError && (
+            <p className="error-text" role="alert">
+              {detailError}
             </p>
           )}
           {!detail ? (
-            <p className="select-case">
-              {selected && !problem
-                ? "Loading the handoff…"
-                : "Select a handoff to see its authorized transcript and service history."}
+            <p className="empty-note">
+              {selected && !detailError
+                ? "Loading case…"
+                : "Select a case to see its conversation and routing receipts."}
             </p>
           ) : (
             <>
-              <div className="case-intro">
-                <div>
-                  <span className={"queue-badge " + detail.item.status}>
-                    {detail.item.status}
-                  </span>
-                  <small>
-                    {detail.item.route || "Service desk"} · {detail.item.mode}
-                  </small>
-                </div>
-                <p>{detail.item.summary || detail.session.summary}</p>
+              <div className="case-title">
+                <strong>{detail.item.route || "Service desk"}</strong>
+                <span className="status-pill">{detail.item.status}</span>
               </div>
-              {!!detail.item.risks?.length && (
-                <ul className="case-risks">
-                  {detail.item.risks.map((risk, i) => (
-                    <li key={i}>
-                      <AlertTriangle size={14} />
-                      {risk.detail}
-                    </li>
-                  ))}
-                </ul>
-              )}
-              {(detail.item.dispatches || []).map((r, i) => (
-                <div className="dispatch-proof" key={i}>
+              <p>{detail.item.ref}</p>
+              <p>{detail.item.summary}</p>
+              {detail.item.risks?.map((risk, i) => (
+                <p key={i} className="note">
+                  {risk.detail}
+                </p>
+              ))}
+              {detail.item.dispatches?.map((r, i) => (
+                <div key={i} className="dispatch">
                   <strong>
                     {r.name || r.provider} · {r.status}
                   </strong>
@@ -577,102 +271,68 @@ export function SupervisorInbox({
                 </div>
               ))}
               <div className="case-transcript">
-                <h3>Call transcript</h3>
-                {detail.session.transcript?.length ? (
-                  <ol>
-                    {detail.session.transcript.map((line, i) => (
-                      <li key={line.id || i}>
-                        <div>
-                          <strong>{line.speaker}</strong>
-                          <time>{clockTime(line.time)}</time>
-                        </div>
-                        <p>{line.text}</p>
-                      </li>
-                    ))}
-                  </ol>
-                ) : (
-                  <p>No transcript entries yet.</p>
-                )}
+                {detail.session.transcript?.map((line, i) => (
+                  <div
+                    className={"utterance " + line.speaker}
+                    key={line.id || i}
+                  >
+                    <div>
+                      <strong>{line.speaker}</strong>
+                      <time>{clockTime(line.time)}</time>
+                    </div>
+                    <p>{line.text}</p>
+                  </div>
+                ))}
               </div>
               {detail.item.status === "waiting" && (
                 <button
-                  className="primary-btn case-action"
-                  disabled={working}
+                  className="primary-btn"
+                  disabled={busy}
                   onClick={() => change("takeover")}
                 >
-                  <Headphones size={14} />
-                  Take over call
+                  <Headphones size={16} />
+                  Accept &amp; take over call
                 </button>
               )}
-              {active && (
-                <form
-                  className="supervisor-reply"
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    if (reply.trim()) void change("message");
-                  }}
-                >
-                  <label>
-                    Supervisor message
+              {["taken", "accepted"].includes(detail.item.status) && (
+                <>
+                  <form
+                    className="message-entry"
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      if (reply.trim()) void change("message");
+                    }}
+                  >
                     <input
+                      aria-label="Supervisor reply"
+                      placeholder="Reply to the caller…"
+                      required
                       maxLength={1800}
                       value={reply}
                       onChange={(e) => setReply(e.target.value)}
-                      placeholder="Reply to the caller"
                     />
-                  </label>
-                  <div>
                     <button
-                      className="primary-btn"
-                      disabled={!reply.trim() || working}
+                      className="send-btn"
+                      aria-label="Send reply"
+                      disabled={busy || !reply.trim()}
                     >
-                      <Send size={14} /> Send reply
+                      <Send size={16} />
                     </button>
-                    <button
-                      type="button"
-                      className="neutral-btn"
-                      disabled={working}
-                      onClick={() => change("resolve")}
-                    >
-                      <CheckCheck size={14} /> Resolve handoff
-                    </button>
-                  </div>
-                </form>
+                  </form>
+                  <button
+                    className="neutral-btn"
+                    disabled={busy}
+                    onClick={() => change("resolve")}
+                  >
+                    <Check size={15} />
+                    Resolve case
+                  </button>
+                </>
               )}
             </>
           )}
         </section>
       </div>
-      {login && (
-        <Modal
-          title="Unlock team inbox"
-          onClose={() => {
-            setLogin(false);
-            setKey("");
-          }}
-        >
-          <form className="operator-form" onSubmit={loginNow}>
-            <p>
-              Enter the supervisor key for this workspace to view escalated
-              calls across sessions.
-            </p>
-            <label>
-              Supervisor key
-              <input
-                autoFocus
-                autoComplete="off"
-                type="password"
-                value={key}
-                onChange={(e) => setKey(e.target.value)}
-              />
-            </label>
-            {loginProblem && <p role="alert">{loginProblem}</p>}
-            <button className="primary-btn" disabled={working || !key.trim()}>
-              <Unlock size={14} /> Unlock inbox
-            </button>
-          </form>
-        </Modal>
-      )}
-    </div>
+    </>
   );
 }

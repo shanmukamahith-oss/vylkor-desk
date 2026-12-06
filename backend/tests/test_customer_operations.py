@@ -1,0 +1,187 @@
+from collections import Counter
+from copy import deepcopy
+from email import message_from_bytes, policy
+import base64
+import json
+
+import httpx
+import pytest
+
+from backend.service import Desk, DeskError
+from backend.storage import MemoryStore
+from vylkor_mcp import ToolError, ToolHub
+from vylkor_mcp.common import public_ref
+from vylkor_mcp.mail import booking_message
+
+SLOT = "2099-02-11T10:00:00+05:30"
+PROFILE = {"uid":"sub-10","email":"owner@example.invalid","name":"Nila Kumar","phone":"+919876543210",
+           "address":{"line1":"7","street":"Lake Street","landmark":"North Gate","city":"Chennai","state":"Tamil Nadu","pincode":"600010"},
+           "location":{"lat":13.1,"lng":80.2},"updatedAt":"2026-12-06"}
+
+
+class Records(MemoryStore):
+    name="firestore"
+
+
+@pytest.fixture
+def desk(monkeypatch):
+    monkeypatch.setenv("VYLKOR_CONNECTORS","live")
+    monkeypatch.setenv("GOOGLE_CALENDAR_ID","test-dispatch")
+    monkeypatch.setenv("PUBLIC_BASE_URL","https://service.example.invalid")
+    monkeypatch.setenv("GOOGLE_PROOF_FOLDER_ID","public-proof")
+    monkeypatch.setenv("GOOGLE_SHEET_ID","ledger")
+    monkeypatch.setenv("GOOGLE_SLIDES_ID","week")
+    monkeypatch.setenv("GOOGLE_DISPATCH_TO","field@example.invalid")
+    store=Records()
+    store.resources["users",PROFILE["uid"]]=deepcopy(PROFILE)
+    return Desk(store)
+
+
+async def prepare(desk):
+    sid=(await desk.create(customer_profile=PROFILE))["id"]
+    await desk.message(sid,"My TV has no display.")
+    await desk.message(sid,"The power light is on. I can hear sound.")
+    await desk.message(sid,"I still cannot see the menu. Book a specialist visit for 2099-02-11 at 10 AM.")
+    return sid
+
+
+@pytest.mark.parametrize(("fail_doc","fail_mirror"),[(False,False),(True,False),(False,True)])
+async def test_end_to_end_customer_booking_lookup_and_parallel_mails(desk,monkeypatch,fail_doc,fail_mirror):
+    attempts=Counter()
+    messages={}
+    async def verify(self,name,args,sid):
+        attempts[name]+=1
+        if name=="book_dispatch":
+            return {"eventId":"calendar11","ticketId":args["ticketId"],"slot":args["slot"],"htmlLink":"https://www.google.com/calendar/event?eid=verified"}
+        if name=="publish_visit_reference":
+            if fail_mirror:
+                raise ToolError("Public link unavailable.")
+            return {"eventId":"public-reference-day","url":"https://www.google.com/calendar/event?eid=publicopaque"}
+        if name=="append_ledger":
+            return {"updatedRange":"Service!A3:D3","rowNumber":3,"url":"https://docs.google.com/spreadsheets/d/ledger/edit#gid=0"}
+        if name=="create_service_document":
+            if fail_doc:
+                raise ToolError("Document needs reconciliation.")
+            return {"documentId":"doc11","url":"https://docs.google.com/document/d/doc11/edit",
+                    "policySource":{"url":"https://docs.google.com/document/d/tv-procedure/edit"}}
+        assert name in {"send_receipt","send_dispatch"}
+        def provider(req):
+            msg=message_from_bytes(base64.urlsafe_b64decode(json.loads(req.content)["raw"]),policy=policy.default)
+            messages[name]=msg
+            return httpx.Response(200,json={"id":"accepted-"+name})
+        monkeypatch.setenv("GOOGLE_WORKSPACE_ACCESS_TOKEN","test-transport")
+        return await original(ToolHub(context=self.context,transport=httpx.MockTransport(provider)),name,args,sid)
+    original=ToolHub.execute
+    monkeypatch.setattr(ToolHub,"execute",verify)
+    sid=await prepare(desk)
+    state=await desk.store.get(sid)
+    assert "Chennai" in state["transcript"][-1]["text"] and "3210" in state["transcript"][-1]["text"]
+    assert not attempts
+    with pytest.raises(DeskError,match="agreement"):
+        await desk.invoke(sid,"book_service_visit",{"appliance":"television","slot":SLOT})
+    await desk.message(sid,"Yes please book it.")
+    state=await desk.store.get(sid)
+    result=next(a["payload"]["result"] for a in state["actions"] if a["tool"]=="book_service_visit")
+    assert result["bookingVerified"] and result["success"] is (not fail_doc and not fail_mirror) and result["workspaceToolMs"]>=0
+    tid=result["ticketId"];ref=public_ref(sid)
+    assert (await desk.store.public_visit(ref))=={"reference":ref,"slot":SLOT,"status":"scheduled"}
+    history=await desk.store.read_customer_records(PROFILE["uid"])
+    assert {r["kind"] for r in history}=={"booking","ticket"} and all(r["ticketId"]==tid for r in history)
+    later=(await desk.create(customer_profile=PROFILE))["id"]
+    lookup=await desk.invoke(later,"get_ticket_status",{"ticket_id":tid})
+    assert lookup["found"] and "scheduled" in lookup["confirmation"] and lookup["externalId"]==tid
+    other=(await desk.create(customer_profile={**PROFILE,"uid":"another","email":"another@example.invalid"}))["id"]
+    assert (await desk.invoke(other,"get_ticket_status",{"ticket_id":tid}))["found"] is False
+    assert not (await desk.invoke(other,"get_ticket_status",{"user_email":PROFILE["email"]}))["success"]
+    same=await desk.invoke(sid,"book_service_visit",{"appliance":"television","slot":SLOT})
+    assert same["ticketId"]==tid and all(v==1 for v in attempts.values())
+    if fail_doc:
+        assert result["status"]=="partial" and messages=={}
+        return
+    customer, field=messages["send_receipt"],messages["send_dispatch"]
+    assert customer["To"]==PROFILE["email"] and field["To"]=="field@example.invalid"
+    assert customer["Cc"]==field["Cc"]=="shanmukamahith@gmail.com"
+    html=customer.get_body(preferencelist=("html",)).get_content()
+    if fail_mirror:
+        assert "pending verification" in html.casefold() and "eid=publicopaque" not in html and result["status"]=="partial"
+    else:
+        assert "Public Calendar event" in html and "eid=publicopaque" in html
+    for needle in ("Nila Kumar","Lake Street","+919876543210","Chennai","television","2099",ref,tid,"calendar.google.com/calendar/render?",
+                   "doc11","drive.google.com/drive/folders/public-proof","presentation/d/week","spreadsheets/d/ledger","https://www.google.com/maps/search/","event?eid=verified"):
+        assert needle in html
+    (ics,)=list(customer.iter_attachments())
+    assert ics.get_filename().endswith(".ics")
+    assert b"DTSTART:20990211T043000Z" in ics.get_payload(decode=True)
+    assert field["Subject"].startswith("[VYLKOR DISPATCH]") and "tel:+919876543210" in field.get_body(preferencelist=("html",)).get_content()
+    assert "tv-procedure" in field.get_body(preferencelist=("html",)).get_content()
+
+
+async def test_changed_profile_requires_new_agreement_before_any_provider_write(desk):
+    sid=await prepare(desk)
+    desk.store.resources["users",PROFILE["uid"]]["phone"]="+919111119999"
+    result=await desk.message(sid,"Yes please book.")
+    assert "profile changed" in result["transcript"][-1]["text"]
+    assert not any(a["tool"]=="book_service_visit" for a in result["actions"])
+    offer=await desk.invoke(sid,"prepare_service_visit",{"appliance":"television","slot":SLOT})
+    assert "9999" in offer["confirmation"]
+
+
+async def test_first_contact_fix_observed_only_after_troubleshooting(desk):
+    sid=(await desk.create(customer_profile=PROFILE))["id"]
+    q=await desk.message(sid,"My TV has no display.")
+    assert "standby light" in q["transcript"][-1]["text"]
+    q=await desk.message(sid,"The standby light is on and the selected input is HDMI 3.")
+    assert "select the input" in q["transcript"][-1]["text"]
+    assert not (await desk.invoke(sid,"record_first_contact_fix",{"appliance":"television","resolution":"Fixed"}))["success"]
+    q=await desk.message(sid,"It works now.")
+    assert q["status"]=="completed" and q["actions"][-1]["success"]
+    m=await desk.metrics("live",fresh=True)
+    assert m["firstContactFixPct"]==100 and m["completed"]==1
+
+
+async def test_overlapping_calendar_claims_are_serialized(desk):
+    await desk._reserve_slot("a",SLOT)
+    await desk._reserve_slot("a",SLOT)
+    with pytest.raises(ToolError,match="overlaps"):
+        await desk._reserve_slot("b",SLOT.replace("10:00","10:30"))
+    await desk._reserve_slot("b",SLOT.replace("10:00","11:00"))
+
+
+async def test_weekly_deck_refresh_observes_current_metrics_and_deduplicates_same_tool_call(desk,monkeypatch):
+    writes=[]
+    async def deck_provider(self,name,args,sid):
+        assert name=="generate_slides"
+        writes.append(args["metrics"]["completed"])
+        return {"presentationId":"weekly-report","url":"https://docs.google.com/presentation/d/weekly-report/edit"}
+    monkeypatch.setattr(ToolHub,"execute",deck_provider)
+    sid=(await desk.create(customer_profile=PROFILE))["id"]
+    first=await desk.invoke(sid,"generate_slides",{},call_id="first")
+    same=await desk.invoke(sid,"generate_slides",{},call_id="first")
+    assert same==first and writes==[0]
+    second=(await desk.create(customer_profile=PROFILE))["id"]
+    await desk.message(second,"My TV has no display.")
+    await desk.message(second,"The menu appears on another input.")
+    await desk.message(second,"It works now.")
+    refreshed=await desk.invoke(sid,"generate_slides",{},call_id="deliberate-refresh")
+    assert refreshed["success"] and refreshed["metrics"]["completed"]==1 and writes==[0,1]
+
+
+@pytest.mark.asyncio
+async def test_latest_booking_preserves_type_among_newer_unrelated_cases(desk):
+    owner = PROFILE["uid"]
+    store = desk.store
+    store.resources["bookings","VD-OLDER"] = {"customerUid":owner, "reference":"VD-OLDER", "ticketId":"VKT-OLDER", "status":"scheduled",
+                                            "slot":SLOT, "queue":"Technical Specialist Dispatch", "updatedAt":"2035-01-01"}
+    store.resources["tickets","VKT-OLDER"] = {"customerUid":owner, "ticketId":"VKT-OLDER", "state":"open",
+                                              "latestUpdate":"Specialist confirmed access.", "updatedAt":"2035-01-02"}
+    for index in range(105):
+        key = f"VKT-NEW{index}"
+        store.resources["tickets",key] = {"customerUid":owner, "ticketId":key, "state":"open", "updatedAt":"2035-02-01"}
+    session = (await desk.create(customer_profile=PROFILE))["id"]
+    response = await desk.message(session,"What happened to my last booking?")
+    result = response["actions"][-1]["payload"]["result"]
+    assert result["found"] and result["externalId"] == "VKT-OLDER"
+    assert "scheduled" in result["confirmation"] and "Specialist confirmed access." in result["confirmation"]
+    assert {r["ticketId"] for r in result["records"]} == {"VKT-OLDER"}
+    exact = await desk.invoke(session,"get_ticket_status",{"ticket_id":"VKT-NEW0"})
+    assert exact["found"] and "Assigned to" not in exact["confirmation"]

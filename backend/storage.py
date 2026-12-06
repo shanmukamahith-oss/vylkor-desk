@@ -22,13 +22,17 @@ def now() -> str:
 
 
 def counters(doc: Doc) -> dict[str, int]:
+    resolved = doc["status"] in {"completed", "resolved"}
+    qualified = resolved and (doc.get("_fixed") is not None or bool(doc.get("escalation")))
+    fixed = qualified and not doc.get("escalation") and doc.get("_fixed") is True
     return dict(calls=int(doc["status"] != "ready"), completed=int(doc["status"] in {"completed", "resolved"}),
-                knownOutcomes=int(doc.get("_fixed") is not None), fixed=int(doc.get("_fixed") is True),
+                knownOutcomes=int(qualified), fixed=int(bool(fixed)),
                 latencySum=doc["_latencySum"], latencyCount=doc["_latencyCount"])
 
 
 def daily_key(doc: Doc) -> str:
-    return f'{doc["mode"]}-{doc["createdAt"][:10]}'
+    scope = "customer" if doc.get("customerUid") else doc["mode"]
+    return f'{scope}-{doc["createdAt"][:10]}'
 
 
 def recent_keys(mode: str) -> list[str]:
@@ -59,7 +63,7 @@ def provider_updates(old: Doc, new: Doc) -> dict[str, Doc]:
         for key in keys:
             proofs[key] = {"provider": key, "externalId": external, "timestamp": stamp, "sourceMode": source}
     previous = {a["id"]: (a.get("success"), a.get("timestamp")) for a in old.get("actions", [])}
-    names = {"book_dispatch": ("calendar",), "append_ledger": ("sheets",), "send_receipt": ("gmail",),
+    names = {"book_dispatch": ("calendar",), "append_ledger": ("sheets",), "send_receipt": ("gmail",), "send_dispatch": ("gmail",),
              "create_service_document": ("docs", "drive"), "generate_slides": ("slides",)}
     for action in new["actions"]:
         if not action.get("success") or action.get("mode") != "live" or previous.get(action["id"]) == (True, action.get("timestamp")):
@@ -72,7 +76,7 @@ def provider_updates(old: Doc, new: Doc) -> dict[str, Doc]:
         elif name in {"check_appliance_sensors", "soft_reset_appliance"}:
             keys = ("home", "firestore") if source == "firestore-device-state" else ("home",)
         elif name in {"create_ticket", "update_ticket"}:
-            keys = ("ticketing", "firestore") if source == "firestore-ticket" else ("ticketing", "zendesk")
+            keys = ("ticketing", "firestore")
         if result.get("externalId"):
             add(keys, result["externalId"], result["timestamp"], source)
     before, case = old.get("escalation") or {}, new.get("escalation") or {}
@@ -81,10 +85,40 @@ def provider_updates(old: Doc, new: Doc) -> dict[str, Doc]:
             add(("firestore",), case["reference"], case["createdAt"], "firestore-escalation")
         known = {r["id"] for r in before.get("dispatches", []) if r.get("success")}
         for item in case.get("dispatches", []):
-            if item.get("success") and item["id"] not in known and item.get("externalId"):
-                add(({"ledger": "sheets", "gmail": "gmail", "zendesk": "zendesk", "calendar": "calendar"}[item["name"]],),
+            if item.get("success") and item["id"] not in known and item.get("externalId") and item["name"] in {"ledger","gmail","calendar"}:
+                add(({"ledger": "sheets", "gmail": "gmail", "calendar": "calendar"}[item["name"]],),
                     item["externalId"], item["timestamp"])
     return proofs
+
+
+def customer_history(uid: str, rows: list[tuple[str, Doc]], reference: str | None = None) -> list[Doc]:
+    history: list[Doc] = []
+    for collection, row in rows:
+        if not uid or row.get("customerUid") != uid:
+            continue
+        if reference and reference.upper() not in {row.get("ticketId"), row.get("reference")}:
+            continue
+        history.append({
+            "kind": {"tickets":"ticket", "bookings":"booking", "escalations":"escalation"}[collection],
+            **({"callerConnected": row["callerConnected"]} if collection == "escalations" and "callerConnected" in row else {}),
+            **{k:row[k] for k in ("ticketId","reference","slot","appliance","assignedSpecialist") if row.get(k)},
+            "status":row.get("status") or row.get("state", "open"),
+            "queue":row.get("queue") or row.get("route") or "",
+            "latestUpdate":row.get("latestUpdate") or row.get("issue") or row.get("confirmation", ""),
+            "updatedAt":row.get("updatedAt") or row.get("createdAt", ""),
+        })
+    return sorted(history, key=lambda item: item["updatedAt"], reverse=True)
+
+
+def verify_booking_owner(ticket: Doc, booking: Doc) -> None:
+    if not booking["customerUid"] or any(ticket.get(k) != booking[k] for k in ("customerUid", "sessionId", "ticketId")):
+        raise ValueError("Booking ownership does not match the ticket.")
+
+
+def public_visit_fields(row: Doc, reference: str) -> Doc:
+    if not row.get("slot") or row.get("reference") != reference:
+        raise KeyError(reference)
+    return {"reference":reference, "slot":row["slot"], "status":row.get("status", "scheduled")}
 
 
 class Store(Protocol):
@@ -94,6 +128,9 @@ class Store(Protocol):
     async def update(self, sid: str, change: Change) -> Doc: ...
     async def totals(self, mode: str) -> dict[str, int]: ...
     async def resource(self, collection: str, key: str, change: Change) -> Doc: ...
+    async def record_booking(self, booking: Doc) -> None: ...
+    async def read_customer_records(self, uid: str, ticket_id: str | None = None) -> list[Doc]: ...
+    async def public_visit(self, reference: str) -> Doc: ...
     async def inbox(self, limit: int) -> list[Doc]: ...
     async def escalation_by_reference(self, ref: str) -> Doc: ...
     async def provider_proofs(self) -> dict[str, Doc]: ...
@@ -146,6 +183,20 @@ class MemoryStore:
         change(value)
         self.resources[(collection, key)] = value
         return copy.deepcopy(value)
+
+    async def record_booking(self, booking: Doc) -> None:
+        ticket = self.resources[("tickets", booking["ticketId"])]
+        verify_booking_owner(ticket, booking)
+        self.resources[("bookings",booking["reference"])] = copy.deepcopy(booking)
+        ticket.update(state="scheduled",slot=booking["slot"],latestUpdate=booking["latestUpdate"],updatedAt=booking["updatedAt"])
+
+    async def read_customer_records(self, uid: str, ticket_id: str | None = None) -> list[Doc]:
+        rows = [(collection, value) for (collection, _), value in self.resources.items() if collection in {"tickets","bookings"}]
+        rows.extend(("escalations", value) for value in self.escalations.values())
+        return customer_history(uid, rows, ticket_id)
+
+    async def public_visit(self, reference: str) -> Doc:
+        return public_visit_fields(self.resources.get(("bookings", reference), {}), reference)
 
     async def inbox(self, limit: int) -> list[Doc]:
         return copy.deepcopy(sorted(self.escalations.values(), key=lambda row: row["updatedAt"], reverse=True)[:limit])
@@ -236,7 +287,7 @@ class FirestoreStore:
 
 
     async def resource(self, collection: str, key: str, change: Change) -> Doc:
-        if collection not in {"vylkor_devices", "vylkor_tickets"}:
+        if collection not in {"tickets", "bookings", "vylkor_dispatch_slots"}:
             raise ValueError("Unknown resource collection.")
         ref = self.client.collection(collection).document(key)
         def commit(transaction: Any) -> None:
@@ -248,6 +299,34 @@ class FirestoreStore:
                 transaction.set(ref, result)
         await asyncio.to_thread(firestore.transactional(commit), self.client.transaction())
         return self.value(await asyncio.to_thread(ref.get))
+
+    async def record_booking(self, booking: Doc) -> None:
+        ticket = self.client.collection("tickets").document(booking["ticketId"])
+        visit = self.client.collection("bookings").document(booking["reference"])
+        def commit(transaction: Any) -> None:
+            current = self.value(ticket.get(transaction=transaction))
+            verify_booking_owner(current, booking)
+            existing = visit.get(transaction=transaction)
+            if existing.exists:
+                verify_booking_owner(self.value(existing), booking)
+            transaction.set(visit,booking)
+            transaction.update(ticket,{"state":"scheduled","slot":booking["slot"],"latestUpdate":booking["latestUpdate"],"updatedAt":booking["updatedAt"]})
+        await asyncio.to_thread(firestore.transactional(commit), self.client.transaction())
+
+    async def read_customer_records(self, uid: str, ticket_id: str | None = None) -> list[Doc]:
+        from google.cloud.firestore_v1.base_query import FieldFilter
+        if not uid:
+            return []
+        def read(collection: str) -> list[tuple[str, Doc]]:
+            # Each query requires only the built-in uid equality index.
+            query = self.client.collection(collection).where(filter=FieldFilter("customerUid", "==", uid))
+            return [(collection, self.value(row)) for row in query.stream()]
+        groups = await asyncio.gather(*(asyncio.to_thread(read, c) for c in ("tickets", "bookings", "escalations")))
+        return customer_history(uid, [row for group in groups for row in group], ticket_id)
+
+    async def public_visit(self, reference: str) -> Doc:
+        snapshot = await asyncio.to_thread(self.client.collection("bookings").document(reference).get)
+        return public_visit_fields(snapshot.to_dict() or {}, reference)
 
     def _inbox_query(self, limit: int) -> Any:
         return self.escalations.order_by("updatedAt", direction=firestore.Query.DESCENDING).limit(limit)

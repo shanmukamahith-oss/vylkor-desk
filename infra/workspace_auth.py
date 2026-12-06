@@ -123,18 +123,6 @@ def authorize(vault: Vault, client: dict[str, str], port: int) -> None:
 
 def initialize_runtime(vault: Vault) -> None:
     names = vault.names()
-    key_path = ROOT / ".local" / "operator-key"
-    key_path.parent.mkdir(exist_ok=True)
-    if PREFIX + "operator-key" in names:
-        key = vault.read("operator-key")
-        if key_path.exists() and not hmac.compare_digest(key, key_path.read_text().strip()):
-            raise RuntimeError("Local operator key differs from the project. Reconcile it before continuing.")
-    else:
-        key = key_path.read_text().strip() if key_path.exists() else secrets.token_urlsafe(32)
-    if not key_path.exists():
-        with os.fdopen(os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as out:
-            out.write(key)
-    vault.put("operator-key", key)
     email = vault.read("supervisor-email") if PREFIX + "supervisor-email" in names else vault.account
     vault.put("supervisor-email", email)
 

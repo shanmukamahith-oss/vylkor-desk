@@ -48,8 +48,11 @@ def slides_from_metrics(metrics: JSON) -> JSON:
         raise ToolError("Completed calls cannot exceed the call count.")
     fix, latency = metrics.get("firstContactFixPct"), metrics.get("avgLatencyMs")
     return {
-        "title": "Vylkor Desk · Weekly operations",
+        "title": "Vylkor Desk — Weekly Operations Report",
         "slides": [
+            {"title": "Vylkor Desk — Weekly Operations Report", "bullets": [
+                "Team Genz Innovators · Live GCP & Workspace Telemetry · Last updated " +
+                datetime.now(IST).strftime("%d %b %Y, %I:%M %p IST")]},
             {"title": "Service volume", "bullets": [f"Sessions in this reporting scope: {calls}",
                                                     f"Completed sessions: {completed}"]},
             {"title": "Service quality", "bullets": [

@@ -1,10 +1,5 @@
-import {
-  BookOpenCheck,
-  ChevronDown,
-  ExternalLink,
-  PlugZap,
-} from "lucide-react";
-import type { ConnectorReport, Receipt, ToolAction } from "./session";
+import { BookOpenCheck, ExternalLink } from "lucide-react";
+import type { Receipt, ToolAction } from "./session";
 import { clockTime } from "./session";
 
 export function safeProofUrl(value: unknown) {
@@ -12,7 +7,7 @@ export function safeProofUrl(value: unknown) {
   try {
     const u = new URL(value);
     if (u.protocol !== "https:" || u.username || u.password) return null;
-    const trusted = ["google.com", "googleapis.com", "zendesk.com"];
+    const trusted = ["google.com", "googleapis.com"];
     if (
       u.origin !== location.origin &&
       !trusted.some(
@@ -40,98 +35,6 @@ function ProofLink({ url, label }: { url: unknown; label: string }) {
   ) : null;
 }
 
-export function ConnectorBar({
-  report,
-  error,
-  onRefresh,
-}: {
-  report: ConnectorReport | null;
-  error: string;
-  onRefresh: () => void;
-}) {
-  const links = report?.proofLinks;
-  return (
-    <section className="provider-status" aria-label="Live connector status">
-      <details>
-        <summary>
-          <span className="provider-status-title">
-            <PlugZap size={15} /> Live connectors
-          </span>
-          <span className="connector-count">
-            {report
-              ? report.connectors.filter((c) => c.status === "verified")
-                  .length +
-                " / " +
-                report.connectors.length +
-                " verified"
-              : error
-                ? "Status unavailable"
-                : "Checking"}
-          </span>
-          <ChevronDown size={14} />
-        </summary>
-        <div className="provider-details">
-          {error && <p role="status">{error}</p>}
-          <dl>
-            {report?.connectors.map((c) => (
-              <div key={c.id}>
-                <dt>{c.label || c.id}</dt>
-                <dd>
-                  <span className={"provider-health " + c.status}>
-                    <i />
-                    {c.status === "verified"
-                      ? "Verified live"
-                      : c.status === "configured"
-                        ? "Configured"
-                        : "Unavailable"}
-                  </span>
-                  {c.verifiedAt && (
-                    <small>Checked {clockTime(c.verifiedAt)}</small>
-                  )}
-                  {c.detail && <small>{c.detail}</small>}
-                </dd>
-              </div>
-            ))}
-          </dl>
-          <button className="plain-link" onClick={onRefresh}>
-            Refresh status
-          </button>
-        </div>
-      </details>
-      {!!report?.connectors.length && (
-        <ul className="status-chips">
-          {report.connectors.map((c) => (
-            <li
-              key={c.id}
-              className={"provider-health " + c.status}
-              title={c.detail || c.label}
-            >
-              <i />
-              <strong>{c.label || c.id}</strong>
-              <span>
-                {c.status === "verified"
-                  ? "Verified live"
-                  : c.status === "configured"
-                    ? "Configured"
-                    : "Unavailable"}
-              </span>
-            </li>
-          ))}
-        </ul>
-      )}
-      <div className="public-proofs" aria-label="Public demo evidence">
-        {links?.folder && (
-          <ProofLink url={links.folder} label="Public evidence folder" />
-        )}
-        {links?.sheet && <ProofLink url={links.sheet} label="Service ledger" />}
-        {links?.doc && <ProofLink url={links.doc} label="Service document" />}
-        {links?.slides && (
-          <ProofLink url={links.slides} label="Weekly slides" />
-        )}
-      </div>
-    </section>
-  );
-}
 function idOf(receipt: Receipt) {
   if (receipt.externalId != null && String(receipt.externalId))
     return String(receipt.externalId);
@@ -172,15 +75,7 @@ export function ActionProof({ action }: { action: ToolAction }) {
     proofUrl: action.proofUrl || result?.proofUrl,
     data: action.data || result?.data,
   };
-  const sourceMode = String(
-    result?.sourceMode || receipt.data?.sourceMode || "",
-  );
-  const sourceLabel =
-    sourceMode === "firestore-device-state"
-      ? "Firestore prototype device state"
-      : ["local-export", "illustrative-prototype-policy"].includes(sourceMode)
-        ? "Local SOP source"
-        : "Provider-confirmed action";
+  const sourceLabel = "Provider-confirmed action";
   const started = action.startedAt || action.time;
   const finished =
     action.finishedAt ||

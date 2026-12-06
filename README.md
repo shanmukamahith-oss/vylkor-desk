@@ -1,93 +1,68 @@
 # Vylkor Desk
 
-A voice-enabled appliance service desk for a caller, a storefront kiosk, a field technician and the supervisor supporting them. Listen to a Hinglish service request, interrupt it to change the appointment, inspect the tool receipts, and take over a high-risk call.
+[Open Vylkor Desk](https://vylkor-desk-491565698054.us-central1.run.app) · [Service ledger](https://docs.google.com/spreadsheets/d/1IikIGv4IQaVE3hZhgaLT66SSHL3Rd-BZui6lhF2NpQo/edit) · [Weekly operations report](https://docs.google.com/presentation/d/10PG2xrWS4t_X1vxiJKlluKM8Fc5-2iAc4dMR7eF_tKo/edit) · [Service documents](https://drive.google.com/drive/folders/1lyFSNBZK0ntlnhbaeoImmFvljR3ExrdC)
 
-**Build with Google Gemini · PS 03, Customer & Frontline Voice Agents**
+Vylkor Desk helps customers troubleshoot appliances, arrange a technical specialist visit, and track an existing complaint by voice or text. Genz Innovators built the service for Build with Google Gemini, PS 03.
 
-**Team** Genz Innovators · **Team leader** Medam Shanmuka Mahith
+![Vylkor Desk customer sign-in and supported appliances](docs/customer-portal.png)
 
-![Live supervisor inbox showing the synthetic safety handoff before takeover](docs/live-handoff.png)
+## Getting service
 
-[Open the live Cloud Run console](https://vylkor-desk-491565698054.us-central1.run.app) · [Service health](https://vylkor-desk-491565698054.us-central1.run.app/api/health)
+1. Open the customer portal and choose **Sign in with Google**. The customer client uses basic Google identity. Enter your service phone number and address. You can also attach coordinates with the location picker.
+2. Start a call or type an issue. The representative uses your profile and recent service records, asks diagnostic questions and offers safe checks. If a specialist visit is appropriate, confirm the address and requested slot. For a previous complaint, ask about its ticket ID or your latest booking.
+3. A confirmed visit produces a Firestore ticket, Calendar event, service summary and ledger row. The customer receives an HTML email with an Add to Google Calendar link and an ICS attachment. The dispatch team receives the job details, contact number and navigation link. Booking, dispatch and escalation mail copies the configured service owner.
+4. A high-value refund, safety issue, sustained anger or request for a human routes to the appropriate supervisor. The customer can continue speaking in standby. If the connection breaks while waiting, the signed-in customer can reopen the same case from **My tickets & bookings**. An authorized supervisor can accept the call and reply through the console. Ticket and booking history is private to the signed-in customer.
 
-[Public proof folder](https://drive.google.com/drive/folders/1lyFSNBZK0ntlnhbaeoImmFvljR3ExrdC) · [Service & escalation ledger](https://docs.google.com/spreadsheets/d/1IikIGv4IQaVE3hZhgaLT66SSHL3Rd-BZui6lhF2NpQo/edit) · [Weekly operations deck](https://docs.google.com/presentation/d/10PG2xrWS4t_X1vxiJKlluKM8Fc5-2iAc4dMR7eF_tKo/edit) · [Sample policy document](https://docs.google.com/document/d/1-EsEw6k9T1YPh9kzoJ-qmhIQepxJu7NTSB-kdOATBlw/edit)
+Calls use Gemini Live’s Kore voice throughout. The browser streams 20 ms, 16 kHz microphone frames and schedules 24 kHz playback. The voice panel displays model first-byte time and booking workflow duration separately. First byte measures the first native function call or audio output for that turn. A prepared audio cue uses the same call’s Kore voice while booking runs.
 
-## Try the prototype
-
-1. Choose **Start live judge demo**, then enable the microphone. Ask “Mera AC cooling nahi kar raha, kal subah 10 baje technician bhej do.” Choose a free appointment time if that slot is already booked.
-2. Expand the **MCP execution console** to inspect the real ticket, Calendar event, public Sheet row and service document. Gmail returns an acceptance ID. The demo sends mail only to the configured mailbox. A booking error or partial result remains visible.
-3. In a fresh call, open a paired supervisor window, then request a ₹6,500 refund. The caller stays in warm standby while Firestore pushes the case to the second window. Inspect the routing receipts and choose **Accept & Take Over Call**. An operator key opens the team-wide inbox. A guest sees only their own case.
-4. Ask for device diagnostics, a soft reset, the AC warranty, or the weekly operations deck to exercise the other providers. Device state and tickets persist in Firestore. The deck uses seven days of Firestore counts.
-5. **Golden demo** and the scripted escalation are repeatable sandbox scenarios. Their synthetic receipts are explicitly labeled.
-
-The anonymous judge allowance is shared across the service and resets at midnight UTC. Each call has a 280-second voice limit. Public demo files contain service references, appliance categories, times and aggregate counts. The operational Drive folder, calendar, mail and transcripts require the appropriate account or session capability.
-
-## Run locally
-
-Use Python 3.12 and Node.js 22 with npm. Linux live voice also needs the `espeak-ng` executable for verified speech readback. The Cloud Run image includes it. One process serves the compiled console, API, SSE and WebSockets. The default local configuration needs no cloud credentials.
-
-```sh
-./run-local.sh
-```
-
-Open **http://127.0.0.1:8080**. For a specific interpreter, set `PYTHON_BIN`; for another port, set `PORT`. Copy `.env.example` to `.env` to configure providers. Local memory state resets when the process exits. Set `VYLKOR_STORAGE=firestore` and configure project-specific Application Default Credentials to persist local sessions. Cloud Run requires Firestore and uses its runtime service identity.
-
-```sh
-.venv/bin/python -m pip install -r requirements-dev.txt
-.venv/bin/python -m pytest -q
-.venv/bin/python -m mypy backend/*.py mcp-servers/vylkor_mcp/*.py
-(cd frontend && npm ci && npm run build && npm run lint)
-.venv/bin/python infra/smoke.py http://127.0.0.1:8080
-```
-
-For UI development run `npm run dev` from `frontend` alongside the backend. Vite proxies API requests and voice frames to port 8080.
+The catalog covers air conditioners, refrigerators, televisions, washing machines, microwave and convection ovens, water purifiers, water heaters, chimneys and hobs, dishwashers, coolers and fans, inverters and stabilizers, and pumps and motors.
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-  Browser[Caller / technician / supervisor] -->|HTTPS / SSE| Desk[FastAPI on Cloud Run]
-  Browser -->|PCM16 WebSocket| Voice[Voice bridge]
-  Phone[Twilio Media Streams] -->|Signed G.711 audio| Voice
-  Voice <-->|BidiGenerateContent| Gemini[Gemini Live]
-  Voice --> Desk
-  Desk --> Policy[Transcript policy and action reservations]
-  Policy --> Store[(Firestore sessions and daily counters)]
-  Policy --> Hub[MCP action hub]
-  Hub --> Home[Firestore demo device state or enrolled Home bridge]
-  Hub --> Support[Firestore ticketing or configured Zendesk]
-  Hub --> Workspace[Workspace APIs]
-  Hub --> SOP[Local SOP index / Drive / Vertex AI Search]
-  Hub --> Fixtures[Deterministic sandbox receipts]
-  Store --> Slides[Weekly aggregate slides]
+  Client[Customer portal] -->|Google Identity Services| Google[Google identity]
+  Google -->|Signed ID token| App[FastAPI on Cloud Run]
+  Client <-->|Secure cookie / HTTP / SSE| App
+  Client <-->|PCM audio over WebSocket| Bridge[Gemini Live voice bridge]
+  Bridge <-->|Kore voice and function calls| Vertex[Vertex AI]
+  Bridge --> App
+  App --> Store[(Firestore profiles, calls, tickets and bookings)]
+  App --> Providers[Google Workspace under the owner's grant]
+  Providers --> Mail[Customer and dispatch mail]
+  Providers --> Visits[Calendar, Docs and Sheets]
+  Store --> Metrics[Seven-day operations]
+  Metrics --> Deck[Google Slides]
+  Supervisor[Authorized supervisor] <-->|Signed-in inbox and takeover| App
 ```
 
-* A browser AudioWorklet converts mono input to 16 kHz PCM16. The browser schedules 24 kHz output, clears playback on interruption and sends WebSocket heartbeats.
-* The bridge handles every Gemini function call explicitly, records tool start and completion, and returns the matching function ID, name and provider receipt. It compares model output with permitted speech before release. When a model paraphrase could change a verified action, the server renders the vetted words with local speech synthesis. The console identifies the audio source.
-* A safety hazard, refund above ₹5,000, sustained anger or explicit supervisor request opens a Firestore escalation and dispatches its notifications. The caller can continue speaking while the supervisor reviews the handoff. The team inbox and per-call capabilities enforce separate access scopes.
-* Firestore transactions reserve actions and update daily counters. An ambiguous provider response retains a review receipt. Connected clients observe shared state through Firestore listeners. Dialect accuracy and conversational latency depend on the caller, network and provider.
+Customer sign-in verifies Google's signature, audience, issuer, verified email and the browser's nonce. The server issues a signed, revocable Secure, HttpOnly, SameSite=Lax cookie and checks a CSRF token on HTTP writes. A Google subject ID owns the profile and service history. The supervisor role uses the configured verified account. Operators can bind a separate dispatch mailbox through `VYLKOR_DISPATCH_SECRET_SUFFIX` when deploying. The backend Workspace grant and Vertex service identity stay on the server. [Google ID-token verification](https://developers.google.com/identity/gsi/web/guides/verify-google-id-token)
 
-## GCP deployment
+Public visit and Workspace records contain limited service references and appointment information. Personal address, phone, coordinates, contact details and transcripts belong in private customer records and authorized email. The dispatch event is shared with the customer. A separate Google calendar publishes only an opaque service reference and the visit time. The customer receives links to both events and a portable calendar invitation.
 
-The deployment pins the authorized account and project on each cloud command. The owner creates a Desktop OAuth client in the project's Google Auth Platform, adds their account as a test user if applicable, and downloads its JSON outside the checkout. The following setup uses the local machine's loopback callback, a PKCE challenge and Secret Manager. The three Workspace permissions cover app-created Drive files, app-created calendars, and Gmail send. On an empty GCP project, run `infra/deploy.sh build` first to enable the APIs, create the runtime identity and initialize Firestore. Reuse its printed immutable image with `VYLKOR_IMAGE` when running `apply`.
+## Run and verify
+
+Use Python 3.12 and Node.js 22. Copy `.env.example` to a local `.env` and supply the project's provider configuration. Customer sign-in requires a Web application client with the site's exact origin. A development origin must also be registered with Google when testing sign-in locally.
 
 ```sh
-.venv/bin/python infra/workspace_auth.py --account "$VYLKOR_ACCOUNT" --project "$VYLKOR_PROJECT"
+python3.12 -m venv .venv
+.venv/bin/python -m pip install -r requirements-dev.txt
+(cd frontend && npm ci && npm run build && npm run lint)
+.venv/bin/python -m pytest -q
+.venv/bin/python -m mypy backend/*.py mcp-servers/vylkor_mcp/*.py
+./run-local.sh
+```
+
+For Cloud Run, set `VYLKOR_PROJECT` and `VYLKOR_ACCOUNT` to the authorized project and account. Keep the existing offline Workspace grant. A new installation can initialize the owner grant with `infra/workspace_auth.py`. Use a separate web client for Google Identity Services and configure its exact HTTPS JavaScript origin. In Google Calendar, make only the app-created **Vylkor Desk Service References** calendar publicly readable with event details. Verify its anonymous calendar feed before enabling customer bookings.
+
+```sh
+.venv/bin/python infra/customer_identity.py --account "$VYLKOR_ACCOUNT" --project "$VYLKOR_PROJECT" --client-id "$GOOGLE_IDENTITY_CLIENT_ID"
 .venv/bin/python infra/provision_workspace.py --account "$VYLKOR_ACCOUNT" --project "$VYLKOR_PROJECT"
 infra/deploy.sh plan
 infra/deploy.sh apply
+.venv/bin/python infra/smoke.py https://vylkor-desk-491565698054.us-central1.run.app
 ```
 
-The deployer binds the Workspace secrets, operator key and fixed destination from Secret Manager to the dedicated runtime service account. Vertex Gemini Live uses the same service identity. A private operational folder holds the resources. A separate public reader directory provides shortcuts to the ledger, deck and approved policy documents. The hosted OAuth app is published to Production. Its offline owner grant was renewed after publication. Google has not independently verified the OAuth application. Judges never enter the OAuth flow. [Google OAuth token expiration](https://developers.google.com/identity/protocols/oauth2#expiration)
+The service uses request-based CPU, zero minimum instances, a maximum of two instances, one vCPU, 512 MiB and a 300-second request timeout. Secret Manager holds authentication and Workspace credentials. Signed-in sessions share a configurable daily call allowance, initially 24 per UTC day. Active requests, builds, model use, storage and secrets may incur charges. [Resource inventory](docs/production-resources.json) · [Verification report](docs/production-verification.md)
 
-Cloud Run uses request-based CPU, min 0, max 2, 1 vCPU, 512 MiB, concurrency 40 and a 300-second timeout. Firestore Standard, Artifact Registry, Secret Manager, builds, active requests and model usage can incur charges. The application requires no idle VM, SQL instance, Kubernetes cluster or deployed vector index.
-
-### Optional integrations
-
-* A Google Home bridge requires an enrolled device and server credentials. The hosted prototype uses Firestore demo device state. Zendesk requires a configured tenant and queue credentials. The hosted prototype uses Firestore ticketing.
-* Twilio Media Streams require a signed inbound webhook, configured caller allowlist and a Twilio number. Browser voice works independently.
-* Analytics can export to an existing on-demand BigQuery table and Pub/Sub topic through a separately invoked operator CLI. [Connector setup](mcp-servers/README.md) · [Analytics export](docs/analytics-export.md)
-
-## Verification
-
-[Live release verification](docs/production-verification.md) · [Machine-readable voice and provider results](docs/live-verification.json) · [Resource inventory](docs/production-resources.json) · [Earlier sandbox release](docs/verification.md)
+The customer portal features a kitchen photograph by Max Vakhtbovych. [Photograph](https://www.pexels.com/photo/interior-of-modern-minimalist-kitchen-with-glossy-cabinets-7061668/) · [Pexels license](https://www.pexels.com/license/)

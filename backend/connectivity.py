@@ -1,4 +1,4 @@
-"""Read-only provider checks and the shared daily public voice allowance."""
+"""Read-only provider checks and the daily customer call allowance."""
 import asyncio
 import os
 import time
@@ -12,29 +12,26 @@ from google.cloud import firestore
 
 from vylkor_mcp.http import Gateway
 from .storage import Doc, FirestoreStore, Store, now
-from .voice import voice_configured
 
 LABELS = {"calendar": "Calendar", "sheets": "Sheets", "gmail": "Gmail", "drive": "Drive",
-          "docs": "Docs", "slides": "Slides", "firestore": "Firestore", "home": "Appliance telemetry",
-          "ticketing": "Ticketing", "zendesk": "Zendesk"}
+          "docs": "Docs", "slides": "Slides", "firestore": "Firestore",
+          "ticketing": "Ticketing"}
 WORKSPACE_SECRETS = ("GOOGLE_WORKSPACE_CLIENT_ID", "GOOGLE_WORKSPACE_CLIENT_SECRET", "GOOGLE_WORKSPACE_REFRESH_TOKEN")
 
 
-def judge_enabled(store: Store) -> bool:
-    return os.getenv("VYLKOR_PUBLIC_JUDGE") == "1" and store.name == "firestore" and voice_configured()
-
-
-async def reserve_judge_call(store: Store) -> None:
+async def reserve_customer_call(store: Store) -> None:
     if not isinstance(store, FirestoreStore):
-        raise HTTPException(503, "Durable judge quota unavailable.")
-    limit = max(0, min(100, int(os.getenv("VYLKOR_JUDGE_DAILY_LIMIT", "24"))))
+        if os.getenv("K_SERVICE"):
+            raise HTTPException(503, "Customer call storage is temporarily unavailable.")
+        return
+    limit = max(0, min(100, int(os.getenv("VYLKOR_CALLS_PER_DAY", "24"))))
     day = datetime.now(UTC).date().isoformat()
-    ref = store.client.collection("vylkor_judge_usage").document(day)
+    ref = store.client.collection("vylkor_customer_usage").document(day)
     def reserve(transaction: Any) -> None:
         snap = ref.get(transaction=transaction)
         used = int((snap.to_dict() or {}).get("started", 0))
         if used >= limit:
-            raise HTTPException(429, "The public voice allowance for today has been used. It renews at 00:00 UTC.")
+            raise HTTPException(429, "The service call allowance for today has been used. It renews at 00:00 UTC.")
         transaction.set(ref, {"day": day, "started": used + 1})
     await asyncio.to_thread(firestore.transactional(reserve), store.client.transaction())
 
@@ -70,10 +67,8 @@ class ConnectorStatus:
             except Exception:
                 set_status("firestore", "unavailable", "Firestore readback failed.")
         if live and rows["firestore"]["status"] == "verified":
-            for key, description in (("home","LIVE GCP FIRESTORE · demo device state"), ("ticketing","LIVE GCP FIRESTORE · service tickets")):
-                proof = proofs.get(key)
-                set_status(key, "verified" if proof else "configured", description, proof.get("timestamp", "") if proof else "")
-        set_status("zendesk", "unavailable", "Firestore handles service tickets and escalations.")
+            proof = proofs.get("ticketing")
+            set_status("ticketing", "verified" if proof else "configured", "Firestore service tickets", proof.get("timestamp", "") if proof else "")
         links: dict[str, str] = {}
         resources = {
             "calendar": ("GOOGLE_CALENDAR_ID", "https://www.googleapis.com/calendar/v3/calendars/", "id", ""),
@@ -97,7 +92,7 @@ class ConnectorStatus:
                         result = await http.get(base + quote(rid, safe=""), params={"fields": field},
                                                 headers={"Authorization": "Bearer " + token})
                         if result.is_success and result.json().get(field) == rid:
-                            set_status(key, "verified", "Read the dedicated demo resource.", now())
+                            set_status(key, "verified", "Verified the configured Workspace resource.", now())
                             if link_type:
                                 label = {"sheets": "sheet", "docs": "doc", "slides": "slides"}[key]
                                 links[label] = f"https://docs.google.com/{link_type}/d/{rid}/edit"
@@ -109,9 +104,9 @@ class ConnectorStatus:
                 folder = os.getenv("GOOGLE_PROOF_FOLDER_ID")
                 if rows["drive"]["status"] == "verified" and folder:
                     links["folder"] = "https://drive.google.com/drive/folders/" + quote(folder, safe="")
-                if token and os.getenv("GOOGLE_RECEIPT_TO"):
+                if token:
                     proof = proofs.get("gmail")
                     set_status("gmail", "verified" if proof else "configured",
                                "Gmail accepted a live message." if proof else "Awaiting first Gmail send receipt.",
                                proof.get("timestamp", "") if proof else "")
-        return {"connectors": list(rows.values()), "proofLinks": links, "judgeLive": judge_enabled(self.store)}
+        return {"connectors": list(rows.values()), "proofLinks": links}

@@ -1,6 +1,9 @@
 import asyncio
 import os
 import re
+import time
+import weakref
+from hashlib import sha256
 from urllib.parse import quote
 
 import httpx
@@ -27,6 +30,18 @@ def required_id(key: str) -> str:
     return value
 
 
+# Reuse the owner's short-lived grant across independent tools in one process.
+# Locks follow their event loop; the cached value is bound to the exact credentials.
+_token_locks: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = weakref.WeakKeyDictionary()
+_cached_grant: tuple[bytes, str, float] = (b"", "", 0.0)
+
+
+class ProviderHTTPError(ToolError):
+    def __init__(self, code: int):
+        super().__init__(f"Provider returned HTTP {code}. Reconcile submitted writes before retrying.")
+        self.status_code = code
+
+
 class Gateway:
     def __init__(self, client: httpx.AsyncClient):
         self.client = client
@@ -39,7 +54,7 @@ class Gateway:
         except httpx.RequestError as exc:
             raise ToolError("Provider transport failed. Reconcile submitted writes before retrying.") from exc
         if not 200 <= response.status_code < 300:
-            raise ToolError(f"Provider returned HTTP {response.status_code}. Reconcile submitted writes before retrying.")
+            raise ProviderHTTPError(response.status_code)
         try:
             data = response.json()
             if not isinstance(data, dict):
@@ -60,12 +75,23 @@ class Gateway:
         if direct:
             return direct
         form = {key.lower(): configured("GOOGLE_WORKSPACE_" + key) for key in ("CLIENT_ID", "CLIENT_SECRET", "REFRESH_TOKEN")}
-        try:
-            response = await self.client.post("https://oauth2.googleapis.com/token", data={**form, "grant_type": "refresh_token"})
-            response.raise_for_status()
-            return resource_id(response.json(), "access_token")
-        except (httpx.HTTPError, ValueError) as exc:
-            raise ToolError("Workspace OAuth token refresh failed. Check the configured consent and credentials.") from exc
+        global _cached_grant
+        digest = sha256("\x00".join(form.values()).encode()).digest()
+        lock = _token_locks.setdefault(asyncio.get_running_loop(),asyncio.Lock())
+        async with lock:
+            key, existing, expiry = _cached_grant
+            if digest == key and time.monotonic() < expiry:
+                return existing
+            try:
+                response = await self.client.post("https://oauth2.googleapis.com/token", data={**form,"grant_type":"refresh_token"})
+                response.raise_for_status()
+                data = response.json()
+                token = resource_id(data,"access_token")
+                ttl = min(3600,max(0,int(data.get("expires_in",0))-60))
+                _cached_grant = (digest,token,time.monotonic()+ttl)
+                return token
+            except (httpx.HTTPError, ValueError) as exc:
+                raise ToolError("Workspace OAuth token refresh failed. Check the configured consent and credentials.") from exc
 
     async def vertex_token(self) -> str:
         if token := os.getenv("VERTEX_SEARCH_ACCESS_TOKEN"):

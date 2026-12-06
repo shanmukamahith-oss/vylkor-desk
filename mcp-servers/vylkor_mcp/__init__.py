@@ -1,12 +1,9 @@
-from collections import OrderedDict
-from collections.abc import Iterable
 import json
 
 import httpx
 from jsonschema import Draft202012Validator  # type: ignore[import-untyped]
 
 from .common import ToolError, fingerprint, slot_time
-from .sandbox import run_fixture
 from .schema import JSON, TOOLS
 
 _VALIDATORS = {name: Draft202012Validator(spec["parameters"]) for name, spec in TOOLS.items()}
@@ -33,27 +30,18 @@ def validated(name: str, args: JSON, session_id: str) -> JSON:
 
 
 class ToolHub:
-    def __init__(self, live: bool = False, *, transport: httpx.AsyncBaseTransport | None = None,
-                 sandbox_resets: Iterable[tuple[str, str]] = ()):
-        self.live = live
+    def __init__(self, live: bool = True, *, transport: httpx.AsyncBaseTransport | None = None, context: JSON | None = None):
+        if not live:
+            raise ToolError("Live providers are required.")
         self.transport = transport
-        self._reset_devices: OrderedDict[tuple[str, str], None] = OrderedDict.fromkeys(sandbox_resets)
+        self.context = context or {}
 
     async def execute(self, name: str, args: JSON, session_id: str) -> JSON:
+        from .live import LiveTools
         clean_args = validated(name, args, session_id)
-        if self.live:
-            from .live import LiveTools
-            async with httpx.AsyncClient(timeout=12, transport=self.transport, follow_redirects=False) as client:
-                result = await LiveTools(client, session_id).execute(name, clean_args)
-        else:
-            device = (session_id, clean_args.get("appliance", ""))
-            result = run_fixture(name, clean_args, session_id, reset=device in self._reset_devices)
-            if name == "soft_reset_appliance":
-                self._reset_devices[device] = None
-                self._reset_devices.move_to_end(device)
-                if len(self._reset_devices) > 2048:
-                    self._reset_devices.popitem(last=False)
-        return {**result, "mode": "live" if self.live else "sandbox", "provider": TOOLS[name]["provider"],
+        async with httpx.AsyncClient(timeout=12, transport=self.transport, follow_redirects=False) as client:
+            result = await LiveTools(client, session_id, self.context).execute(name, clean_args)
+        return {**result, "mode": "live", "provider": TOOLS[name]["provider"],
                 "receiptId": fingerprint(session_id, name, clean_args)[:20]}
 
 

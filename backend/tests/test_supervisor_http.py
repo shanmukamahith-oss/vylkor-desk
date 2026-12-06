@@ -1,36 +1,31 @@
+import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
-
-from backend.main import create_app
+from backend.service import Desk
 from backend.storage import MemoryStore
+from backend.supervisor import supervisor_router
 
 
-def test_scoped_handoff_and_team_routing(monkeypatch):
-    monkeypatch.setenv("VYLKOR_OPERATOR_SECRET", "fixture-only-team-key")
-    with TestClient(create_app(MemoryStore())) as client:
-        a, b = [client.post("/api/sessions", json={}).json() for _ in range(2)]
-        owner = {"X-Session-Id": a["id"], "X-Session-Token": a["accessToken"]}
-        other = {"X-Session-Id": b["id"], "X-Session-Token": b["accessToken"]}
-        team = {"X-Live-Key": "fixture-only-team-key"}
-        base = "/api/supervisor"
-        assert client.get(base+"/inbox").status_code == 403
-        assert client.get(base+"/inbox", headers=owner).json() == {"items": []}
-        result = client.post("/api/sessions/"+a["id"]+"/message", json={"text": "I need a refund of ₹6500"}, headers=owner).json()
-        ref = result["escalation"]["reference"]
-        detail = base+"/escalations/"+ref
-        assert client.get(base+"/inbox", headers=other).json() == {"items": []}
-        assert client.post(detail+"/takeover", headers=other).status_code == 404
-        assert client.get(base+"/inbox", headers=team).json()["items"][0]["ref"] == ref
-        session = client.get(detail, headers=team).json()["session"]
-        assert not any(key.startswith("_") or key == "accessToken" for key in session)
-        assert client.post(detail+"/takeover", headers=owner).json()["item"]["status"] == "taken"
-        assert client.post(detail+"/message", json={"text": "I have your handoff."}, headers=team).json()["session"]["transcript"][-1]["speaker"] == "supervisor"
-        assert client.post(detail+"/resolve", headers=team).json()["item"]["status"] == "resolved"
-
-
-def test_public_status_rejects_unavailable_live_judge(monkeypatch):
-    monkeypatch.setenv("GEMINI_API_KEY", "test-only")
-    with TestClient(create_app(MemoryStore())) as client:
-        report = client.get("/api/connectors").json()
-        assert report["judgeLive"] is False
-        assert not any(row["status"] == "verified" for row in report["connectors"])
-        assert client.post("/api/sessions", json={"live": True, "judge": True}).status_code == 503
+@pytest.mark.parametrize("operator", [True, False])
+def test_supervisor_role_and_case_takeover(monkeypatch,operator):
+    import asyncio
+    service=Desk(MemoryStore())
+    state=asyncio.run(service.create(customer_profile={"uid":"customer","email":"customer@example.com"}))
+    asyncio.run(service.input_text(state["id"],"I want a refund of ₹6500"))
+    case=asyncio.run(service.get(state["id"]))["escalation"]
+    async def who(*args):
+        return {"uid":"staff","email":"owner@example.com" if operator else "customer@example.com"}
+    monkeypatch.setattr("backend.supervisor.identity_from_connection",who)
+    monkeypatch.setattr("backend.supervisor.is_supervisor",lambda user:user["email"]=="owner@example.com")
+    app=FastAPI()
+    app.include_router(supervisor_router(service))
+    with TestClient(app) as client:
+        inbox=client.get("/api/supervisor/inbox")
+        base="/api/supervisor/escalations/"+case["reference"]
+        if not operator:
+            assert inbox.status_code==403 and client.post(base+"/takeover").status_code==403
+            return
+        assert inbox.json()["items"][0]["ref"]==case["reference"]
+        assert client.post(base+"/takeover").json()["item"]["status"]=="taken"
+        assert client.post(base+"/message",json={"text":"I have your handoff."}).json()["session"]["transcript"][-1]["speaker"]=="supervisor"
+        assert client.post(base+"/resolve").json()["item"]["status"]=="resolved"

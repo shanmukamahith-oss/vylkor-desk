@@ -1,4 +1,4 @@
-"""Call lifecycle, recoverable sandbox demo and serialized tool reservations."""
+"""Call lifecycle, customer workflows and durable tool reservations."""
 from __future__ import annotations
 
 import asyncio
@@ -18,21 +18,20 @@ from typing import cast
 import httpx
 
 from vylkor_mcp import TOOLS, ToolError, ToolHub, validated
-from vylkor_mcp.common import fingerprint, slot_time
+from vylkor_mcp.common import IST, fingerprint, public_ref, slides_from_metrics, slot_time
+from datetime import datetime, timedelta
 from vylkor_mcp.live import LiveTools
+from vylkor_mcp.search import booking_policy
 from vylkor_mcp.routing import dispatch
 
-from .operations import CHANNELS, ROUTES, attach_escalation, durable_resource, handoff_phrase, is_connected, normalized, safe_failure, zendesk_configured
+from .operations import CHANNELS, ROUTES, attach_escalation, durable_resource, handoff_phrase, is_connected, normalized, safe_failure
 
+from .customer_auth import read as read_user_resource
 from .guardrails import evaluate
 from .storage import Doc, Store, now
-from .text_intent import intent
+from .text_intent import CANCEL, confirmed, intent, resolved_text
 
 STOPPED = {"escalated", "supervisor", "completed", "resolved"}
-DEMO_TOOLS = ("check_appliance_sensors", "soft_reset_appliance", "create_ticket", "book_dispatch",
-              "get_warranty", "append_ledger", "send_receipt", "generate_slides")
-
-
 class DeskError(Exception):
     def __init__(self, message: str, status: int = 409):
         super().__init__(message)
@@ -95,22 +94,46 @@ def payload_for_export(data: Doc) -> Doc:
 
 
 class Desk:
-    def __init__(self, store: Store, demo_delay: float = .36):
+    def __init__(self, store: Store):
         self.store = store
-        self.demo_delay = demo_delay
         self._dispatch_tasks: dict[str, asyncio.Task[Doc]] = {}
         self._metric_cache: dict[str, tuple[float, Doc]] = {}
 
-    async def create(self, dialect: str = "AUTO", live: bool = False) -> Doc:
+    async def create(self, dialect: str = "AUTO", live: bool = True, *, customer_profile: Doc | None = None) -> Doc:
+        if not live:
+            raise DeskError("Service requires live providers.", 422)
+        profile = copy.deepcopy(customer_profile or {})
+        owner = str(profile.get("uid", ""))
+        recent = await self.store.read_customer_records(owner) if owner else []
         token = secrets.token_urlsafe(32)
         timestamp = now()
-        doc: Doc = dict(id=uid(), createdAt=timestamp, updatedAt=timestamp, status="ready", scenario=None,
-                   mode="live" if live else "sandbox", dialect=dialect, transcript=[], actions=[],
+        doc: Doc = dict(id=uid(), createdAt=timestamp, updatedAt=timestamp, status="ready", customerUid=owner, customerProfile=profile, recentRecords=recent[:8],
+                   mode="live", dialect=dialect, transcript=[], actions=[],
                    risks=[], interruptions=0, latencyMs=None, summary="", escalation=None, _storage=self.store.name,
                    _token=hashlib.sha256(token.encode()).hexdigest(), _rev=0, _fixed=None,
-                   _latencySum=0, _latencyCount=0, _step=0, _next=0.0)
+                   _latencySum=0, _latencyCount=0, modelFirstByteMs=None, workspaceToolMs=None)
         await self.store.create(doc)
         return {**await self.snapshot(doc), "accessToken": token}
+
+    async def rejoin(self, reference: str, owner: str) -> Doc:
+        try:
+            case = await self.escalation_by_reference(reference)
+            if not owner or case.get("customerUid") != owner:
+                raise KeyError(reference)
+            token = secrets.token_urlsafe(32)
+            def rotate(doc: Doc) -> None:
+                current = doc.get("escalation") or {}
+                if doc.get("customerUid") != owner or current.get("reference") != reference:
+                    raise KeyError(reference)
+                if (doc.get("mode") != "live" or doc["status"] != "escalated" or current.get("status") != "waiting"
+                        or current.get("callerConnected") is not False or doc.get("_voiceClaim")):
+                    raise DeskError("This case is already connected or is no longer waiting for a supervisor.")
+                doc["_token"] = hashlib.sha256(token.encode()).hexdigest()
+                doc["_rejoinUntil"] = time.time() + 120
+            updated = await self.store.update(case["sessionId"], rotate)
+        except KeyError:
+            raise DeskError("Escalation unavailable.", 404) from None
+        return {**await self.snapshot(updated), "accessToken": token}
 
     async def authorize(self, sid: str, token: str) -> bool:
         if len(sid) != 32 or not all(c in "0123456789abcdef" for c in sid) or not token:
@@ -125,7 +148,7 @@ class Desk:
         cached = self._metric_cache.get(mode)
         if cached and not fresh and time.monotonic() - cached[0] < 15:
             return cached[1]
-        c = await self.store.totals(mode)
+        c = await self.store.totals("customer")
         metrics = dict(calls=c.get("calls", 0), completed=c.get("completed", 0),
                        firstContactFixPct=round(100 * c.get("fixed", 0) / c["knownOutcomes"]) if c.get("knownOutcomes") else None,
                        avgLatencyMs=round(c["latencySum"] / c["latencyCount"]) if c.get("latencyCount") else None)
@@ -206,27 +229,40 @@ class Desk:
             doc["interruptions"] += 1
         return await self.change(sid, record)
 
-    async def latency(self, sid: str, ms: float) -> Doc:
+    async def latency(self, sid: str, ms: float, kind: str = "audio") -> Doc:
         def record(doc: Doc) -> None:
             allow_agent(doc)
             value = max(0, min(300000, round(ms)))
             doc["latencyMs"] = value
+            doc["modelFirstByteMs"] = value
+            doc["modelFirstByteKind"] = kind
             doc["_latencySum"] += value
             doc["_latencyCount"] += 1
         return await self.change(sid, record, recount=True)
 
-    async def start_voice(self, sid: str) -> bool:
+    async def start_voice(self, sid: str, token: str = "") -> bool:
         claim = uid()
         def begin(doc: Doc) -> None:
-            if doc["mode"] == "live" and doc["status"] in {"ready", "active"} and not doc.get("_voiceClaim"):
+            if doc["mode"] != "live" or doc.get("_voiceClaim"):
+                return
+            if token and not hmac.compare_digest(doc["_token"], hashlib.sha256(token.encode()).hexdigest()):
+                return
+            if doc["status"] in {"ready", "active"}:
                 doc.update(status="active", _voiceClaim=claim)
+                return
+            case = doc.get("escalation") or {}
+            if (token and doc["status"] == "escalated" and case.get("status") == "waiting"
+                    and case.get("callerConnected") is False and doc.get("_rejoinUntil", 0) >= time.time()):
+                doc.pop("_rejoinUntil")
+                doc["_voiceClaim"] = claim
+                case.update(callerConnected=True, updatedAt=now())
         result = await self.store.update(sid, begin)
         self._metric_cache.pop("live", None)
         return bool(result.get("_voiceClaim") == claim)
 
     async def message(self, sid: str, text: str) -> Doc:
         doc = await self.input_text(sid, text)
-        if doc["status"] in STOPPED or doc["scenario"]:
+        if doc["status"] in STOPPED:
             return doc
         current = await self.store.get(sid)
         if current.get("_voiceClaim"):
@@ -245,23 +281,29 @@ class Desk:
                 state["_pendingVisit"] = pending
             else:
                 state.pop("_pendingVisit", None)
+            if CANCEL.search(text):
+                state.pop("_visitOffer", None)
             line(state, "agent", reply)
+            if name == "record_first_contact_fix" and state.get("_fixed"):
+                state.update(status="completed", summary=reply)
         return await self.change(sid, answer)
 
-    async def end_voice(self, sid: str) -> Doc:
+    async def end_voice(self, sid: str, token: str = "") -> Doc:
         def done(doc: Doc) -> None:
+            if token and not hmac.compare_digest(doc["_token"], hashlib.sha256(token.encode()).hexdigest()):
+                return
             if doc.get("escalation") and doc.get("_voiceClaim") and doc["escalation"].get("callerConnected", True):
                 doc["escalation"].update(callerConnected=False, updatedAt=now())
             if doc["status"] == "active":
                 doc["status"] = "completed"
                 doc["summary"] = "Voice call ended. " + str(len(doc["actions"])) + " audited tool actions."
-                dispatched = any(a["tool"] == "book_dispatch" and a["status"] == "Booked" for a in doc["actions"])
+                dispatched = any(a["tool"] == "book_dispatch" and a.get("success") for a in doc["actions"])
                 if dispatched:
                     doc["_fixed"] = False
-                elif any(t["speaker"] == "caller" and t["text"].strip().lower().rstrip(".!") in
-                         {"it works now", "it is working now", "the issue is resolved", "ab theek hai"}
-                         for t in doc["transcript"]):
-                    doc["_fixed"] = True
+                elif doc.get("_fixed") is not True:
+                    # An unconfirmed result must stay unknown when the call ends.
+                    doc["_fixed"] = None
+            doc.pop("_voiceClaim", None)
         return await self.change(sid, done, recount=True)
 
     async def takeover(self, sid: str) -> Doc:
@@ -311,8 +353,6 @@ class Desk:
 
     async def _notify(self, channel: str, doc: Doc) -> Doc:
         case = doc["escalation"]
-        if doc["mode"] == "sandbox":
-            return {"externalId": "demo-" + fingerprint(doc["id"], channel)[:12], "delivery": "simulated"}
         if not is_connected(doc) or self.store.name != "firestore":
             raise ToolError("Live escalation routing requires Firestore and enabled connectors.")
         async with httpx.AsyncClient(timeout=12, follow_redirects=False) as client:
@@ -323,8 +363,6 @@ class Desk:
         case = doc["escalation"]
         route_reason = case["reason"]
         channels = ["gmail", "ledger"]
-        if zendesk_configured():
-            channels.append("zendesk")
         if case.get("callbackRequested"):
             channels.append("calendar")
         async def send(channel: str) -> None:
@@ -398,72 +436,221 @@ class Desk:
         return {k: item.get(k) for k in ("name", "provider", "success", "status", "externalId", "proofUrl", "timestamp", "error")
                 if item.get(k) is not None}
 
+    async def _prepare_visit(self, sid: str, args: Doc, doc: Doc) -> Doc:
+        owner = doc.get("customerUid")
+        profile = await read_user_resource(self.store,"users",str(owner)) if owner else {}
+        if (not owner or profile.get("uid") != owner or not profile.get("email") or
+                profile["email"] != (doc.get("customerProfile") or {}).get("email")):
+            raise ToolError("Sign in and complete your service profile before booking.")
+        address = profile.get("address") or {}
+        missing = [k for k in ("name", "email", "phone") if not profile.get(k)]
+        missing += [k for k in ("line1", "city", "state", "pincode") if not address.get(k)]
+        if missing:
+            raise ToolError("Complete these fields in My Profile: " + ", ".join(missing) + ".")
+        slot = slot_time(args["slot"])
+        if slot <= datetime.now(IST):
+            raise ToolError("Choose a future specialist appointment.")
+        turns = [t for t in doc["transcript"] if t["speaker"] == "caller"]
+        if len(turns) < 2 or not any(t["speaker"] == "agent" for t in doc["transcript"]):
+            raise ToolError("Ask the customer a diagnostic question and confirm their preferred appointment time.")
+        ref = public_ref(sid)
+        offer = {"arguments":args, "callerTurn":turns[-1]["id"], "callerCount":len(turns), "profileVersion":fingerprint(sid,"contact",profile)}
+        await self.store.update(sid, lambda current: current.update(_visitOffer=offer, customerProfile=profile))
+        return {"externalId":ref, "confirmation":f"I have your service address in {address['city']} and phone ending in {profile['phone'][-4:]}. "
+                + f"Shall I book the technical specialist there for {slot.strftime('%d %B at %I:%M %p')} India time?",
+                "slot":args["slot"], "appliance":args["appliance"], "bookingVerified":False}
+
+    async def _record_resolution(self, sid: str, args: Doc, doc: Doc) -> Doc:
+        owner = doc.get("customerUid")
+        if not owner or self.store.name != "firestore":
+            raise ToolError("A signed-in service session and Firestore are required.")
+        def apply(state: Doc) -> None:
+            turns = [t for t in state["transcript"] if t["speaker"] == "caller"]
+            if state.get("escalation") or any(a["tool"] == "book_dispatch" and a.get("success") for a in state["actions"]):
+                raise ToolError("A referred or escalated case cannot count as a first-contact fix.")
+            latest = turns[-1]["text"] if turns else ""
+            asked = any(t["speaker"] == "agent" and re.search(r"fix|resolv|work|help|ठीक|theek|thik|சரி|சரியா",t["text"],re.I) for t in state["transcript"][-5:])
+            if len(turns)<2 or not any(t["speaker"]=="agent" for t in state["transcript"]) or not (resolved_text(latest) or asked and confirmed(latest)):
+                raise ToolError("Ask whether the issue is resolved and wait for the customer's confirmation.")
+            state.update(_fixed=True, summary="Customer confirmed first-contact resolution.")
+        final = await self.store.update(sid,apply)
+        ticket = next((a["payload"]["result"]["ticketId"] for a in final["actions"] if a["tool"]=="create_ticket" and a.get("success")),None)
+        if ticket:
+            def close(record: Doc) -> None:
+                if record.get("customerUid") != owner:
+                    raise ToolError("Ticket ownership could not be verified.")
+                record.update(state="resolved", updatedAt=now(), latestUpdate=args["resolution"])
+            await self.store.resource("tickets",ticket,close)
+        return {"externalId":ticket or public_ref(sid), "confirmation":"I have recorded that your issue was resolved during this contact.", "firstContactFix":True}
+
+    async def _ticket_status(self, args: Doc, doc: Doc) -> Doc:
+        owner = doc.get("customerUid")
+        if not owner or self.store.name != "firestore":
+            raise ToolError("Sign in to look up your Firestore service history.")
+        email = str(doc.get("customerProfile", {}).get("email", ""))
+        if args.get("user_email") and args["user_email"].casefold() != email.casefold():
+            raise ToolError("You can look up only records for your signed-in account.")
+        reference = args.get("ticket_id")
+        rows = await self.store.read_customer_records(owner, reference)
+        requested_kind = ""
+        if not reference:
+            query = next((row["text"].casefold() for row in reversed(doc["transcript"]) if row.get("speaker") == "caller"), "")
+            if re.search(r"\b(?:booking|appointment|visit)\b", query):
+                requested_kind = "booking"
+            elif re.search(r"\b(?:escalation|refund)\b", query):
+                requested_kind = "escalation"
+            elif re.search(r"\bticket\b", query):
+                requested_kind = "ticket"
+        selected = next((r for r in rows if not requested_kind or r["kind"] == requested_kind), None)
+        if selected is None:
+            return {"externalId":public_ref(doc["id"]), "found":False, "records":[],
+                    "confirmation":"I found no matching service record in your signed-in account."}
+        related = [r for r in rows if r is selected or
+                   (selected.get("reference") and r.get("reference") == selected["reference"]) or
+                   (selected.get("ticketId") and r.get("ticketId") == selected["ticketId"])]
+        latest = related[0]
+        booked = next((r for r in related if r["kind"] == "booking"), selected) if selected["kind"] != "escalation" else selected
+        identity = booked.get("ticketId") or booked["reference"]
+        words = [f"Your {booked['kind']} {identity} is {booked['status']}."]
+        if booked.get("slot"):
+            words.append("Scheduled for " + slot_time(booked["slot"]).strftime("%d %B at %I:%M %p") + " India time.")
+        if booked.get("assignedSpecialist") or booked.get("queue"):
+            words.append("Assigned to "+str(booked.get("assignedSpecialist") or booked["queue"])+".")
+        if latest.get("latestUpdate"):
+            words.append("Latest update: "+latest["latestUpdate"])
+        return {"externalId":identity, "found":True, "records":related[:4], "confirmation":" ".join(words)}
+
+    async def _reserve_slot(self, sid: str, slot: str) -> None:
+        start = slot_time(slot)
+        end = start + timedelta(hours=1)
+        low, high = start.timestamp(), end.timestamp()
+        key = fingerprint(os.getenv("GOOGLE_CALENDAR_ID", "dispatch"), "calendar")[:24]
+        def reserve(doc: Doc) -> None:
+            future = [b for b in doc.get("visits", []) if b["end"] > time.time()]
+            if any(b["sessionId"] != sid and b["start"] < high and b["end"] > low for b in future):
+                raise ToolError("This appointment overlaps another specialist visit. Choose a different time.")
+            if not any(b["sessionId"] == sid for b in future):
+                future.append({"sessionId":sid,"start":low,"end":high})
+            if len(future) > 2000:
+                raise ToolError("The dispatch schedule is full.")
+            doc["visits"] = future
+        await self.store.resource("vylkor_dispatch_slots",key,reserve)
+
+    async def _booking_policy(self, sid: str, appliance: str) -> Doc | None:
+        if os.getenv("GOOGLE_DRIVE_SOP_FOLDER_ID"):
+            async with httpx.AsyncClient(timeout=12,follow_redirects=False) as client:
+                return await booking_policy(LiveTools(client,sid).gateway,appliance)
+        return None
+
     async def _book(self, sid: str, args: Doc, mode: str) -> Doc:
-        parts: list[Doc] = []
-        async def step(name: str, inputs: Doc) -> Doc:
+        state = await self.store.get(sid)
+        offer = state.get("_visitOffer") or {}
+        offered = offer.get("arguments") or {}
+        turns = [t for t in state["transcript"] if t["speaker"] == "caller"]
+        if (not offer or any(offered.get(k) != args[k] for k in ("appliance","slot"))
+                or len(turns) <= offer["callerCount"] or not confirmed(turns[-1]["text"])):
+            raise ToolError("Confirm the saved service address, phone and appointment time, then wait for the customer's agreement.")
+        owner = state.get("customerUid")
+        if not owner or self.store.name != "firestore":
+            raise ToolError("Signed-in customer and Firestore booking storage are required.")
+        current_profile = await read_user_resource(self.store,"users",owner)
+        if (current_profile.get("uid") != owner or
+            fingerprint(sid,"contact",current_profile) != offer.get("profileVersion")):
+            raise ToolError("Your saved profile changed. Please confirm a fresh visit offer before scheduling.")
+        async def step(name: str, inputs: Doc, policy: Doc | None = None) -> Doc:
             try:
-                return await self.invoke(sid, name, inputs, _within_booking=True)
+                return await self.invoke(sid, name, inputs, _within_booking=True, _policy=policy)
             except DeskError as exc:
-                return {"name": name, "success": False, "status": "error", "timestamp": now(), "error": str(exc)}
-        ticket = await step("create_ticket", {"appliance": args["appliance"], "issue": "Technician visit requested."})
-        parts.append(ticket)
+                return {"name":name, "success":False, "status":"error", "timestamp":now(), "error":str(exc)}
+        started = time.monotonic()
+        await self._reserve_slot(sid,args["slot"])
+        issue = offered.get("issue") or next((t["text"] for t in turns if t["text"].strip().casefold() not in {"hi", "hello"}), "Technical specialist visit requested.")
+        ticket = await step("create_ticket", {"appliance":args["appliance"], "issue":issue[:500]})
+        parts: list[Doc] = [ticket]
         booking: Doc = {}
-        if ticket["success"]:
+        if ticket.get("success"):
             tid = ticket["ticketId"]
-            booking = await step("book_dispatch", {"ticketId": tid, **({"slot": args["slot"]} if args.get("slot") else {})})
+            details = {"ticketId":tid, "slot":args["slot"]}
+            # Check the appliance procedure while Calendar reserves and verifies the agreed time.
+            booked, source = await asyncio.gather(step("book_dispatch",details),
+                self._booking_policy(sid,args["appliance"]),return_exceptions=True)
+            if isinstance(booked,BaseException):
+                raise booked
+            booking = booked
             parts.append(booking)
-            if booking["success"]:
-                details = {"ticketId": tid, "slot": booking["slot"]}
-                parts.extend(await asyncio.gather(
-                    step("append_ledger", {**details, "appliance": args["appliance"], "customer": "Service caller"}),
-                    step("create_service_document", {**details, "appliance": args["appliance"], "summary": "Verified technician visit."}),
-                    step("send_receipt", details)))
-        receipt = next((p for p in parts if p.get("name") == "append_ledger" and p["success"]), {})
-        email = next((p for p in parts if p.get("name") == "send_receipt" and p["success"]), {})
-        document = next((p for p in parts if p.get("name") == "create_service_document" and p["success"]), {})
-        outputs = [self._short(r) for r in parts]
+            if booking.get("success"):
+                ref = public_ref(sid)
+                summary = "Specialist visit scheduled."
+                await self.store.record_booking({"customerUid":owner, "sessionId":sid, "reference":ref,
+                    "ticketId":tid, "appliance":args["appliance"], "slot":booking["slot"], "status":"scheduled",
+                    "eventId":booking["eventId"], "queue":"Technical Specialist Dispatch", "latestUpdate":summary, "updatedAt":now()})
+                async def document_and_mail() -> list[Doc]:
+                    if isinstance(source,BaseException):
+                        # A failed source read is safe to retry within document creation.
+                        selected = None
+                    else:
+                        selected = source
+                    document, mirror = await asyncio.gather(
+                        step("create_service_document", {**details,"appliance":args["appliance"],"summary":summary},selected),
+                        step("publish_visit_reference", details))
+                    emails = await asyncio.gather(step("send_receipt",details),step("send_dispatch",details)) if document["success"] else []
+                    return [document,mirror,*emails]
+                # Each email needs the verified service Doc. The ledger can finish independently.
+                ledger, paperwork = await asyncio.gather(
+                    step("append_ledger", {**details,"appliance":args["appliance"],"customer":"Service caller"}),
+                    document_and_mail())
+                parts.extend([ledger,*paperwork])
+        elapsed = round((time.monotonic()-started)*1000)
+        await self.store.update(sid, lambda current: current.update(workspaceToolMs=elapsed))
+        outputs = [self._short(p) for p in parts]
         if not booking.get("success"):
-            return {"name": "book_service_visit", "mode": mode, "success": False, "status": "error", "timestamp": now(),
-                    "externalId": ticket.get("ticketId"), "proofUrl": None, "steps": outputs, "data": {"steps": outputs},
-                    "confirmation": "An appointment has not been verified.", "error": parts[-1].get("error", "Booking failed.")}
-        complete = all(p["success"] for p in parts)
-        local_slot = slot_time(booking["slot"]).strftime("%A %d %B at %I:%M %p").replace(" 0", " ")
-        spoken = (f"Visit confirmed for {local_slot} India time. Ticket {ticket['ticketId']}. Event {booking['eventId']}. "
-                  + (f"Ledger row {receipt.get('rowNumber', receipt.get('rowId', receipt.get('externalId')))}. " if receipt else "Ledger unverified. ")
-                  + ("Gmail accepted the booking receipt." if email else "Email unverified."))
-        if not document:
-            spoken += " The service policy document could not be verified."
-        raw = {"externalId": booking["eventId"], "eventId": booking["eventId"], "ticketId": ticket["ticketId"], "slot": booking["slot"],
-               "url": receipt.get("proofUrl") or booking.get("proofUrl"), "proofAccess": "public" if receipt.get("proofUrl") else "owner",
-               "steps": outputs, "confirmation": spoken, "bookingVerified": True,
-               "rowNumber": receipt.get("rowNumber"), "messageId": email.get("messageId"),
-               "documentId": document.get("documentId"), "policySource": document.get("policySource")}
-        result = normalized("book_service_visit", raw, mode, "Google Workspace")
+            return {"name":"book_service_visit", "mode":mode, "success":False, "status":"error", "timestamp":now(),
+                    "externalId":ticket.get("ticketId"), "proofUrl":None, "steps":outputs, "data":{"steps":outputs},
+                    "confirmation":"An appointment has not been verified.", "error":parts[-1].get("error","Booking failed."), "workspaceToolMs":elapsed}
+        by_name = {p["name"]:p for p in parts if p["success"]}
+        complete = len(by_name)==7
+        ledger = by_name.get("append_ledger",{})
+        document = by_name.get("create_service_document",{})
+        email = by_name.get("send_receipt",{})
+        specialist = by_name.get("send_dispatch",{})
+        mirror = by_name.get("publish_visit_reference",{})
+        spoken = f"Your specialist visit is booked for {slot_time(args['slot']).strftime('%d %B at %I:%M %p')} India time."
+        spoken += " Your confirmation and dispatch emails were accepted." if email and specialist else " Some booking details still need verification."
+        if not mirror:
+            spoken += " The public calendar link is pending."
+        raw = {"externalId":booking["eventId"], "eventId":booking["eventId"], "ticketId":ticket["ticketId"], "slot":booking["slot"],
+               "reference":public_ref(sid), "url":ledger.get("proofUrl") or booking.get("proofUrl"), "proofAccess":"public" if ledger.get("proofUrl") else "owner",
+               "steps":outputs,"confirmation":spoken,"bookingVerified":True,"rowNumber":ledger.get("rowNumber"),"messageId":email.get("messageId"),
+               "publicCalendarEventId":mirror.get("eventId"),"publicCalendarUrl":mirror.get("url"),
+               "dispatchMessageId":specialist.get("messageId"),"documentId":document.get("documentId"),"policySource":document.get("policySource"),
+               "workspaceToolMs":elapsed}
+        result = normalized("book_service_visit",raw,mode,"Google Workspace")
         if not complete:
-            result.update(success=False, status="partial", error="Calendar booked. One or more subsequent steps require review.")
+            result.update(success=False,status="partial",error="Calendar booked. One or more dependent steps require review.")
         return result
 
     async def _run_provider(self, sid: str, name: str, args: Doc, doc: Doc) -> Doc:
-        live = is_connected(doc)
-        mode = "live" if live else "sandbox"
-        if doc["mode"] == "live" and not live:
-            raise ToolError("Live connectors are not enabled for this operator.")
+        if not is_connected(doc):
+            raise ToolError("Live providers are unavailable.")
         if name == "book_service_visit":
-            return await self._book(sid, args, mode)
-        if name == "generate_slides":
-            args = {**args, "metrics": await self.metrics(mode, fresh=True)}
-        if live and ((name in {"check_appliance_sensors", "soft_reset_appliance"} and not os.getenv("HOME_BRIDGE_URL"))
-                     or (name in {"create_ticket", "update_ticket"} and not zendesk_configured())):
-            raw = await durable_resource(self.store, name, args, sid)
+            return await self._book(sid,args,"live")
+        if name == "get_ticket_status":
+            raw = await self._ticket_status(args,doc)
+        elif name == "record_first_contact_fix":
+            raw = await self._record_resolution(sid,args,doc)
+        elif name == "prepare_service_visit":
+            raw = await self._prepare_visit(sid,args,doc)
+        elif name in {"create_ticket","update_ticket"}:
+            raw = await durable_resource(self.store,name,args,sid,doc.get("customerUid",""))
         else:
-            prior = [(sid, a["payload"]["arguments"]["appliance"]) for a in doc["actions"]
-                     if a["tool"] == "soft_reset_appliance" and a["mode"] == "sandbox" and a["status"] == "Verified"]
-            raw = await ToolHub(live=live, sandbox_resets=prior).execute(name, args, sid)
+            if name == "generate_slides":
+                args = {**args,"metrics":await self.metrics("live",fresh=True)}
+            raw = await ToolHub(context=doc).execute(name,args,sid)
         if name == "generate_slides":
             raw["metrics"] = args["metrics"]
-        return normalized(name, raw, mode, TOOLS[name]["provider"])
+        return normalized(name,raw,"live",TOOLS[name]["provider"])
 
-    async def invoke(self, sid: str, name: str, args: Doc, call_id: str | None = None, *, _within_booking: bool = False) -> Doc:
+    async def invoke(self, sid: str, name: str, args: Doc, call_id: str | None = None, *, _within_booking: bool = False, _policy: Doc | None = None) -> Doc:
         if name not in TOOLS:
             raise DeskError("Unknown tool.", 400)
         if len(json.dumps(args, ensure_ascii=False)) > 4000 or (call_id is not None and len(call_id) > 256):
@@ -474,31 +661,33 @@ class Desk:
             args = validated(name, args, sid)
         except ToolError as exc:
             raise DeskError(str(exc), 422) from exc
-        if name == "book_dispatch" and not _within_booking:
-            state = await self.store.get(sid)
-            if state["mode"] == "live":
-                ticket = next((a for a in state["actions"] if a["tool"] == "create_ticket" and a.get("success")
-                               and a["payload"]["result"].get("ticketId") == args["ticketId"]), None)
-                if not ticket:
-                    raise DeskError("The call does not own the requested ticket.", 422)
-                bundle = {"appliance": ticket["payload"]["arguments"]["appliance"]}
-                if args.get("slot"):
-                    bundle["slot"] = args["slot"]
-                return await self.invoke(sid, "book_service_visit", bundle, call_id=call_id)
+        if name in {"book_dispatch", "publish_visit_reference", "create_service_document", "append_ledger", "send_receipt", "send_dispatch"} and not _within_booking:
+            raise DeskError("This action runs inside a customer-confirmed specialist booking.",422)
+        if name == "book_service_visit":
+            current = await self.store.get(sid)
+            offer = current.get("_visitOffer") or {}
+            if offer and not any(a["tool"] == name for a in current["actions"]):
+                fresh = await read_user_resource(self.store, "users", current["customerUid"])
+                if fingerprint(sid, "contact", fresh) != offer.get("profileVersion"):
+                    raise DeskError("Your service profile changed. Please confirm the updated address, phone and visit time.",422)
         if name == "escalate_to_supervisor":
             return self._handoff_result(await self.escalate(sid, args.get("reason", "MANUAL_REQUEST"), args.get("callback", False),
                                                             call_id=call_id, model_args=args))
         aid = uid()
-        reads = {"check_appliance_sensors", "get_warranty", "search_sop"}
-        once = {"book_service_visit", "create_ticket", "book_dispatch", "append_ledger", "create_service_document", "send_receipt"}
+        reads = {"check_appliance_sensors", "get_warranty", "search_sop", "get_ticket_status", "prepare_service_visit", "generate_slides"}
+        once = {"book_service_visit", "create_ticket", "book_dispatch", "publish_visit_reference", "append_ledger", "create_service_document", "send_receipt", "send_dispatch"}
         semantic = {} if name in once else args
         key = fingerprint(sid, name, semantic) if name not in reads else fingerprint(sid, name, {"observation": call_id or aid})
         def reserve(doc: Doc) -> None:
             allow_agent(doc)
-            if doc["scenario"]:
-                raise DeskError("The simulator owns this call.")
             bind_call(doc, call_id, name, args)
-            if name not in {"get_warranty", "search_sop"}:
+            if name == "book_service_visit" and not any(a["tool"] == name for a in doc["actions"]):
+                offer = doc.get("_visitOffer") or {}
+                turns = [t for t in doc["transcript"] if t["speaker"]=="caller"]
+                if (any((offer.get("arguments") or {}).get(k) != args[k] for k in ("slot","appliance")) or
+                        len(turns)<=offer.get("callerCount",0) or not confirmed(turns[-1]["text"])):
+                    raise DeskError("A confirmed visit offer and the customer's subsequent agreement are required.",422)
+            if name not in {"get_warranty", "search_sop", "get_ticket_status", "prepare_service_visit"}:
                 for item in args.values():
                     if isinstance(item, str):
                         for kind, detail in evaluate([item]):
@@ -510,7 +699,7 @@ class Desk:
             if args.get("ticketId") and not any(a["tool"] == "create_ticket" and a["payload"].get("result", {}).get("ticketId") == args["ticketId"]
                                                 for a in doc["actions"]):
                 raise DeskError("That ticket has no verified creation receipt in this call.", 422)
-            if doc["mode"] == "live" and "slot" in args and name in {"append_ledger", "send_receipt", "create_service_document"}:
+            if doc["mode"] == "live" and "slot" in args and name in {"publish_visit_reference", "append_ledger", "send_receipt", "send_dispatch", "create_service_document"}:
                 if not any(a["tool"] == "book_dispatch" and a.get("success")
                            and a["payload"]["result"].get("ticketId") == args.get("ticketId")
                            and a["payload"]["result"].get("slot") == args["slot"] for a in doc["actions"]):
@@ -542,7 +731,7 @@ class Desk:
             return copy.deepcopy(result)
         try:
             allow_agent(await self.store.get(sid))
-            result = payload_for_export(await self._run_provider(sid, name, args, doc))
+            result = payload_for_export(await self._run_provider(sid,name,args,{**doc,"_bookingPolicy":_policy} if _policy else doc))
             status = TOOLS[name]["status"] if result["success"] else "Review needed"
         except Exception as exc:
             msg = safe_failure(exc, doc["mode"] == "live")
@@ -569,95 +758,8 @@ class Desk:
         return dict(id=aid, tool=name, provider=spec["provider"], label=spec["label"],
                     status="Running", mode=mode, time=now(), requestKey=key, payload={"arguments": args})
 
-    async def start_demo(self, sid: str, scenario: str) -> Doc:
-        def start(doc: Doc) -> None:
-            if doc["status"] != "ready" or doc["mode"] != "sandbox" or scenario not in {"golden", "escalation"}:
-                raise DeskError("Start the simulator in a fresh sandbox session.")
-            doc.update(status="active", scenario=scenario, dialect="HINGLISH")
-            doc["_next"] = time.time()
-            doc["summary"] = "Appliance service demo in progress."
-        return await self.change(sid, start, recount=True)
-
-    def demo_args(self, doc: Doc, name: str, metrics: Doc) -> Doc:
-        results = {a["tool"]: a["payload"].get("result", {}) for a in doc["actions"]}
-        ticket = results.get("create_ticket", {}).get("ticketId", "")
-        slot = results.get("book_dispatch", {}).get("slot", "")
-        base = {"appliance": "AC"}
-        if name == "create_ticket":
-            return {**base, "issue": "AC cooling nahi kar raha", "customer": "Demo caller"}
-        if name == "book_dispatch":
-            return {"ticketId": ticket}
-        if name == "append_ledger":
-            return {**base, "ticketId": ticket, "customer": "Demo caller", "slot": slot, "cost": 0}
-        if name == "send_receipt":
-            return {"ticketId": ticket, "slot": slot, "customer": "Demo caller"}
-        if name == "generate_slides":
-            return {"metrics": metrics}
-        return base
-
-    async def advance(self, sid: str) -> Doc:
-        """Persist each transition so a new Cloud Run instance can resume the simulator."""
-        original = await self.store.get(sid)
-        if not original["scenario"] or original["status"] != "active" or original["_next"] > time.time():
-            return await self.snapshot(original)
-        step = original["_step"]
-        tool_index = (step - 4) // 2
-        tool_phase = original["scenario"] == "golden" and 0 <= tool_index < len(DEMO_TOOLS)
-        finish_action = tool_phase and (step - 4) % 2 == 1
-        args: Doc = {}
-        result: Doc = {}
-        failure: str | None = None
-        tool = DEMO_TOOLS[tool_index] if tool_phase else ""
-        if tool_phase:
-            args = self.demo_args(original, tool, await self.metrics("sandbox", fresh=tool == "generate_slides"))
-            if finish_action:
-                try:
-                    raw = payload_for_export(await ToolHub(live=False).execute(tool, args, sid))
-                    result = normalized(tool, raw, "sandbox", TOOLS[tool]["provider"])
-                except Exception as exc:
-                    failure = str(exc)[:240]
-        def tick(doc: Doc) -> None:
-            if doc["_step"] != step or doc["status"] != "active":
-                return
-            if doc["scenario"] == "escalation":
-                caller_input(doc, "Mujhe ₹6,500 refund chahiye. There is a burning smell from the AC.")
-                line(doc, "system", "Autonomous actions paused. Supervisor requested.")
-            elif step == 0:
-                caller_input(doc, "Mera AC cooling nahi kar raha.")
-            elif step == 1:
-                line(doc, "agent", "Samajh gaya. Main AC ke sensors check kar raha hoon…")
-            elif step == 2:
-                doc["interruptions"] += 1
-                caller_input(doc, "Wait — kal subah 10 baje bhejo.")
-            elif step == 3:
-                line(doc, "agent", "Theek hai. Main warranty dekhkar kal 10 baje ki service book karta hoon.")
-            elif tool_phase:
-                if finish_action:
-                    item = doc["actions"][-1]
-                    if failure:
-                        item.update(status="Failed", success=False, timestamp=now(), payload={"arguments": args, "result": {"error": failure}})
-                        doc.update(status="escalated", summary="Sandbox action failed. Review the execution receipt.")
-                    else:
-                        self._finish_action(item, result, TOOLS[tool]["status"])
-                else:
-                    doc["actions"].append(self.action(uid(), tool, args, "sandbox"))
-            else:
-                receipt = next(a["payload"]["result"] for a in doc["actions"] if a["tool"] == "create_ticket")
-                doc.update(status="completed", _fixed=False,
-                           summary=f"Ticket {receipt['ticketId']}. Technician booked for 10 AM IST. Receipt and weekly deck prepared.")
-                line(doc, "agent", "Kal subah 10 baje technician booked hai. Confirmation aur service receipt tayyar hain.")
-            doc["_step"] += 1
-            doc["_next"] = time.time() + self.demo_delay
-        snapshot = await self.change(sid, tick, recount=not tool_phase and step >= 4)
-        if snapshot.get("escalation") and snapshot["escalation"]["routingStatus"] == "pending":
-            return await asyncio.shield(self._schedule_dispatch(sid))
-        return snapshot
-
     async def slides(self, sid: str) -> Doc:
         doc = await self.store.get(sid)
         deck = next((a["payload"]["result"] for a in reversed(doc["actions"])
-                     if a["tool"] == "generate_slides" and a["status"] == TOOLS["generate_slides"]["status"]), None)
-        if deck and isinstance(deck.get("slides"), list):
-            return dict(deck)
-        return await ToolHub(live=False).execute("generate_slides",
-            {"metrics": await self.metrics(doc["mode"], fresh=True)}, sid)
+                     if a["tool"] == "generate_slides" and a.get("success")), None)
+        return dict(deck) if deck else slides_from_metrics(await self.metrics("live", fresh=True))

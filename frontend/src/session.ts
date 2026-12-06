@@ -1,13 +1,63 @@
-export type Mode = "supervisor" | "technician" | "kiosk";
-export type Page = "console" | "executions" | "analytics" | "inbox";
-export type Scenario = "golden" | "escalation";
-export type SessionStatus =
-  | "ready"
-  | "active"
-  | "completed"
-  | "escalated"
-  | "supervisor"
-  | "resolved";
+export type User = {
+  uid: string;
+  email: string;
+  name: string;
+  isSupervisor?: boolean;
+};
+export type Address = {
+  line1: string;
+  street: string;
+  landmark: string;
+  city: string;
+  state: string;
+  pincode: string;
+};
+export type Coordinates = { lat: number; lng: number };
+export type Profile = {
+  uid?: string;
+  email?: string;
+  name: string;
+  phone: string;
+  address: Address;
+  location: Coordinates | null;
+};
+export type Account = {
+  user: User | null;
+  profile: Profile | null;
+  isSupervisor?: boolean;
+  csrfToken: string;
+  nonce: string;
+  clientId: string;
+};
+export type RecordItem = {
+  id?: string;
+  kind?: string;
+  ticketId?: string;
+  reference?: string;
+  state?: string;
+  status?: string;
+  callerConnected?: boolean;
+  appliance?: string;
+  category?: string;
+  slot?: string;
+  queue?: string;
+  route?: string;
+  latestUpdate?: string;
+  updatedAt?: string;
+  createdAt?: string;
+};
+export function waitingCallReference(
+  item?: Pick<RecordItem, "reference" | "status" | "callerConnected">,
+) {
+  return item?.status === "waiting" && item.callerConnected === false
+    ? item.reference
+    : undefined;
+}
+export type Records = {
+  tickets: RecordItem[];
+  bookings: RecordItem[];
+  escalations: RecordItem[];
+};
 export type TranscriptLine = {
   id: string;
   speaker: "caller" | "agent" | "system" | "supervisor";
@@ -19,7 +69,6 @@ export type Receipt = {
   provider?: string;
   success?: boolean;
   status?: string;
-  mode?: string;
   externalId?: string | number;
   proofUrl?: string;
   timestamp?: string;
@@ -28,46 +77,7 @@ export type Receipt = {
   confirmation?: string;
   steps?: Receipt[];
 };
-export type HandoffItem = {
-  ref: string;
-  sessionId: string;
-  status: "waiting" | "taken" | "resolved";
-  createdAt: string;
-  updatedAt: string;
-  summary: string;
-  risks: { kind: string; detail: string }[];
-  mode: "live" | "sandbox";
-  route?: string;
-  dispatches?: Receipt[];
-};
-export type SupervisorDetail = { item: HandoffItem; session: Session };
-export type ConnectorState = {
-  id: string;
-  label: string;
-  status: "verified" | "configured" | "unavailable";
-  detail?: string;
-  verifiedAt?: string;
-};
-export type ConnectorReport = {
-  connectors: ConnectorState[];
-  judgeLive: boolean;
-  proofLinks?: {
-    sheet?: string;
-    slides?: string;
-    doc?: string;
-    folder?: string;
-  };
-};
-export type VoiceToolSignal = {
-  type: "tool_started" | "tool_completed";
-  name: string;
-  callId: string;
-  status?: string;
-  externalId?: string | null;
-  timestamp?: string;
-};
 export type ToolAction = Receipt & {
-  callId?: string;
   id: string;
   tool: string;
   provider: string;
@@ -76,136 +86,167 @@ export type ToolAction = Receipt & {
   mode: string;
   startedAt?: string;
   finishedAt?: string;
-  payload: { arguments?: unknown; result?: Receipt & Record<string, unknown> };
+  payload: { result?: Receipt & Record<string, unknown> };
   time: string;
 };
 export type Session = {
   id: string;
-  createdAt: string;
-  updatedAt: string;
   revision?: number;
-  judge?: boolean;
-  escalation?: {
-    id?: string;
-    reference?: string;
-    ref?: string;
-    route?: string;
-    reason?: string;
-    confirmation?: string;
-    dispatches?: Receipt[];
-  };
-  status: SessionStatus;
-  scenario: Scenario | null;
-  mode: "sandbox" | "live";
-  dialect: string;
+  updatedAt: string;
+  status: string;
   transcript: TranscriptLine[];
   actions: ToolAction[];
-  risks: { kind: string; detail: string; time: string }[];
-  interruptions: number;
-  latencyMs: number | null;
-  metrics: {
-    calls: number;
-    completed: number;
-    firstContactFixPct: number | null;
-    avgLatencyMs: number | null;
-  };
+  summary?: string;
+  escalation?: Pick<
+    RecordItem,
+    "reference" | "status" | "callerConnected" | "route"
+  > & { ref?: string };
+  modelFirstByteMs?: number | null;
+  workspaceToolMs?: number | null;
+};
+export type Access = { id: string; token: string };
+export type HandoffItem = {
+  ref: string;
+  sessionId: string;
+  status: string;
+  route?: string;
   summary: string;
+  updatedAt: string;
+  risks?: { detail: string }[];
+  dispatches?: Receipt[];
 };
-export type Credentials = { id: string; token: string };
-export type Health = {
-  ok: boolean;
-  storage: string;
-  voice: "configured" | "unconfigured";
-  connectors: "sandbox" | "configured";
-};
-export type Deck = {
-  title: string;
-  slides: { title: string; bullets: string[] }[];
-};
+export type SupervisorDetail = { item: HandoffItem; session: Session };
+
+let csrf = "";
+export function rememberCsrf(value: string) {
+  csrf = value;
+}
 
 export class ApiError extends Error {
-  status: number;
-  constructor(status: number, message: string) {
+  constructor(
+    public readonly status: number,
+    message: string,
+  ) {
     super(message);
-    this.status = status;
   }
 }
 
 export async function request<T>(
-  url: string,
+  path: string,
   options: {
     method?: string;
     data?: unknown;
     token?: string;
-    sessionId?: string;
-    operatorKey?: string;
     signal?: AbortSignal;
   } = {},
 ): Promise<T> {
-  const headers = new Headers();
+  const method =
+    options.method || (options.data === undefined ? "GET" : "POST");
+  const headers = new Headers({ Accept: "application/json" });
+  if (method !== "GET" && method !== "HEAD") headers.set("X-CSRF-Token", csrf);
+  if (options.token) headers.set("X-Session-Token", options.token);
   if (options.data !== undefined)
     headers.set("Content-Type", "application/json");
-  if (options.token) headers.set("X-Session-Token", options.token);
-  if (options.sessionId) headers.set("X-Session-Id", options.sessionId);
-  if (options.operatorKey) headers.set("X-Live-Key", options.operatorKey);
-  const response = await fetch(url, {
-    method: options.method || (options.data === undefined ? "GET" : "POST"),
+  const response = await fetch(path, {
+    method,
     headers,
-    body: options.data === undefined ? undefined : JSON.stringify(options.data),
     signal: options.signal,
+    credentials: "same-origin",
+    cache: "no-store",
+    body: options.data === undefined ? undefined : JSON.stringify(options.data),
   });
   if (!response.ok) {
-    const data = await response.json().catch(() => ({}));
-    throw new ApiError(
-      response.status,
-      typeof data.detail === "string"
-        ? data.detail
-        : "Request failed (" + response.status + ").",
-    );
+    const result = await response.json().catch(() => ({}));
+    let message =
+      typeof result.detail === "string"
+        ? result.detail
+        : "The request could not be completed.";
+    if (Array.isArray(result.detail) && result.detail[0]?.msg) {
+      const field = result.detail[0].loc?.at(-1);
+      message =
+        (typeof field === "string" ? field + " – " : "") + result.detail[0].msg;
+    }
+    if (response.status === 401 && !path.startsWith("/api/auth/"))
+      window.dispatchEvent(new Event("vylkor-session-expired"));
+    throw new ApiError(response.status, message);
   }
+  if (response.status === 204) return undefined as T;
   return response.json() as Promise<T>;
 }
 
-const storageKey = "vylkor.current-session";
-export function savedCredentials(): Credentials | null {
-  try {
-    const data = JSON.parse(sessionStorage.getItem(storageKey) || "null");
-    return typeof data?.id === "string" && typeof data?.token === "string"
-      ? data
-      : null;
-  } catch {
-    return null;
-  }
-}
-export function saveCredentials(
-  value: Credentials,
-  storage: Storage = sessionStorage,
-) {
-  try {
-    storage.setItem(storageKey, JSON.stringify(value));
-    return true;
-  } catch {
-    return false;
-  }
-}
 export function sessionUrl(id: string, suffix = "") {
   return "/api/sessions/" + encodeURIComponent(id) + suffix;
 }
-export function clockTime(time: string) {
-  const date = new Date(time);
-  return Number.isNaN(date.getTime())
-    ? "—"
-    : date.toLocaleTimeString("en-GB", {
-        hour: "2-digit",
-        minute: "2-digit",
-        second: "2-digit",
-      });
+export function errorMessage(e: unknown) {
+  return e instanceof Error ? e.message : "Please try again.";
 }
-export const statusNames: Record<SessionStatus, string> = {
-  ready: "Standby",
-  active: "In session",
-  completed: "Completed",
-  escalated: "Escalated",
-  supervisor: "Supervisor",
-  resolved: "Resolved",
-};
+export function clockTime(value: string) {
+  const date = new Date(value);
+  return Number.isFinite(date.getTime())
+    ? date.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" })
+    : "";
+}
+export function visitTime(value?: string) {
+  if (!value) return "";
+  const date = new Date(value);
+  return Number.isFinite(date.getTime())
+    ? new Intl.DateTimeFormat("en-IN", {
+        day: "numeric",
+        month: "short",
+        year: "numeric",
+        hour: "numeric",
+        minute: "2-digit",
+        timeZone: "Asia/Kolkata",
+      }).format(date) + " IST"
+    : value;
+}
+export async function readAccount(signal?: AbortSignal) {
+  const data = await request<Account>("/api/me", { signal });
+  if (!signal?.aborted) rememberCsrf(data.csrfToken);
+  return data;
+}
+
+export async function readEvents<T>(
+  path: string,
+  signal: AbortSignal,
+  update: (value: T) => boolean | void,
+  token?: string,
+) {
+  const headers = new Headers({ Accept: "text/event-stream" });
+  if (token) headers.set("X-Session-Token", token);
+  const response = await fetch(path, {
+    headers,
+    signal,
+    cache: "no-store",
+    credentials: "same-origin",
+  });
+  if (!response.ok)
+    throw new ApiError(response.status, "Could not connect to live updates.");
+  if (!response.body)
+    throw new Error("This browser cannot stream live updates.");
+  const reader = response.body.getReader(),
+    decoder = new TextDecoder();
+  let pending = "";
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return;
+      pending += decoder.decode(value, { stream: true }).replace(/\r/g, "");
+      let boundary = pending.indexOf("\n\n");
+      while (boundary >= 0) {
+        const block = pending.slice(0, boundary);
+        pending = pending.slice(boundary + 2);
+        const data = block
+          .split("\n")
+          .filter((s) => s.startsWith("data:"))
+          .map((s) => s.slice(5).trimStart())
+          .join("\n");
+        if (data && update(JSON.parse(data) as T) === false) return;
+        boundary = pending.indexOf("\n\n");
+      }
+    }
+  } finally {
+    await reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
+}

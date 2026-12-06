@@ -50,7 +50,10 @@ def inventory(project: str, account: str, region: str) -> dict:
     revision_anno = spec["metadata"]["annotations"]
     service_anno = service["metadata"]["annotations"]
     container = spec["spec"]["containers"][0]
-    secrets = {v["name"]:v["valueFrom"]["secretKeyRef"]["name"] for v in container.get("env",[]) if "valueFrom" in v}
+    bindings = {item["name"]: item["valueFrom"]["secretKeyRef"] for item in container.get("env", [])
+                if "secretKeyRef" in item.get("valueFrom", {})}
+    secrets = {env: ref["name"] for env, ref in bindings.items()}
+    versions = {env: ref["key"] for env, ref in bindings.items()}
     asset_types = {}
     if "cloudasset.googleapis.com" in enabled:
         data = vault.run(["asset","search-all-resources","--scope=projects/"+project,"--format=value(assetType)"])
@@ -67,7 +70,7 @@ def inventory(project: str, account: str, region: str) -> dict:
             "cpu":container["resources"]["limits"]["cpu"],"memory":container["resources"]["limits"]["memory"],
             "requestBasedCPU":revision_anno.get("run.googleapis.com/cpu-throttling","true")=="true",
             "timeoutSeconds":spec["spec"]["timeoutSeconds"],"concurrency":spec["spec"]["containerConcurrency"],
-            "secretReferences":secrets},
+            "secretReferences":secrets, "secretVersions":versions},
           "firestore":{k:database.get(k) for k in ("type","locationId","databaseEdition","freeTier")},
           "assetSearchAcrossProject":asset_types, "artifactDigests":image_digests,"projectBuckets":bucket_count,"regionalProvisionedCapacity":resources,
           "projectApis":{a:a+".googleapis.com" in enabled for a in ["compute","container","sqladmin","alloydb","discoveryengine",

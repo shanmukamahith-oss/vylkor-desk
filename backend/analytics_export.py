@@ -22,7 +22,6 @@ from .storage import FIELDS, FirestoreStore
 
 Json = dict[str, Any]
 BYTE_CAP = 10 * 1024 * 1024
-FIXTURE = dict(calls=12, completed=8, knownOutcomes=6, fixed=3, latencySum=0, latencyCount=0)
 
 
 def identifier(key: str, pattern: str) -> str:
@@ -89,34 +88,31 @@ async def weekly_query(client: httpx.AsyncClient, project: str, headers: dict[st
                     "totalBytesProcessed": data.get("totalBytesProcessed"), "totalBytesBilled": data.get("totalBytesBilled")}
 
 
-async def export(client: httpx.AsyncClient, *, day: date, source: str = "fixture", mode: str = "sandbox",
+async def export(client: httpx.AsyncClient, *, day: date, source: str = "firestore", mode: str = "live",
                  publish: bool = False, token: str | None = None) -> Json:
-    if source not in {"fixture", "bigquery", "firestore"} or mode not in {"sandbox", "live"}:
-        raise ValueError("Invalid export source or call mode.")
-    if source == "fixture" and mode != "sandbox":
-        raise ValueError("Fixture exports require sandbox call mode.")
-    project = identifier("GOOGLE_CLOUD_PROJECT", r"[a-z][a-z0-9-]{4,28}[a-z0-9]") if source != "fixture" or publish else ""
+    if source not in {"bigquery", "firestore"} or mode != "live":
+        raise ValueError("Choose a real aggregate source and live call mode.")
+    project = identifier("GOOGLE_CLOUD_PROJECT", r"[a-z][a-z0-9-]{4,28}[a-z0-9]")
     topic = identifier("VYLKOR_PUBSUB_TOPIC", r"[A-Za-z][A-Za-z0-9._~+%-]{2,254}") if publish else ""
     headers: dict[str, str] = {}
     if source == "bigquery" or publish:
         if token is None:
             token = await asyncio.to_thread(adc_token)
         headers["Authorization"] = f"Bearer {token}"
-    counts = aggregate(FIXTURE)
     query: Json | None = None
     if source == "bigquery":
         counts, query = await weekly_query(client, project, headers, day, mode)
-    elif source == "firestore":
+    else:
         if day != datetime.now(UTC).date():
             raise ValueError("Firestore totals cover the current seven UTC calendar dates.")
-        stored = await FirestoreStore().totals(mode)
+        stored = await FirestoreStore().totals("customer")
         counts = aggregate({field: stored.get(field, 0) for field in FIELDS})
-    event = {"type": "vylkor.weekly-operations.v1", "source": "synthetic-fixture" if source == "fixture" else source,
+    event = {"type": "vylkor.weekly-operations.v1", "source": source,
              "callMode": mode, "fromUtc": (day - timedelta(days=6)).isoformat(), "throughUtc": day.isoformat(),
              "totals": counts}
     encoded = json.dumps(event, separators=(",", ":"), sort_keys=True).encode()
     event_key = sha256(encoded).hexdigest()
-    receipt: Json = {"mode": "sandbox", "eventKey": event_key}
+    receipt: Json = {"mode": "preview", "eventKey": event_key}
     if publish:
         resource = f"projects/{project}/topics/{topic}"
         message = {"data": base64.b64encode(encoded).decode(), "attributes": {"eventKey": event_key}}
@@ -140,8 +136,8 @@ async def export(client: httpx.AsyncClient, *, day: date, source: str = "fixture
 async def main() -> None:
     load_dotenv(".env")
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--source", choices=["fixture", "firestore", "bigquery"], default="fixture")
-    parser.add_argument("--call-mode", choices=["sandbox", "live"], default="sandbox")
+    parser.add_argument("--source", choices=["firestore", "bigquery"], default="firestore")
+    parser.add_argument("--call-mode", choices=["live"], default="live")
     parser.add_argument("--through", type=date.fromisoformat, default=datetime.now(UTC).date(), metavar="YYYY-MM-DD")
     parser.add_argument("--publish", action="store_true", help="Submit one aggregate to the existing Pub/Sub topic")
     args = parser.parse_args()

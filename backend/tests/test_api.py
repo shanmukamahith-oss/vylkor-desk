@@ -1,61 +1,133 @@
-from fastapi.testclient import TestClient
 import pytest
+from fastapi.testclient import TestClient
 
+from backend import customer_auth as auth
 from backend.main import create_app
 from backend.storage import MemoryStore
 
 
+CUSTOMER = {"sub": "12345678901", "name": "Service Customer", "email": "owner@example.net", "email_verified": True}
+PROFILE = {"name": "Service Customer", "phone": "+12025550142",
+           "address": {"line1": "Test residence", "street": "Test Street", "city": "Hyderabad", "state": "Telangana",
+                       "pincode": "500001", "landmark": ""}, "location": {"lat": 17.39, "lng": 78.48}}
+
+
 @pytest.fixture
-def client():
-    with TestClient(create_app(MemoryStore(), demo_delay=0)) as client:
-        yield client
+def browser(monkeypatch):
+    monkeypatch.setenv("GOOGLE_IDENTITY_CLIENT_ID", "customer-web-client")
+    monkeypatch.setenv("VYLKOR_SESSION_SIGNING_KEY", "private-unit-test-key-for-cookie-signing-only")
+    monkeypatch.setenv("GEMINI_API_KEY", "unit-test")
+    store = MemoryStore()
+    app = create_app(store)
+    with TestClient(app, base_url="https://testserver") as client:
+        yield store, client
 
 
-def test_session_capabilities_and_metrics(client):
-    assert client.get("/api/health").json()["storage"] == "memory"
-    first = client.post("/api/sessions", json={}).json()
-    path = "/api/sessions/" + first["id"]
-    assert client.get(path).status_code == 200
-    client.cookies.clear()
+def signin(browser, monkeypatch, claims=CUSTOMER):
+    _, client = browser
+    first = client.get("/api/me")
+    data = first.json()
+    assert data["user"] is None and client.cookies.get(auth.CHALLENGE)
+    expected = data["nonce"]
+    def google_verify(credential, transport, audience):
+        assert credential == "verified-identity-credential" and audience == "customer-web-client"
+        return {**claims, "nonce": expected}
+    monkeypatch.setattr(auth.id_token, "verify_oauth2_token", google_verify)
+    response = client.post("/api/auth/google", json={"credential":"verified-identity-credential"},
+                           headers={"X-CSRF-Token":data["csrfToken"], "Origin": "https://testserver"})
+    assert response.status_code == 200, response.text
+    cookie = response.headers.get_list("set-cookie")[0].lower()
+    assert all(v in cookie for v in ["secure", "httponly", "samesite=lax", "path=/"])
+    return {"X-CSRF-Token": client.get("/api/me").json()["csrfToken"]}
+
+
+def test_verified_profile_cookie_history_and_revocation(browser, monkeypatch):
+    store, client = browser
+    assert client.get("/api/me/tickets").status_code == 401
+    headers = signin(browser, monkeypatch)
+    assert client.post("/api/sessions", json={}, headers=headers).status_code == 409
+    assert client.put("/api/profile", json={**PROFILE, "email":"another@example.net"}, headers=headers).status_code == 422
+    assert client.put("/api/profile", json={**PROFILE, "phone":"555"}, headers=headers).status_code == 422
+    assert client.put("/api/profile", json=PROFILE, headers=headers).status_code == 200
+    assert client.get("/api/me").json()["profile"]["email"] == CUSTOMER["email"]
+    assert store.resources[("users", CUSTOMER["sub"])]["location"] == PROFILE["location"]
+    assert client.get("/api/me/tickets").json() == {"tickets": [], "bookings": [], "escalations": []}
+    created = client.post("/api/sessions", json={}, headers=headers)
+    assert created.status_code == 201, created.text
+    session = created.json()
+    path = "/api/sessions/" + session["id"]
     assert client.get(path).status_code == 404
-    assert client.post(path + "/takeover", json={}).status_code == 404
-    headers = {"X-Session-Token": first["accessToken"]}
-    assert client.get(path, headers=headers).json()["metrics"]["calls"] == 0
-    assert client.post("/api/sessions", json={"dialect": "invalid"}).status_code == 422
-    assert client.post(path + "/message", headers=headers, json={"text": "AC warranty please"}).json()["actions"][0]["tool"] == "get_warranty"
-    result = client.post(path + "/message", headers=headers, json={"text": "I want a refund of ₹5500"}).json()
-    assert result["status"] == "escalated"
-    assert client.post(path + "/takeover", headers=headers).json()["status"] == "supervisor"
-    assert '"status":"supervisor"' in client.get(path + "/events", headers=headers).text
+    access = {"X-Session-Token":session["accessToken"]}
+    assert client.get(path,headers=access).status_code == 200
+    saved = client.cookies.get(auth.SESSION)
+    assert client.post("/api/auth/logout", json={}, headers=headers).status_code == 200
+    client.cookies.set(auth.SESSION, saved)
+    assert client.get(path, headers=access).status_code == 401
+    assert not client.get("/api/me").json()["user"]
 
 
-def test_deck_export_and_live_guard(client, monkeypatch):
-    monkeypatch.setenv("K_SERVICE", "test")
-    monkeypatch.setenv("GEMINI_API_KEY", "fixture")
-    monkeypatch.delenv("VYLKOR_LIVE_ACCESS_KEY", raising=False)
-    assert client.post("/api/sessions", json={"live": True}).status_code == 403
-    monkeypatch.setenv("VYLKOR_LIVE_ACCESS_KEY", "test-operator")
-    assert client.post("/api/sessions", json={"live": True}, headers={"X-Live-Key": "wrong"}).status_code == 403
-    assert client.post("/api/sessions", json={"live": True}, headers={"X-Live-Key": "test-operator"}).status_code == 201
-    call = client.post("/api/sessions", json={}).json()
-    path = f"/api/sessions/{call['id']}/slides"
-    headers = {"X-Session-Token": call["accessToken"]}
-    assert client.get(path, headers=headers).json()["slides"]
-    doc = client.get(path+"/export", headers=headers)
-    assert "attachment" in doc.headers["Content-Disposition"]
-    assert "<section>" in doc.text
+def test_login_nonce_replay_csrf_and_expiration(browser, monkeypatch):
+    _, client = browser
+    opening = client.get("/api/me").json()
+    csrf = {"X-CSRF-Token":opening["csrfToken"]}
+    payload = {"credential":"verified-identity-credential"}
+    assert client.post("/api/auth/google", json=payload).status_code == 403
+    assert client.post("/api/auth/google", json=payload, headers={**csrf,"Origin":"https://wrong.invalid"}).status_code == 403
+    monkeypatch.setattr(auth.id_token, "verify_oauth2_token", lambda *args: {**CUSTOMER, "nonce":"wrong"})
+    assert client.post("/api/auth/google", json=payload, headers=csrf).status_code == 401
+    challenge = client.cookies.get(auth.CHALLENGE)
+    signin(browser, monkeypatch)
+    client.cookies.clear()
+    client.cookies.set(auth.CHALLENGE, challenge)
+    assert client.post("/api/auth/google", json=payload, headers=csrf).status_code == 401
+    expired = auth.signed("session", "a"*40, -1)
+    assert not auth.opened("session", expired) and not auth.opened("challenge", expired)
 
 
-def test_sandbox_decision_reuses_persisted_reset_and_ticket_ownership():
+def test_two_google_customers_cannot_share_calls(browser, monkeypatch):
+    store, client = browser
+    headers = signin(browser, monkeypatch)
+    client.put("/api/profile", json=PROFILE, headers=headers).raise_for_status()
+    first = client.post("/api/sessions", json={}, headers=headers).json()
+    client.cookies.clear()
+    signin(browser, monkeypatch, {**CUSTOMER,"sub":"12345678902","email":"other@example.net"})
+    assert client.get("/api/me").json()["profile"] is None
+    assert client.get("/api/sessions/"+first["id"], headers={"X-Session-Token":first["accessToken"]}).status_code == 404
+    assert client.get("/api/supervisor/inbox").status_code == 403
+
+
+def test_waiting_rejoin_rotates_only_owned_disconnected_case(browser, monkeypatch):
     import asyncio
-    from backend.service import Desk, DeskError
-    async def run():
-        desk = Desk(MemoryStore())
-        sid = (await desk.create())["id"]
-        args = {"appliance": "AC"}
-        assert (await desk.invoke(sid, "check_appliance_sensors", args))["sensors"]["fault"]
-        await desk.invoke(sid, "soft_reset_appliance", args)
-        assert (await desk.invoke(sid, "check_appliance_sensors", args))["sensors"]["fault"] is None
-        with pytest.raises(DeskError):
-            await desk.invoke(sid, "update_ticket", {"ticketId":"external", "note":"test"})
-    asyncio.run(run())
+
+    store, client = browser
+    headers = signin(browser, monkeypatch)
+    client.put("/api/profile", json=PROFILE, headers=headers).raise_for_status()
+    original = client.post("/api/sessions", json={}, headers=headers).json()
+    desk = client.app.state.desk
+    sid, first_token = original["id"], original["accessToken"]
+    assert asyncio.run(desk.start_voice(sid, first_token))
+    state = asyncio.run(desk.input_text(sid, "I want a supervisor."))
+    case = state["escalation"]
+    url = "/api/me/escalations/" + case["reference"] + "/rejoin"
+    assert client.post(url, json={}, headers=headers).status_code == 409
+    asyncio.run(desk.end_voice(sid, first_token))
+    assert client.get("/api/me/tickets").json()["escalations"][0]["callerConnected"] is False
+    assert client.post(url, json={}).status_code == 403
+    waiting = client.post(url, json={}, headers=headers).json()
+    second_token = waiting["accessToken"]
+    assert waiting["id"] == sid and waiting["status"] == "escalated" and first_token != second_token
+    assert not asyncio.run(desk.authorize(sid, first_token)) and not asyncio.run(desk.start_voice(sid, first_token))
+    assert asyncio.run(desk.start_voice(sid, second_token)) and not asyncio.run(desk.start_voice(sid, second_token))
+    asyncio.run(desk.end_voice(sid, first_token))
+    assert store.docs[sid]["escalation"]["callerConnected"] is True
+    assert client.post(url, json={}, headers=headers).status_code == 409
+    assert store.docs[sid]["escalation"]["dispatches"] == case["dispatches"]
+    asyncio.run(desk.end_voice(sid, second_token))
+    assert not asyncio.run(desk.start_voice(sid, second_token))
+    client.cookies.clear()
+    foreign = signin(browser, monkeypatch, {**CUSTOMER,"sub":"12345","email":"other@example.net"})
+    assert client.post(url, json={}, headers=foreign).status_code == 404
+    client.cookies.clear()
+    owner = signin(browser, monkeypatch)
+    asyncio.run(desk.takeover(sid))
+    assert client.post(url, json={}, headers=owner).status_code == 409

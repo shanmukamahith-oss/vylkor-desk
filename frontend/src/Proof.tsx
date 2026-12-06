@@ -2,19 +2,35 @@ import { BookOpenCheck, ExternalLink } from "lucide-react";
 import type { Receipt, ToolAction } from "./session";
 import { clockTime } from "./session";
 
+function zendeskTicketNumber(url: URL) {
+  if (
+    url.protocol !== "https:" || url.username || url.password || url.port ||
+    url.search || url.hash || !/^[a-z0-9-]+\.zendesk\.com$/.test(url.hostname)
+  ) return null;
+  return /^\/(?:agent\/tickets|hc\/requests)\/([1-9]\d*)$/.exec(url.pathname)?.[1] ?? null;
+}
+
+export function zendeskTicketLink(receipt: Receipt) {
+  if (!receipt.proofUrl) return null;
+  try {
+    const url = new URL(receipt.proofUrl);
+    const number = zendeskTicketNumber(url);
+    return number && receipt.externalId === "ZD-" + number
+      ? { href: url.href, label: "#ZD-" + number }
+      : null;
+  } catch {
+    return null;
+  }
+}
+
 export function safeProofUrl(value: unknown) {
   if (typeof value !== "string" || !value) return null;
   try {
     const u = new URL(value);
     if (u.protocol !== "https:" || u.username || u.password) return null;
-    const zendeskTicket =
-      u.port === "" &&
-      /^[a-z0-9-]+\.zendesk\.com$/.test(u.hostname) &&
-      /^\/(agent\/tickets|hc\/requests)\/[1-9]\d*$/.test(u.pathname) &&
-      !u.search && !u.hash;
     const trusted = ["google.com", "googleapis.com"];
     if (
-      !zendeskTicket && u.origin !== location.origin &&
+      !zendeskTicketNumber(u) && u.origin !== location.origin &&
       !trusted.some(
         (host) => u.hostname === host || u.hostname.endsWith("." + host),
       )
@@ -25,7 +41,7 @@ export function safeProofUrl(value: unknown) {
     return null;
   }
 }
-function ProofLink({ url, label }: { url: unknown; label: string }) {
+export function ProofLink({ url, label }: { url: unknown; label: string }) {
   const href = safeProofUrl(url);
   return href ? (
     <a
@@ -48,11 +64,12 @@ function idOf(receipt: Receipt) {
 export function ReceiptProof({ receipt }: { receipt: Receipt }) {
   const access = receipt.data?.proofAccess;
   const id = idOf(receipt);
+  const ticket = zendeskTicketLink(receipt);
   return (
     <div className="receipt-proof">
       {receipt.provider && <span>{receipt.provider}</span>}
-      {id && <code title="Provider reference">{id}</code>}
-      {receipt.proofUrl && (
+      {ticket ? <ProofLink url={ticket.href} label={ticket.label} /> : id && <code title="Provider reference">{id}</code>}
+      {receipt.proofUrl && !id.startsWith("ZD-") && (
         <ProofLink
           url={receipt.proofUrl}
           label={

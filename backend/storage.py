@@ -133,6 +133,7 @@ class Store(Protocol):
     async def resource(self, collection: str, key: str, change: Change) -> Doc: ...
     async def record_booking(self, booking: Doc) -> None: ...
     async def read_customer_records(self, uid: str, ticket_id: str | None = None) -> list[Doc]: ...
+    async def linked_booking_tickets(self, tenant: str, after: str, limit: int) -> list[tuple[str, Doc]]: ...
     async def public_visit(self, reference: str) -> Doc: ...
     async def inbox(self, limit: int) -> list[Doc]: ...
     async def escalation_by_reference(self, ref: str) -> Doc: ...
@@ -197,6 +198,10 @@ class MemoryStore:
         rows = [(collection, value) for (collection, _), value in self.resources.items() if collection in {"tickets","bookings"}]
         rows.extend(("escalations", value) for value in self.escalations.values())
         return customer_history(uid, rows, ticket_id)
+
+    async def linked_booking_tickets(self, tenant: str, after: str, limit: int) -> list[tuple[str, Doc]]:
+        return [(key, copy.deepcopy(row)) for (collection, key), row in sorted(self.resources.items())
+                if collection == "tickets" and row.get("zendeskTenant") == tenant and key > after][:limit]
 
     async def public_visit(self, reference: str) -> Doc:
         return public_visit_fields(self.resources.get(("bookings", reference), {}), reference)
@@ -326,6 +331,19 @@ class FirestoreStore:
             return [(collection, self.value(row)) for row in query.stream()]
         groups = await asyncio.gather(*(asyncio.to_thread(read, c) for c in ("tickets", "bookings", "escalations")))
         return customer_history(uid, [row for group in groups for row in group], ticket_id)
+
+    async def linked_booking_tickets(self, tenant: str, after: str, limit: int) -> list[tuple[str, Doc]]:
+        from google.cloud.firestore_v1.base_query import FieldFilter
+
+        def page() -> list[tuple[str, Doc]]:
+            tickets = self.client.collection("tickets")
+            query = (tickets.where(filter=FieldFilter("zendeskTenant", "==", tenant))
+                     .order_by("__name__").select(["zendeskTicketId", "zendeskExternalId", "customerUid"]))
+            if after:
+                query = query.start_after({"__name__": tickets.document(after)})
+            return [(row.id, self.value(row)) for row in query.limit(limit).stream()]
+
+        return await asyncio.to_thread(page)
 
     async def public_visit(self, reference: str) -> Doc:
         snapshot = await asyncio.to_thread(self.client.collection("bookings").document(reference).get)

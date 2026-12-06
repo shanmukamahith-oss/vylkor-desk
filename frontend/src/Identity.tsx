@@ -259,16 +259,18 @@ function GoogleSignIn({
 }
 export function Welcome({
   account,
+  hotline,
   onSignedIn,
 }: {
   account: Account;
+  hotline: string | null;
   onSignedIn: () => Promise<void>;
 }) {
   return (
     <div className="public-site">
       <header className="public-header">
         <Brand />
-        <Hotline />
+        <Hotline number={hotline} />
         <a className="text-link" href="#services">
           Our services <ArrowDownRight size={16} />
         </a>
@@ -326,6 +328,7 @@ export function Welcome({
             </div>
           ))}
         </section>
+        <Hotline number={hotline} card />
         <Categories />
       </main>
       <Footer />

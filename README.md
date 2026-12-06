@@ -22,8 +22,8 @@ The catalog covers air conditioners, refrigerators, televisions, washing machine
 - Sign in using your regular browser. Open **Connected device node** in a second tab on the same account, choose **Browser collector** and **Connect this browser**. Return to the service desk and ask “Check my connected AC” or “Please restart the AC collector.” The companion shows the acknowledged command and its latest sample. Browser collectors report their own uptime and available network metrics. Temperature, current, pressure, error codes and RSSI require a sensor that reports them.
 - In the call view, interrupt Kore with a Hinglish or Tanglish troubleshooting request. The acoustic panel shows the microphone’s measured noise floor in dBFS, the processing capabilities reported by the browser and the last measured playback cutoff. Authorized supervisors can enable street or workshop noise in the diagnostics drawer. [Measured trials](docs/production-verification.md)
 - The supervisor inbox shows routing for safety hazards, sustained anger and refund requests over ₹5,000. A supervisor can review the transcript, take over, and send a reply. Expand **Telephone MCP activity** to inspect recent calls through the CX integration.
-- **US support hotline** is awaiting a Standard PSTN channel in the owner’s Google Telephony Platform console. Select the verified version **Vylkor telephone service a6a541a5ea** for the phone channel. The portal displays a dial link when the issued number is configured. Private telephone tools require the caller’s saved number and a five-minute code from the signed-in portal. Safety and refund escalation are available to unpaired callers.
-- **Ticketing** uses Firestore. The Zendesk connector can add booking and urgent supervisor tickets once the owner supplies the tenant credentials and the next deployment binds them. The supervisor connector indicator verifies the tenant API before showing **ZENDESK LIVE**.
+- **24/7 Google-Hosted US Voice Hotline** · [+1 (218) 270-9087](tel:+12182709087). Google issued this Standard PSTN number for **Vylkor Desk Phone**. For private ticket and booking tools, call from the number saved on your profile and obtain a five-minute code under **Verify phone call** in the signed-in portal. Unpaired callers can report a safety issue or request a refund escalation. [Channel verification](docs/production-verification.md)
+- **Ticketing** uses Firestore and the live Zendesk OAuth connector. The release test created **#ZD-22**, read its open status and updated the same ticket to urgent in **Billing & Refund Supervisor**. The signed-in **Supervisor inbox → Service connectors** shows **ZENDESK LIVE** and links to the ticket. [Verification report](docs/production-verification.md) · [Ticket #ZD-22, agent access required](https://hcltechnologies-17985.zendesk.com/agent/tickets/22)
 
 ## Architecture
 
@@ -38,6 +38,7 @@ flowchart LR
   CX[Google CX Agent Studio] <-->|Authenticated Streamable HTTP MCP| App
   Node[Connected telemetry node] <-->|Fresh sample / command acknowledgement| App
   App --> Store[(Firestore profiles, calls, tickets and bookings)]
+  App --> Zendesk[Zendesk Support via confidential OAuth]
   App --> Providers[Google Workspace under the owner's grant]
   Providers --> Mail[Customer and dispatch mail]
   Providers --> Visits[Calendar, Docs and Sheets]
@@ -78,8 +79,16 @@ infra/deploy.sh apply
 
 The service uses request-based CPU, zero minimum instances, a maximum of two instances, one vCPU, 512 MiB and a 300-second request timeout. Secret Manager holds authentication and Workspace credentials. Web and phone starts share one Firestore counter capped at 24 per UTC day. Active requests, builds, model use, storage and secrets may incur charges. [Resource inventory](docs/production-resources.json) · [Verification report](docs/production-verification.md)
 
-For Zendesk, add enabled versions of `ZENDESK_SUBDOMAIN`, `ZENDESK_EMAIL` and `ZENDESK_API_TOKEN` in Secret Manager. The three supervisor groups must exist in that tenant for verified group assignment. To link a real Nest thermostat, supply `SDM_PROJECT_ID`, `SDM_CLIENT_ID`, `SDM_CLIENT_SECRET`, `SDM_REFRESH_TOKEN` and an `SDM_DEVICE_MAP` JSON object mapping Google subject ID → appliance → SDM device ID. Redeploy to bind each completed group. Google SDM supplies the traits it exposes for the linked device. Collector restarts use the paired node command channel.
+### Zendesk and connected devices
 
-To claim the US line, select **Vylkor Desk Telephony Agent** in the `us` location, open **Deploy → + New channel**, choose **Google Telephony Platform → Standard PSTN**, and create the channel with the verified version. Call the issued number before entering it in `VYLKOR_US_HOTLINE` for deployment. [Google Telephony Platform guide](https://docs.cloud.google.com/gemini-enterprise-cx/cx-agent-studio/deploy/google-telephony-platform)
+In Zendesk Admin Center, open **Apps and integrations → APIs → OAuth clients** and create a **Confidential** client named **Vylkor Desk** under an active support agent or administrator. Allow `tickets:read tickets:write users:read users:write` for customer and ticket operations and `groups:read` for group lookup. The connector looks up **Billing & Refund Supervisor**, **Safety & Field Emergency Supervisor** or **Frontline Escalation Supervisor** by exact group name. [Zendesk OAuth grants](https://developer.zendesk.com/api-reference/ticketing/oauth/grant_type_tokens/) · [Zendesk group lookup](https://developer.zendesk.com/api-reference/ticketing/groups/groups/#autocomplete-groups)
+
+Store the tenant prefix, client identifier and one-time client secret directly in Secret Manager as `ZENDESK_SUBDOMAIN`, `ZENDESK_OAUTH_CLIENT_ID` and `ZENDESK_OAUTH_CLIENT_SECRET`. With enabled versions of all three, `infra/deploy.sh apply` binds them to Cloud Run and removes the legacy authentication bindings. The connector sends a JSON `client_credentials` request to the tenant's `/oauth/tokens` endpoint with a space-delimited `scope` string. It requests a separate token for group lookup and keeps the bearer tokens in memory.
+
+To link a real Nest thermostat, supply `SDM_PROJECT_ID`, `SDM_CLIENT_ID`, `SDM_CLIENT_SECRET`, `SDM_REFRESH_TOKEN` and an `SDM_DEVICE_MAP` JSON object mapping Google subject ID → appliance → SDM device ID. Redeploy to bind the completed group. Google SDM supplies the traits it exposes for the linked device. Collector restarts use the paired node command channel.
+
+### Telephone deployment
+
+In the `us` multi-region, **Vylkor Desk Telephony Agent → Deploy → Vylkor Desk Phone** identifies Google deployment `04086a37-27ab-4e38-a756-be1c35c43f2a` and version **Vylkor telephone service a6a541a5ea** (`vylkor-a6a541a5ea`). The console showed Standard PSTN, DTMF keypad input and caller interruptions enabled. Set `VYLKOR_US_HOTLINE=+12182709087` when binding the issued number on Cloud Run. The portal reads it from `/api/phone`. [Google Telephony Platform guide](https://docs.cloud.google.com/gemini-enterprise-cx/cx-agent-studio/deploy/google-telephony-platform)
 
 The customer portal features a kitchen photograph by Max Vakhtbovych. [Photograph](https://www.pexels.com/photo/interior-of-modern-minimalist-kitchen-with-glossy-cabinets-7061668/) · [Pexels license](https://www.pexels.com/license/)

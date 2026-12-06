@@ -1,11 +1,13 @@
 """Capability-scoped supervisor views and resumable Firestore streams."""
 import asyncio
 import json
+import os
+import re
 import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import suppress
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
@@ -75,6 +77,22 @@ def supervisor_router(desk: Desk) -> APIRouter:
     async def inbox(request: Request) -> Doc:
         await require_supervisor(request)
         return {"items": [inbox_item(row) for row in await desk.inbox() if visible_case(row)]}
+
+    @router.get("/zendesk-tickets")
+    async def booking_tickets(request: Request, after: str = Query("", pattern=r"^(?:VKT-[0-9A-F]{14})?$")) -> Doc:
+        await require_supervisor(request)
+        tenant = os.getenv("ZENDESK_SUBDOMAIN", "").strip()
+        if not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", tenant):
+            return {"tickets": [], "nextCursor": None}
+        size = 25
+        rows = await desk.store.linked_booking_tickets(tenant, after, size + 1)
+        tickets = []
+        for _, row in rows[:size]:
+            number = str(row.get("zendeskTicketId", ""))
+            if row.get("customerUid") and row.get("zendeskExternalId") and re.fullmatch(r"[1-9][0-9]{0,18}", number):
+                tickets.append({"externalId": "ZD-" + number,
+                                "proofUrl": f"https://{tenant}.zendesk.com/agent/tickets/{number}"})
+        return {"tickets": tickets, "nextCursor": rows[size - 1][0] if len(rows) > size else None}
 
     @router.get("/inbox/events")
     async def events(request: Request) -> StreamingResponse:

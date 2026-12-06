@@ -1,4 +1,5 @@
 """Customer-bound Zendesk Support v2 contracts with instrumented HTTP and actual Desk entry points."""
+import asyncio
 from collections import Counter
 from copy import deepcopy
 import json
@@ -11,7 +12,8 @@ from backend.service import Desk
 from backend.storage import MemoryStore
 from vylkor_mcp import ToolError, ToolHub
 from vylkor_mcp.mail import booking_message
-from vylkor_mcp.zendesk import Zendesk
+from vylkor_mcp import zendesk
+from vylkor_mcp.zendesk import GROUP_SCOPE, TICKET_SCOPE, TOKEN_SECONDS, Zendesk
 
 PROFILE = {"uid": "zd-owner", "name": "Test Customer", "phone": "+12025550175", "email": "caller@example.invalid",
            "address": {"line1": "7 Test Road", "city": "Chennai", "state": "TN", "pincode": "600001"},
@@ -28,7 +30,7 @@ class Store(MemoryStore):
 def desk(monkeypatch):
     for k, v in {
         "VYLKOR_CONNECTORS": "live", "ZENDESK_SUBDOMAIN": "scoped-vylkor",
-        "ZENDESK_EMAIL": "agent@example.invalid", "ZENDESK_API_TOKEN": "fixture",
+        "ZENDESK_OAUTH_CLIENT_ID": "fixture-client", "ZENDESK_OAUTH_CLIENT_SECRET": "fixture-secret",
         "GOOGLE_SHEET_ID": "ledger", "GOOGLE_PROOF_FOLDER_ID": "proof", "GOOGLE_SLIDES_ID": "weekly",
         "PUBLIC_BASE_URL": "https://service.example.invalid", "GOOGLE_DISPATCH_TO": "field@example.invalid",
     }.items():
@@ -42,6 +44,7 @@ class Tenant:
     def __init__(self):
         self.ticket = {}
         self.requests = Counter()
+        self.grants = Counter()
         self.requester = PROFILE["email"]
         self.group_exists = True
         self.group = GROUP
@@ -52,7 +55,21 @@ class Tenant:
         path = request.url.path.removeprefix("/api/v2/")
         self.requests[request.method, path] += 1
         assert request.url.host == "scoped-vylkor.zendesk.com"
-        assert request.headers["Authorization"].startswith("Basic ")
+        if path == "/oauth/tokens":
+            assert request.method == "POST" and "Authorization" not in request.headers
+            assert request.headers["Content-Type"] == "application/json"
+            body = json.loads(request.content)
+            scope = body["scope"]
+            assert scope in {TICKET_SCOPE, GROUP_SCOPE}
+            assert body == {"grant_type": "client_credentials", "client_id": "fixture-client",
+                            "client_secret": "fixture-secret", "scope": scope, "expires_in": 86400}
+            self.grants[scope] += 1
+            kind = "groups" if scope == GROUP_SCOPE else "tickets"
+            return httpx.Response(200, json={"access_token": f"{kind}-{self.grants[scope]}",
+                                              "token_type": "bearer", "expires_in": 86400})
+        scope = GROUP_SCOPE if path == "groups/autocomplete.json" else TICKET_SCOPE
+        kind = "groups" if scope == GROUP_SCOPE else "tickets"
+        assert request.headers["Authorization"] == f"Bearer {kind}-{self.grants[scope]}"
         if path == "users/me.json":
             result = {"user": {"id": 11, "role": "agent", "active": True}}
         elif path == "tickets/count.json":
@@ -159,6 +176,8 @@ async def test_urgent_supervisor_ticket_and_queue_require_readback(desk, tenant,
     assert route["route"] == GROUP and route["alertAccepted"]
     zd = next(d for d in route["dispatches"] if d["name"] == "zendesk")
     assert zd["success"] is group_exists and zd["externalId"] == "ZD-381"
+    assert zd["proofUrl"] == "https://scoped-vylkor.zendesk.com/agent/tickets/381"
+    assert tenant.grants == {TICKET_SCOPE: 1, GROUP_SCOPE: 1}
     assert tenant.ticket["priority"] == "urgent" and {"refund-over-5000", "billing-refund-supervisor"} <= set(tenant.ticket["tags"])
     assert (route["routingStatus"] == "verified") is group_exists
     await desk.escalate(sid)
@@ -186,3 +205,119 @@ async def test_zendesk_health_requires_agent_and_ticket_read(desk, tenant, monke
         with pytest.raises(ToolError):
             Zendesk(client)
     assert tenant.requests["GET", "users/me.json"] == tenant.requests["GET", "tickets/count.json"] == 1
+
+
+async def test_concurrent_workers_share_grant_and_refresh_on_rejection(desk):
+    issued = 0
+    rejected = False
+    first_wave = asyncio.Event()
+    rejected_requests = 0
+    workers = 8
+
+    async def respond(request):
+        nonlocal issued, rejected_requests
+        if request.url.path == "/oauth/tokens":
+            assert json.loads(request.content)["scope"] == TICKET_SCOPE
+            issued += 1
+            await asyncio.sleep(0)
+            return httpx.Response(200, json={"access_token": f"fixture-{issued}", "token_type": "bearer",
+                                             "expires_in": TOKEN_SECONDS})
+        if rejected and request.headers["Authorization"] == "Bearer fixture-1":
+            rejected_requests += 1
+            if rejected_requests == workers:
+                first_wave.set()
+            await asyncio.wait_for(first_wave.wait(), 2)
+            return httpx.Response(401)
+        if request.url.path == "/api/v2/users/me.json":
+            return httpx.Response(200, json={"user": {"id": 11, "role": "agent"}})
+        return httpx.Response(200, json={"count": {"value": 1}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        await asyncio.gather(*(Zendesk(client).verify_connection() for _ in range(workers)))
+        assert issued == 1
+        rejected = True
+        await asyncio.gather(*(Zendesk(client).verify_connection() for _ in range(workers)))
+        assert issued == 2 and rejected_requests == workers
+
+
+async def test_refresh_before_expiry_and_after_credential_rotation(desk, monkeypatch):
+    current_time = [1000.0]
+    monkeypatch.setattr(zendesk, "_monotonic", lambda: current_time[0])
+    exchanges = []
+    async def respond(request):
+        if request.url.path == "/oauth/tokens":
+            exchanges.append(json.loads(request.content)["client_id"])
+            return httpx.Response(200, json={"token_type": "Bearer", "access_token": f"generated-{len(exchanges)}",
+                                             "expires_in": 120})
+        assert request.headers["Authorization"] == f"Bearer generated-{len(exchanges)}"
+        return httpx.Response(200, json={})
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        for t in (1000, 1059, 1060, 1061):
+            current_time[0] = t
+            await Zendesk(client)._request("GET", "tickets/count.json")
+        assert exchanges == ["fixture-client"] * 2
+        monkeypatch.setenv("ZENDESK_OAUTH_CLIENT_ID", "rotated-client")
+        await Zendesk(client)._request("GET", "tickets/count.json")
+        assert exchanges == ["fixture-client", "fixture-client", "rotated-client"]
+
+
+@pytest.mark.parametrize(("status", "expected"), [(401, 2), (403, 1), (500, 1)])
+async def test_write_retries_only_an_explicit_401_preserving_idempotency(desk, status, expected):
+    tokens, keys = [], []
+    async def respond(request):
+        if request.url.path == "/oauth/tokens":
+            tokens.append(len(tokens) + 1)
+            return httpx.Response(200, json={"token_type": "Bearer", "access_token": f"fixture-{tokens[-1]}"})
+        keys.append(request.headers["Idempotency-Key"])
+        return httpx.Response(status, json={"error": "sensitive-provider-detail"})
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        with pytest.raises(ToolError, match=f"HTTP {status}") as err:
+            await Zendesk(client)._create("VT-REQUEST", {})
+    assert "sensitive-provider-detail" not in str(err.value)
+    assert len(tokens) == len(keys) == expected and len(set(keys)) == 1
+
+
+async def test_oauth_grant_failure_never_forwards_provider_details(desk):
+    issued = 0
+    async def fail(request):
+        nonlocal issued
+        issued += 1
+        await asyncio.sleep(0)
+        assert request.url.path == "/oauth/tokens"
+        return httpx.Response(400, json={"error_description": "sensitive-provider-detail"})
+    async with httpx.AsyncClient(transport=httpx.MockTransport(fail)) as client:
+        failures = await asyncio.gather(*(Zendesk(client).verify_connection() for _ in range(6)), return_exceptions=True)
+        assert issued == 1
+        assert all(isinstance(err, ToolError) and "OAuth returned HTTP 400" in str(err) and
+                   "sensitive-provider-detail" not in str(err) for err in failures)
+        with pytest.raises(ToolError):
+            await Zendesk(client).verify_connection()
+        assert issued == 2
+
+
+def test_legacy_api_token_configuration_does_not_enable_oauth(desk, monkeypatch):
+    monkeypatch.delenv("ZENDESK_OAUTH_CLIENT_SECRET")
+    monkeypatch.setenv("ZENDESK_API_TOKEN", "legacy-fixture")
+    monkeypatch.setenv("ZENDESK_EMAIL", "agent@example.invalid")
+    assert not zendesk.enabled()
+
+
+async def test_existing_booking_is_updated_in_exact_frontline_queue_for_sustained_anger(desk, tenant, monkeypatch):
+    sid, receipt, _ = await book(desk, monkeypatch)
+    assert receipt["zendeskTicketId"] == "381"
+    lookup = await desk.invoke(sid, "get_ticket_status", {"ticket_id": "#ZD-381"})
+    assert lookup["zendeskVerified"] and lookup["zendeskStatus"] == "open"
+    tenant.group, tenant.group_id = "Frontline Escalation Supervisor", 96
+    original_notify = Desk._notify
+    async def notify(self, channel, doc):
+        if channel == "zendesk":
+            return await original_notify(self, channel, doc)
+        return {"externalId": channel + "-verified"}
+    monkeypatch.setattr(Desk, "_notify", notify)
+    await desk.input_text(sid, "I am furious about the service.", turn_id="first")
+    call = await desk.input_text(sid, "I am still angry about the service.", turn_id="second")
+    case = call["escalation"]
+    assert case["route"] == tenant.group and case["routingStatus"] == "verified"
+    assert case["zendeskTicketId"] == "381" and tenant.ticket["group_id"] == tenant.group_id
+    assert tenant.requests["POST", "tickets.json"] == tenant.requests["PUT", "tickets/381.json"] == 1
+    assert tenant.ticket["priority"] == "urgent" and {"high-anger", "technical-specialist-visit"} <= set(tenant.ticket["tags"])

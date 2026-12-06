@@ -28,6 +28,8 @@ import {
 import type { Access, Profile, Session } from "./session";
 
 type Created = Session & { accessToken: string };
+import Hotline from "./Hotline";
+
 export type VoicePanelControls = { rejoin: (reference: string) => void };
 const states: Record<VoiceState, string> = {
   closed: "Ready to call",
@@ -61,12 +63,14 @@ export function VoicePanel({
   uid,
   profile,
   supervisor = false,
+  hotline,
   onProfile,
 }: {
   ref: Ref<VoicePanelControls>;
   uid: string;
   profile: Profile;
   supervisor?: boolean;
+  hotline: string | null;
   onProfile: () => void;
 }) {
   const [access, setAccess] = useState<Access | null>(() => restore(uid));
@@ -433,6 +437,7 @@ export function VoicePanel({
           </div>
         </section>
         <aside className="aside-cards">
+          <Hotline number={hotline} card />
           <section className="card address-card">
             <MapPin size={20} />
             <h2>Service address</h2>

@@ -1218,8 +1218,43 @@ hr {
 .phone-activity h3 small { margin-left: .45rem; font-weight: 450; }
 .phone-activity ol { padding-inline-start: 1.35rem; font-size: .85rem; line-height: 1.8; overflow-wrap: anywhere; }
 
-.hotline {display:flex; flex-wrap:wrap; align-items:center; gap:.4rem 1rem}
-.hotline button.text-link {background:transparent;border:0;cursor:pointer;font:inherit;text-decoration:underline}
+.hotline {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .5rem 1rem;
+}
+.hotline-link {
+  display: inline-flex;
+  align-items: center;
+  gap: .55rem;
+  color: var(--green);
+  text-decoration: none;
+}
+.hotline-link > span { display: grid; gap: .12rem; }
+.hotline-label { font-size: .74rem; font-weight: 650; }
+.hotline-link strong { font-size: .95rem; line-height: 1.2; }
+.hotline button.text-link { background: transparent; border: 0; padding: .3rem 0; font-size: .78rem; }
+.hotline-card { grid-column: 1 / -1; }
+.hotline-card p { margin: .5rem 0 0; color: var(--muted); font-size: .84rem; }
+.public-site .hotline-card { margin: 1rem 0; }
+.ticket-links { display: flex; flex-wrap: wrap; gap: .45rem 1rem; }
+@media (max-width: 730px) {
+  .public-header:has(.hotline), .portal-header:has(.hotline) {
+    display: grid;
+    grid-template-columns: 1fr auto;
+    height: auto;
+    padding-block: .7rem;
+    row-gap: .6rem;
+  }
+  .public-header > .hotline, .portal-header > .hotline {
+    grid-column: 1 / -1;
+    grid-row: 2;
+    border-top: 1px solid var(--border);
+    padding-top: .6rem;
+    justify-content: space-between;
+  }
+}
 .call-verification {max-width:min(26rem,90vw);padding:1.5rem;border:1px solid #94a3b8;border-radius:12px;color:#192e3f}
 .call-verification::backdrop {background:rgb(15 30 42 / 45%)}
 .phone-code {display:block;font-size:2rem;letter-spacing:.12em}

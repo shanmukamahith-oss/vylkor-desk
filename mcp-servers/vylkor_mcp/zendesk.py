@@ -1,6 +1,11 @@
 """Zendesk Support v2. Tickets are linked to an owned Vylkor record before status is disclosed."""
+import asyncio
 import os
 import re
+import weakref
+from dataclasses import dataclass, field
+from hashlib import sha256
+from time import monotonic as _monotonic
 from typing import Any
 
 import httpx
@@ -10,7 +15,26 @@ from .http import required_id
 from .mail import maps_link, service_address
 from .schema import JSON
 
-SECRET_NAMES = ("ZENDESK_SUBDOMAIN", "ZENDESK_EMAIL", "ZENDESK_API_TOKEN")
+SECRET_NAMES = ("ZENDESK_SUBDOMAIN", "ZENDESK_OAUTH_CLIENT_ID", "ZENDESK_OAUTH_CLIENT_SECRET")
+TICKET_SCOPE = "tickets:read tickets:write users:read users:write"
+GROUP_SCOPE = "groups:read"
+TOKEN_SECONDS = 86_400
+
+
+@dataclass(repr=False)
+class _Grant:
+    credential_key: bytes
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    token: str = ""
+    refresh_at: float = 0.0
+    failed_attempts: int = 0
+    last_error: str = ""
+
+
+# Clients are short-lived per tool. Each worker's loop shares tickets and groups
+# grants across requests. A different tenant or rotated client cannot reuse either.
+_grants: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, _Grant]] = weakref.WeakKeyDictionary()
+
 TRIGGER_TAG = {"HIGH_VALUE_REFUND": "refund-over-5000", "SAFETY_HAZARD": "safety-hazard",
                "CUSTOMER_ANGER": "high-anger", "MANUAL_REQUEST": "human-request"}
 GROUP_TAG = {"HIGH_VALUE_REFUND": "billing-refund-supervisor", "SAFETY_HAZARD": "safety-field-emergency-supervisor",
@@ -36,28 +60,94 @@ def owned_profile(context: JSON) -> JSON:
 
 class Zendesk:
     def __init__(self, client: httpx.AsyncClient):
-        tenant, email, token = (os.getenv(key, "").strip() for key in SECRET_NAMES)
-        if not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", tenant) or not email or not token:
-            raise ToolError("Configure the Zendesk tenant, agent email and API token in Secret Manager.")
+        tenant, client_id, client_secret = (os.getenv(key, "").strip() for key in SECRET_NAMES)
+        if not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", tenant) or not client_id or not client_secret:
+            raise ToolError("Configure the Zendesk tenant and confidential OAuth client in Secret Manager.")
         self.client = client
         self.tenant = tenant
         self.origin = f"https://{tenant}.zendesk.com"
-        self.auth = httpx.BasicAuth(email + "/token", token)
+        self.client_id = client_id
+        self._client_secret = client_secret
+        self._credential_key = sha256("\0".join((tenant, client_id, client_secret)).encode()).digest()
+
+    def _grant(self, scope: str) -> _Grant:
+        grants = _grants.setdefault(asyncio.get_running_loop(), {})
+        grant = grants.get(scope)
+        if grant is None or grant.credential_key != self._credential_key:
+            grant = grants[scope] = _Grant(self._credential_key)
+        return grant
+
+    async def _exchange(self, scope: str) -> tuple[str, int]:
+        try:
+            response = await self.client.post(self.origin + "/oauth/tokens", json={
+                "grant_type": "client_credentials", "client_id": self.client_id,
+                "client_secret": self._client_secret, "scope": scope, "expires_in": TOKEN_SECONDS,
+            }, follow_redirects=False)
+        except httpx.RequestError:
+            raise ToolError("Zendesk OAuth could not be reached.") from None
+        if not response.is_success:
+            raise ToolError(f"Zendesk OAuth returned HTTP {response.status_code}. Check the client and allowed scopes.")
+        try:
+            data = response.json()
+        except ValueError:
+            raise ToolError("Zendesk OAuth returned an unreadable grant.") from None
+        if not isinstance(data, dict):
+            raise ToolError("Zendesk OAuth returned an invalid grant.")
+        token = data.get("access_token")
+        if (not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9._~+/=-]+", token) or
+                str(data.get("token_type", "")).lower() != "bearer"):
+            raise ToolError("Zendesk OAuth did not return a usable bearer grant.")
+        ttl = data.get("expires_in")
+        # Zendesk may omit expiry on older clients. Bound local reuse in that case.
+        ttl = 300 if ttl is None else ttl
+        if type(ttl) is not int or ttl <= 0:
+            raise ToolError("Zendesk OAuth returned an invalid token lifetime.")
+        lifetime = min(ttl, TOKEN_SECONDS)
+        return token, lifetime
+
+    async def _bearer(self, scope: str, grant: _Grant) -> str:
+        previous_failures = grant.failed_attempts
+        async with grant.lock:
+            if grant.token and _monotonic() < grant.refresh_at:
+                return grant.token
+            if previous_failures != grant.failed_attempts:
+                # Waiters share the current attempt's failure. A later request may retry.
+                raise ToolError(grant.last_error)
+            requested_at = _monotonic()
+            try:
+                token, lifetime = await self._exchange(scope)
+            except ToolError as exc:
+                grant.failed_attempts += 1
+                grant.last_error = str(exc)
+                raise
+            grant.token = token
+            grant.refresh_at = requested_at + lifetime - min(60, lifetime / 2)
+            return token
 
     async def _request(self, method: str, path: str, *, body: JSON | None = None,
-                       params: dict[str, str] | None = None, key: str | None = None) -> JSON:
-        try:
-            r = await self.client.request(method, self.origin + "/api/v2/" + path, auth=self.auth, json=body,
-                                          params=params, headers={"Idempotency-Key": key} if key else {},
-                                          follow_redirects=False)
-        except httpx.RequestError as exc:
-            raise ToolError("Zendesk connection interrupted. Reconcile any submitted ticket before retrying.") from exc
+                       params: dict[str, str] | None = None, key: str | None = None, scope: str = TICKET_SCOPE) -> JSON:
+        grant = self._grant(scope)
+        for _ in range(2):
+            token = await self._bearer(scope, grant)
+            headers = {"Authorization": "Bearer " + token}
+            if key:
+                headers["Idempotency-Key"] = key
+            try:
+                r = await self.client.request(method, self.origin + "/api/v2/" + path, json=body, params=params,
+                                              headers=headers, follow_redirects=False)
+            except httpx.RequestError:
+                raise ToolError("Zendesk connection interrupted. Reconcile any submitted ticket before retrying.") from None
+            if r.status_code != 401:
+                break
+            # A late rejection for the old token cannot invalidate a newer grant.
+            if grant.token == token:
+                grant.token = ""
         if not r.is_success:
             raise ToolError(f"Zendesk returned HTTP {r.status_code}. Check the provider record before retrying.")
         try:
             data = r.json()
-        except ValueError as exc:
-            raise ToolError("Zendesk returned an unreadable receipt.") from exc
+        except ValueError:
+            raise ToolError("Zendesk returned an unreadable receipt.") from None
         if not isinstance(data, dict):
             raise ToolError("Zendesk returned an invalid receipt.")
         return data
@@ -132,7 +222,7 @@ class Zendesk:
     async def escalate(self, case: JSON, context: JSON) -> JSON:
         ref, reason, route = case["reference"], case["reason"], case["route"]
         try:
-            groups = (await self._request("GET", "groups/autocomplete.json", params={"name": route})).get("groups", [])
+            groups = (await self._request("GET", "groups/autocomplete.json", params={"name": route}, scope=GROUP_SCOPE)).get("groups", [])
         except ToolError:
             # Keep the urgent ticket and report that the group assignment requires attention.
             groups = []

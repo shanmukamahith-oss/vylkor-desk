@@ -1,15 +1,15 @@
 {
-  "observedAtUtc": "2026-12-06T11:40:21.306458+00:00",
+  "observedAtUtc": "2026-12-06T12:28:18.805744+00:00",
   "project": "project-c8f3baec-98c4-44c8-90d",
   "region": "us-central1",
   "cloudRun": {
-    "readyRevision": "vylkor-desk-00014-rht",
+    "readyRevision": "vylkor-desk-00015-zwh",
     "revisions": [
-      "vylkor-desk-00014-rht"
+      "vylkor-desk-00015-zwh"
     ],
     "traffic": [
       {
-        "revision": "vylkor-desk-00014-rht",
+        "revision": "vylkor-desk-00015-zwh",
         "percent": 100
       }
     ],
@@ -30,7 +30,10 @@
       "GOOGLE_IDENTITY_CLIENT_ID": "vylkor-identity-client-id",
       "VYLKOR_SESSION_SIGNING_KEY": "vylkor-session-signing-key",
       "GOOGLE_DISPATCH_TO": "vylkor-supervisor-email",
-      "VYLKOR_MCP_TOKEN": "vylkor-cx-mcp-token"
+      "VYLKOR_MCP_TOKEN": "vylkor-cx-mcp-token",
+      "ZENDESK_SUBDOMAIN": "ZENDESK_SUBDOMAIN",
+      "ZENDESK_OAUTH_CLIENT_ID": "ZENDESK_OAUTH_CLIENT_ID",
+      "ZENDESK_OAUTH_CLIENT_SECRET": "ZENDESK_OAUTH_CLIENT_SECRET"
     },
     "secretVersions": {
       "GOOGLE_SUPERVISOR_EMAIL": "1",
@@ -40,7 +43,10 @@
       "GOOGLE_IDENTITY_CLIENT_ID": "1",
       "VYLKOR_SESSION_SIGNING_KEY": "1",
       "GOOGLE_DISPATCH_TO": "1",
-      "VYLKOR_MCP_TOKEN": "1"
+      "VYLKOR_MCP_TOKEN": "1",
+      "ZENDESK_SUBDOMAIN": "1",
+      "ZENDESK_OAUTH_CLIENT_ID": "1",
+      "ZENDESK_OAUTH_CLIENT_SECRET": "1"
     }
   },
   "firestore": {
@@ -61,7 +67,7 @@
     "firestore.googleapis.com/Database": 1
   },
   "artifactDigests": [
-    "sha256:ddce981c29c7fcb6bb62d1b78e99029df5e8afcb6f29635b948c9826ff198324"
+    "sha256:ef962a0cc98ee9610c772a453060665dc383264da13664d6b3bbeebb94150c93"
   ],
   "projectBuckets": 0,
   "regionalProvisionedCapacity": {
@@ -92,5 +98,100 @@
     "dialogflow": true,
     "smartdevicemanagement": false
   },
-  "scope": "Regional Cloud Run, Vertex, BigQuery capacity and Vylkor images. Project-wide Cloud Asset Inventory search, API enablement and buckets. Asset search is eventually consistent."
+  "scope": "Regional Cloud Run, Vertex, BigQuery capacity and Vylkor images. Project-wide Cloud Asset Inventory search, API enablement and buckets. Asset search is eventually consistent.",
+  "releaseVerification": {
+    "routeReadyAtUtc": "2026-12-06T12:22:17.495045+00:00",
+    "priorRevisionRetired": "vylkor-desk-00014-rht",
+    "imageFilesMatched": 41,
+    "publicPortalFilesMatched": 4,
+    "phoneAndConnectorCheckedAtUtc": "2026-12-06T12:28:10.502734+00:00",
+    "httpConnectorReadbacks": {
+      "calendar": "verified",
+      "sheets": "verified",
+      "gmail": "verified",
+      "drive": "verified",
+      "docs": "verified",
+      "slides": "verified",
+      "firestore": "verified",
+      "ticketing": "verified",
+      "zendesk": "verified",
+      "telemetry": "verified"
+    },
+    "dailyCallStartLimit": 24,
+    "priorRevisionRetiredAtUtc": "2026-12-06T12:27:59.600298+00:00",
+    "secondsDrainedBeforeCleanup": 309,
+    "http5xxSeenDuringDrain": 0
+  },
+  "googleTelephony": {
+    "standardPstnInventoryCount": 1,
+    "publicNumber": "+12182709087",
+    "lifecycleState": "ACTIVE",
+    "deploymentId": "04086a37-27ab-4e38-a756-be1c35c43f2a",
+    "version": "vylkor-a6a541a5ea",
+    "dtmfEnabled": true,
+    "callerInterruptionsEnabled": true
+  },
+  "costInventory": {
+    "observedAtUtc": "2026-12-06T12:28:10.408953+00:00",
+    "activeSecretVersionLocations": 12,
+    "secretVersionStates": {
+      "ENABLED": 11,
+      "DISABLED": 1
+    },
+    "artifactRepositoryReportedBytes": 559217214,
+    "activeStorageBuckets": 0,
+    "softDeletedBucketCount": 1,
+    "softDeletedBucketHardDeleteTimesUtc": [
+      "2026-12-12T13:10:45.436Z"
+    ],
+    "firestoreBackupSchedules": 0,
+    "firestoreRegionalBackups": 0,
+    "pointInTimeRecovery": "POINT_IN_TIME_RECOVERY_DISABLED",
+    "buildWorkerPoolsUsCentral1": 0,
+    "bigQueryDatasets": 0,
+    "pubSubSubscriptions": 0,
+    "bigQueryCapacityUSMultiRegion": {
+      "reservations": 0,
+      "capacityCommitments": 0
+    },
+    "vertexAdditionalResources": {
+      "us-central1/reasoningEngines": 0,
+      "us-central1/schedules": 0,
+      "us-central1/deploymentResourcePools": 0,
+      "us-central1/cachedContents": 0,
+      "us-central1/persistentResources": 0,
+      "us-central1/featureOnlineStores": 0,
+      "us-central1/notebookRuntimes": 0,
+      "global/cachedContents": 0
+    },
+    "cloudLoggingBuckets": [
+      {
+        "bucket": "_Default",
+        "retentionDays": 30,
+        "analytics": false
+      },
+      {
+        "bucket": "_Required",
+        "retentionDays": 400,
+        "analytics": false
+      }
+    ],
+    "pricing": {
+      "currency": "USD",
+      "cesVoiceSessionFirst300Seconds": 0.5,
+      "cesVoiceOveragePerSecond": 0.0025,
+      "numberRental": "Google lists three Customer Engagement Suite SKUs covering chat and voice sessions and voice overage. Separate rental of this standalone number has not been established from project billing records.",
+      "secretFreeVersionLocationsPerBillingAccountMonth": 6,
+      "secretAdditionalVersionLocationMonth": 0.06,
+      "artifactStorageFreeGiBMonthPerBillingAccount": 0.5,
+      "scope": "Cloud Run scales to zero with request-based billing. Secret versions and retained storage are metered independently. Artifact Registry repository usage can lag image deletion.",
+      "sourceUrls": [
+        "https://cloud.google.com/run/pricing",
+        "https://cloud.google.com/products/gemini-enterprise-for-customer-experience/cx-agent-studio/pricing",
+        "https://cloud.google.com/artifact-registry/pricing",
+        "https://cloud.google.com/secret-manager/pricing",
+        "https://cloud.google.com/firestore/pricing"
+      ]
+    }
+  }
 }

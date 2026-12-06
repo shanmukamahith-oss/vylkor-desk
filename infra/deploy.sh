@@ -165,7 +165,7 @@ bind_secret GOOGLE_WORKSPACE_CLIENT_ID workspace-client-id
 bind_secret GOOGLE_WORKSPACE_CLIENT_SECRET workspace-client-secret
 bind_secret GOOGLE_WORKSPACE_REFRESH_TOKEN workspace-refresh-token
 bind_secret VYLKOR_MCP_TOKEN cx-mcp-token
-remove_bindings="VYLKOR_OPERATOR_SECRET,GOOGLE_RECEIPT_TO"
+remove_bindings="VYLKOR_OPERATOR_SECRET,GOOGLE_RECEIPT_TO,ZENDESK_EMAIL,ZENDESK_API_TOKEN"
 secret_names="$(cloud secrets list --format='value(name.basename())')"
 optional_group() {
   local group_bindings="" key version enabled=true
@@ -184,7 +184,7 @@ optional_group() {
     for key in "$@"; do remove_bindings="$remove_bindings,$key"; done
   fi
 }
-optional_group ZENDESK_SUBDOMAIN ZENDESK_EMAIL ZENDESK_API_TOKEN
+optional_group ZENDESK_SUBDOMAIN ZENDESK_OAUTH_CLIENT_ID ZENDESK_OAUTH_CLIENT_SECRET
 optional_group SDM_PROJECT_ID SDM_CLIENT_ID SDM_CLIENT_SECRET SDM_REFRESH_TOKEN SDM_DEVICE_MAP
 cloud run deploy "$service" --image="$image" --region="$region" --service-account="$runtime" \
   --allow-unauthenticated --min=0 --max=2 --min-instances=0 --max-instances=2 --cpu=1 --memory=512Mi \

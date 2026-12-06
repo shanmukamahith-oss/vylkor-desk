@@ -16,11 +16,58 @@ import {
   readEvents,
   request,
 } from "./session";
-import type { HandoffItem, SupervisorDetail } from "./session";
-import { ReceiptProof } from "./Proof";
+import type { HandoffItem, Receipt, SupervisorDetail } from "./session";
+import { ProofLink, ReceiptProof, zendeskTicketLink } from "./Proof";
 import { PhoneActivity } from "./PhoneActivity";
 
 type Connector = { id: string; label: string; status: string; detail: string };
+
+type TicketPage = { tickets: Receipt[]; nextCursor: string | null };
+
+function ZendeskTickets({ cases }: { cases: HandoffItem[] }) {
+  const [tickets, setTickets] = useState<Receipt[]>([]);
+  const [cursor, setCursor] = useState("");
+  const [next, setNext] = useState<string | null>(null);
+  const [error, setError] = useState("");
+  const [retry, setRetry] = useState(0);
+
+  useEffect(() => {
+    const ctl = new AbortController();
+    const query = new URLSearchParams(cursor ? { after: cursor } : undefined);
+    void request<TicketPage>("/api/supervisor/zendesk-tickets?" + query, { signal: ctl.signal })
+      .then((page) => {
+        if (ctl.signal.aborted) return;
+        setTickets((previous) => cursor ? [...previous, ...page.tickets] : page.tickets);
+        setNext(page.nextCursor);
+        setError("");
+      })
+      .catch((err) => {
+        if (ctl.signal.aborted) return;
+        if (err instanceof ApiError && [401, 403].includes(err.status)) setTickets([]);
+        setError(errorMessage(err));
+      });
+    return () => ctl.abort();
+  }, [cursor, retry]);
+
+  const links = new Map<string, string>();
+  for (const receipt of [...cases.flatMap((item) => item.dispatches ?? []), ...tickets]) {
+    const link = zendeskTicketLink(receipt);
+    if (link) links.set(link.href, link.label);
+  }
+  return (
+    <>
+      {links.size > 0 && <section aria-label="Linked Zendesk tickets">
+        <h3>Linked Zendesk tickets</h3>
+        <div className="ticket-links">{Array.from(links, ([url, label]) => (
+          <ProofLink key={url} url={url} label={label} />
+        ))}</div>
+      </section>}
+      {error && <p className="error-text" role="alert">{error} <button className="text-btn"
+        onClick={() => { setError(""); setRetry(value => value + 1); }}>Retry ticket links</button></p>}
+      {next && <button className="text-btn" onClick={() => { setCursor(next); setNext(null); }}>Show more tickets</button>}
+    </>
+  );
+}
 
 const detailPath = (ref: string) =>
   "/api/supervisor/escalations/" + encodeURIComponent(ref);
@@ -80,6 +127,7 @@ export default function Supervisor({ initialRef }: { initialRef: string }) {
       window.clearTimeout(timer);
     };
   }, [cycle, visible]);
+  const [connectorsOpen, setConnectorsOpen] = useState(false);
   const [connectors, setConnectors] = useState<Connector[]>([]);
   const [connectorError, setConnectorError] = useState(false);
   useEffect(() => {
@@ -210,10 +258,11 @@ export default function Supervisor({ initialRef }: { initialRef: string }) {
           {error}
         </p>
       )}
-      <details className="card connector-details">
+      <details className="card connector-details" onToggle={(event) => setConnectorsOpen(event.currentTarget.open)}>
         <summary>Service connectors {zendeskLive && <span className="status-pill">ZENDESK LIVE</span>}</summary>
         {connectorError && <p className="muted">Connector status unavailable.</p>}
         {connectors.map(c => <p key={c.id}><strong>{c.label}</strong> · {c.status}<br/><small>{c.detail}</small></p>)}
+        {connectorsOpen && visible && <ZendeskTickets cases={rows} />}
       </details>
       <PhoneActivity visible={visible} />
       {incoming && (

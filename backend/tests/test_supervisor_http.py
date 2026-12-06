@@ -29,3 +29,32 @@ def test_supervisor_role_and_case_takeover(monkeypatch,operator):
         assert client.post(base+"/takeover").json()["item"]["status"]=="taken"
         assert client.post(base+"/message",json={"text":"I have your handoff."}).json()["session"]["transcript"][-1]["speaker"]=="supervisor"
         assert client.post(base+"/resolve").json()["item"]["status"]=="resolved"
+
+
+def test_booking_ticket_links_are_supervisor_only_tenant_scoped_and_pageable(monkeypatch):
+    store = MemoryStore()
+    linked = {"zendeskTenant": "desk-fixture", "zendeskExternalId": "provider-receipt",
+              "customerUid": "private-customer"}
+    for index in range(1, 27):
+        store.resources["tickets", f"VKT-{index:014X}"] = {**linked, "zendeskTicketId": str(index)}
+    store.resources["tickets", "VKT-0000000000001B"] = {**linked, "zendeskTicketId": "99", "zendeskTenant": "other"}
+    store.resources["tickets", "VKT-0000000000001C"] = {**linked, "zendeskTicketId": "not-a-number"}
+
+    async def customer(*args):
+        return {"uid": "fixture"}
+
+    monkeypatch.setenv("ZENDESK_SUBDOMAIN", "desk-fixture")
+    monkeypatch.setattr("backend.supervisor.identity_from_connection", customer)
+    monkeypatch.setattr("backend.supervisor.is_supervisor", lambda _: False)
+    app = FastAPI()
+    app.include_router(supervisor_router(Desk(store)))
+    path = "/api/supervisor/zendesk-tickets"
+    with TestClient(app) as client:
+        assert client.get(path).status_code == 403
+        monkeypatch.setattr("backend.supervisor.is_supervisor", lambda _: True)
+        first = client.get(path).json()
+        assert len(first["tickets"]) == 25
+        second = client.get(path, params={"after": first["nextCursor"]}).json()
+        assert second == {"tickets": [{"externalId": "ZD-26", "proofUrl":
+                                       "https://desk-fixture.zendesk.com/agent/tickets/26"}], "nextCursor": None}
+        assert client.get(path, params={"after": "../other"}).status_code == 422

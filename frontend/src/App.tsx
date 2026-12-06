@@ -39,10 +39,12 @@ function selectedPage(): Page {
 }
 function Portal({
   account,
+  hotline,
   refresh,
   onSignedOut,
 }: {
   account: Account;
+  hotline: string | null;
   refresh: () => Promise<void>;
   onSignedOut: () => Promise<void>;
 }) {
@@ -110,8 +112,8 @@ function Portal({
     <div className="portal">
       <header className="portal-header">
         <Brand />
+        <Hotline number={hotline} canVerify={complete} />
         <div className="portal-head-actions">
-          <Hotline canVerify={complete} />
           <span className="user-name">{user.name || user.email}</span>
           <button
             className="icon-btn"
@@ -180,6 +182,7 @@ function Portal({
                 ref={callPanel}
                 uid={user.uid}
                 supervisor={supervisor}
+                hotline={hotline}
                 profile={account.profile}
                 onProfile={() => go("profile")}
               />
@@ -225,6 +228,16 @@ export default function App() {
   const [account, setAccount] = useState<Account | null>(null),
     [error, setError] = useState(""),
     [retry, setRetry] = useState(0);
+  const [hotline, setHotline] = useState<string | null>(null);
+  useEffect(() => {
+    const ctl = new AbortController();
+    void request<{ hotline: string | null }>("/api/phone", { signal: ctl.signal })
+      .then(({ hotline: value }) => {
+        if (!ctl.signal.aborted && typeof value === "string" && /^\+1[2-9][0-9]{9}$/.test(value)) setHotline(value);
+      })
+      .catch(() => {});
+    return () => ctl.abort();
+  }, []);
   const refresh = useCallback(async () => {
     const next = await readAccount();
     setAccount(next);
@@ -261,6 +274,7 @@ export default function App() {
         <Portal
           key={account.user.uid}
           account={account}
+          hotline={hotline}
           refresh={refresh}
           onSignedOut={async () => {
             location.hash = "";
@@ -268,7 +282,7 @@ export default function App() {
           }}
         />
       ) : account ? (
-        <Welcome account={account} onSignedIn={refresh} />
+        <Welcome account={account} hotline={hotline} onSignedIn={refresh} />
       ) : (
         <div className="public-site">
           <header className="public-header">

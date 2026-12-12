@@ -166,9 +166,11 @@ async function main() {
   const heading=(p,text)=>p.getByRole('heading',{name:text,exact:true})
   const button=(p,text)=>p.getByRole('button',{name:text,exact:true})
   async function nav(p,text) {
-    if(!await p.getByRole('navigation',{name:'Account navigation'}).isVisible())
-      await button(p,'Open account navigation').click()
-    await p.getByRole('navigation',{name:'Account navigation'}).getByRole('button',{name:text,exact:true}).click()
+    const sidebar=p.getByRole('navigation',{name:'Account navigation'})
+    const toggle=button(p,'Open account navigation')
+    await sidebar.or(toggle).filter({visible:true}).first().waitFor()
+    if (!await sidebar.isVisible()) await toggle.click()
+    await sidebar.getByRole('button',{name:text,exact:true}).click()
   }
   async function eventually(predicate,label) {
     for(let i=0;i<100;i++){if(predicate()) return;await new Promise(r=>setTimeout(r,40))}

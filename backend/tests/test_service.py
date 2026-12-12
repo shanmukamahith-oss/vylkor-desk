@@ -31,7 +31,7 @@ async def test_continuous_policy_and_takeover():
     assert (await desk.takeover(sid))["status"] == "supervisor"
     with pytest.raises(DeskError):
         await desk.invoke(sid, "soft_reset_appliance", {"appliance": "AC"})
-    assert len((await desk.get(sid))["transcript"]) == 3
+    assert [line["speaker"] for line in (await desk.get(sid))["transcript"]] == ["caller", "caller"]
 
 
 async def test_direct_tool_cannot_bypass_policy():

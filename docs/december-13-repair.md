@@ -1,0 +1,17 @@
+# December 13 incident repair
+
+## Recorded incidents
+
+The audit covered December 12, 2026, 23:30–23:59 IST (18:00–18:29 UTC). It used the production Firestore records, Mumbai Cloud Run request and application logs, Google Telephony Platform call metadata, and the regional Dialogflow conversation messages.
+
+| Incident | Observed behavior and cause |
+| --- | --- |
+| Refrigerator callback | The user answered an earlier callback at 23:45. That original appointment already had its own Calendar/Gmail receipts. During the call, the user requested another callback in two minutes, affirmed, gave 11:52, and asked to proceed. The transcript contains five identical holding lines, four scheduling questions and one generic failure. None of the proposed follow-up times created a new callback. |
+| Misleading tool results | The first scheduling invocation logged an error without an exception class. The following four logged success and lacked provider proof. The old flow treated a proposal hash as an external ID. It required a narrow affirmative and the previous agent text to match a programmed question. Its own holding message could invalidate that check. The live model also saw connection time as its time reference. |
+| Browser transport and latency | The refrigerator test used one WebSocket with HTTP 101 for 301.00 s. There was no reconnect during the repetition. A separate measured Hindi turn took 1.380 s to the first provider PCM and 4.402 s from the last voiced microphone frame to rendered output. The old relay held PCM pending whole-turn transcript checks. The browser could also mute playback on local RMS alone, and the old activity detector used high sensitivities. |
+| Startup | The earlier rollout's full HTTP readiness probe took 4.781 s. The application became ready at 4.490 s. Import profiling found Google Auth's requests transport and crypto stack still loaded on application startup. The recorded rollout intervals include platform startup and probe timing. |
+| Real hotline transfer | A real incoming call connected at 23:38:25 and ended at 23:43:18 IST. Its 24-message regional record captured requests to loop in a supervisor, add one to a conference and call a live specialist. At 23:41:52 the caller requested the live technical specialist. The agent announced a handoff. The queue case existed, but there was no prepared destination, native transfer receipt or outbound call disposition. The narrow phrase matcher missed these requests. This call provides no evidence of an Indian carrier rejecting an attempted leg. |
+| Staff controls | All five recorded staff conference WebSocket attempts returned HTTP 403. The old staff reply path wrote to a session transcript and field progress wrote to a booking. Neither furnished the requested per-update customer email and ticket history. |
+| MCP connections | Nineteen optional standalone GET streams to the stateless MCP server consumed the full 300-second request timeout. Nineteen Cloud Run truncation warnings correlated to those streams. The telephone tool exchanges used POST. |
+
+Google's standard phone channel is inbound. Its native transfer ends the active virtual-agent session. The provider call record can establish receipt of a transfer instruction where one exists. A physical destination ringing or answering requires separate downstream evidence. [Google Telephony Platform](https://docs.cloud.google.com/gemini-enterprise-cx/cx-agent-studio/deploy/google-telephony-platform)

@@ -75,17 +75,17 @@ def test_record_each_distinct_turn_even_when_spoken_words_match(monkeypatch):
     assert run(monkeypatch, c, [Part(function_response=response)]) is None
 
 
-def test_silent_poll_delivers_real_supervisor_text_once_and_never_closes_line(monkeypatch):
+def test_silent_wait_never_polls_or_speaks_private_staff_message_and_keeps_line_open(monkeypatch):
     c = Context(Part(text="I need help"))
     run(monkeypatch, c)
     response = SimpleNamespace(name="record_call_turn", response={"structuredContent": {"status": "standby", "queue": "Billing", "confirmation": "Accepted by Billing."}})
-    assert run(monkeypatch, c, [Part(function_response=response)]) == [("text", "Accepted by Billing.")]
+    assert run(monkeypatch, c, [Part(function_response=response)]) is None
     c.event_id = "2"
     c.part = Part(text="<event>no user activity detected</event>")
-    assert run(monkeypatch, c) == [("get_phone_handoff", {})]
+    assert run(monkeypatch, c) == []
     response = SimpleNamespace(name="get_phone_handoff", response={"content": [{"text":
         '{"status":"supervisor","queue":"Billing","confirmation":"Accepted by Billing.","supervisorMessage":"I have your invoice.","supervisorMessageId":"m1"}'}]})
-    assert run(monkeypatch, c, [Part(function_response=response)]) == [("text", "I have your invoice.")]
+    assert run(monkeypatch, c, [Part(function_response=response)]) == []
     assert run(monkeypatch, c, [Part(function_response=response)]) == []
     c.event_id = "3"
     c.part = Part(text="Thanks, but where do I see my ticket?")
@@ -106,7 +106,7 @@ def test_session_start_and_unrelated_tools_never_create_fictitious_caller_lines(
     assert run(monkeypatch, c, [Part(function_response=r)]) is None
 
 
-def test_published_callback_executes_google_display_name_and_requires_confirmation(monkeypatch):
+def test_published_callback_records_before_execution_and_uses_model_for_receipts(monkeypatch):
     from pathlib import Path
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "infra"))
     from cx_agent import TOOL_NAMES, runtime_behavior
@@ -118,28 +118,31 @@ def test_published_callback_executes_google_display_name_and_requires_confirmati
     ctx = Context(Part(text="Please review my test refund of 7200 rupees."))
     query = SimpleNamespace(config=None, contents=[SimpleNamespace(parts=[ctx.part])])
     before = sandbox["before_model_callback"]
-    assert [p[0] for p in before(ctx, query)] == ["text", "Vylkor_Desk_tools_record_call_turn"]
+    assert [p[0] for p in before(ctx, query)] == ["Vylkor_Desk_tools_record_call_turn"]
     assert before(ctx, query) is None
     failure = SimpleNamespace(name="Vylkor_Desk_tools_record_call_turn", response={"error": "timeout"})
     query.contents[-1].parts = [Part(function_response=failure)]
-    assert "save that last update" in before(ctx, query)[0][1]
+    hidden = []
+    query.config = SimpleNamespace(system_instruction=SimpleNamespace(parts=[]), hide_tool=hidden.append)
+    assert before(ctx, query) is None
+    assert "Vylkor_Desk_tools_schedule_callback" in hidden and "unavailable" in query.config.system_instruction.parts[-1][1]
     success = SimpleNamespace(name="Vylkor_Desk_tools_record_call_turn", response={
         "text_output": [{"status": "escalated", "queue": "Billing", "confirmation": "Your case was assigned to Billing."}]})
     query.contents[-1].parts = [Part(function_response=success)]
-    assert before(ctx, query) == [("text", "Your case was assigned to Billing.")]
+    assert before(ctx, query) is None and ctx.state["vylkor_waiting"]
     exec(compile(after[0]["pythonCode"], "<CES after-tool callback>", "exec"), sandbox)
     ctx.set_variable("vylkor_last_turn", "pending:1")
     sandbox["after_tool_callback"](SimpleNamespace(name="Vylkor_Desk_tools_record_call_turn"), {}, ctx, success.response)
     assert before(ctx, SimpleNamespace(config=None, contents=[])) is None
 
 
-def test_explicit_finished_caller_emits_one_farewell_and_native_end_session(monkeypatch):
+def test_explicit_finished_caller_ends_native_session_without_synthetic_speech(monkeypatch):
     c = Context(Part(text="Thanks so much for your help. Goodbye."))
     run(monkeypatch, c)
     record = SimpleNamespace(name="record_call_turn", response={"queue": "Billing", "confirmation": "already filed",
                              "endRequested": True, "farewell": "Thank you for calling. Goodbye!"})
     assert run(monkeypatch, c, [Part(function_response=record)]) == [
-        ("text", "Thank you for calling. Goodbye!"), ("end_phone_call", {}), ("end_session", {"reason": "Caller said goodbye"})]
+        ("end_phone_call", {}), ("end_session", {"reason": "Caller said goodbye"})]
 
 
 def test_recorded_india_clock_reaches_the_model_on_a_real_user_turn(monkeypatch):
@@ -191,17 +194,16 @@ def test_phone_release_updates_only_the_existing_number_bound_version(monkeypatc
 
 def test_native_forward_uses_only_prepared_backend_receipt_and_keeps_fallback_open(monkeypatch):
     ctx = Context(Part(text="<context>user pressed 5 on keypad.</context>"))
-    assert [item[0] for item in run(monkeypatch, ctx)] == ["text", "record_call_turn"]
+    assert [item[0] for item in run(monkeypatch, ctx)] == ["record_call_turn"]
     receipt = Part(function_response=SimpleNamespace(name="record_call_turn", response={
         "verifiedAccount": True, "prepareTransfer": "specialist"}))
     assert run(monkeypatch, ctx, [receipt]) == [("prepare_phone_transfer", {})]
     def result(data):
         return run(monkeypatch, ctx, [Part(function_response=SimpleNamespace(name="prepare_phone_transfer", response=data))])
-    assert result({"transferStatus": "callback_requested", "confirmation": "Our team has your case."}) == [
-        ("text", "Our team has your case.")]
+    assert result({"transferStatus": "callback_requested", "confirmation": "Our team has your case."}) is None
     reply = result({"transferStatus": "transfer_requested", "target": "specialist", "destination": "+12025550144",
                     "confirmation": "Our team has your case. Here is their direct number."})
     assert len(reply) == 1 and reply[0][0] == "end_session"
     assert reply[0][1]["session_escalated"] is True
     assert reply[0][1]["params"]["telephonyTransferCall"] == ctx.state["telephonyTransferCall"] == {"phoneNumber": "+12025550144"}
-    assert reply[0][1]["params"]["escalationMessage"] == ctx.state["escalationMessage"]
+    assert set(reply[0][1]["params"]) == {"telephonyTransferCall"} and "escalationMessage" not in ctx.state

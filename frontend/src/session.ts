@@ -32,7 +32,9 @@ export type Account = {
   nonce: string;
   clientId: string;
 };
+export type StaffUpdate = {ticketId: string; reference: string; team: string; status: string; message: string; createdAt: string; emailStatus: "accepted" | "pending"};
 export type RecordItem = {
+  staffUpdates?: StaffUpdate[];
   id?: string;
   kind?: string;
   ticketId?: string;
@@ -49,13 +51,6 @@ export type RecordItem = {
   updatedAt?: string;
   createdAt?: string;
 };
-export function waitingCallReference(
-  item?: Pick<RecordItem, "reference" | "status" | "callerConnected">,
-) {
-  return item?.status === "waiting" && item.callerConnected === false
-    ? item.reference
-    : undefined;
-}
 export type Records = {
   tickets: RecordItem[];
   bookings: RecordItem[];
@@ -127,7 +122,7 @@ export type HandoffItem = {
   risks?: { detail: string }[];
   dispatches?: Receipt[];
 };
-export type SupervisorDetail = { item: HandoffItem; session: Session };
+export type SupervisorDetail = { item: HandoffItem; session: Session; canEmail: boolean; updates: StaffUpdate[] };
 
 let csrf = "";
 export function rememberCsrf(value: string) {

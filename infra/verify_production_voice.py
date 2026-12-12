@@ -13,7 +13,6 @@ import audioop
 import contextlib
 import json
 import os
-import re
 import tempfile
 import time
 import wave
@@ -81,12 +80,8 @@ async def probe(args: argparse.Namespace) -> dict:
             if not account.get("user") or not account.get("profile"):
                 raise ValueError("Sign in with Google and finish the service profile first.")
             uid = account["user"]["uid"]
-            route = "/api/sessions"
-            if args.resume_escalation:
-                route = "/api/me/escalations/" + args.resume_escalation + "/rejoin"
-                report["resumedExistingEscalation"] = args.resume_escalation
-            meta = (await client.post(route, json={} if args.resume_escalation else {"dialect": args.dialect},
-                                     headers={"X-CSRF-Token": account["csrfToken"]})).raise_for_status().json()
+            meta = (await client.post("/api/sessions", json={"dialect": args.dialect},
+                                      headers={"X-CSRF-Token": account["csrfToken"]})).raise_for_status().json()
             report["sessionId"] = sid = meta["id"]
             print(json.dumps({"sessionId":sid,"privateReport":str(out/"report.json")}), flush=True)
             if meta.get("customerUid") != uid:
@@ -125,7 +120,9 @@ async def probe(args: argparse.Namespace) -> dict:
                             buffers.append(bytearray())
                             report["audio"].append({**msg, "arrivalMs":elapsed()})
                         elif msg["type"] == "audio_end" and report["audio"]:
-                            report["audio"][-1].update(text=msg["text"], bytes=msg["bytes"])
+                            report["audio"][-1].update(endedMs=elapsed(), bytes=len(buffers[-1]))
+                        elif msg["type"] == "clear" and report["audio"]:
+                            report["audio"][-1].update(interrupted=True, interruptMs=elapsed())
                         elif msg["type"] == "error":
                             raise ValueError("The live voice provider reported a failure.")
                         else:
@@ -134,83 +131,39 @@ async def probe(args: argparse.Namespace) -> dict:
                             report["controls"].append({k:v for k,v in msg.items() if k in
                                 {"type","ms","kind","turn","name","status","externalId","reference","callId"}} | {"arrivalMs":elapsed()})
                 task = asyncio.create_task(receive())
-                async def speech_after(i: int, timeout: float) -> None:
-                    async with asyncio.timeout(timeout):
-                        while not (len(buffers) > i and report["audio"][-1].get("bytes") and len(buffers[-1]) >= report["audio"][-1]["bytes"]):
+                async def speech_after(count: int, *, complete: bool = True) -> None:
+                    async with asyncio.timeout(45):
+                        while True:
+                            for index in range(count, len(buffers)):
+                                if buffers[index] and (not complete or "endedMs" in report["audio"][index]):
+                                    return
                             if task.done():
                                 await task
                                 raise ValueError("Voice stream closed before a reply.")
-                            await asyncio.sleep(.04)
+                            await asyncio.sleep(.02)
+
                 try:
-                    await speech_after(0, 25)
-                    if args.resume_escalation:
-                        async with asyncio.timeout(32):
-                            while not any("supervisor alert was sent" in a.get("text", "").casefold() for a in report["audio"]):
-                                await asyncio.sleep(.1)
-                        record = await snapshot()
-                        if (record.get("escalation") or {}).get("reference") != args.resume_escalation:
-                            raise ValueError("Rejoined a different escalation.")
-                        report["escalationReference"] = args.resume_escalation
-                        await asyncio.sleep(min(12,report["audio"][-1].get("bytes",0)/48000))
-                    elif not re.search(r"welcome to .+desk[.!?].*appliance", report["audio"][0].get("text", ""), re.I):
-                        raise ValueError("The full opening was not received.")
-                    elif args.interrupt_menu and frames:
-                        await asyncio.sleep(.45)
-                        report["audio"][0]["interrupted"] = True
-                    else:
-                        await asyncio.sleep(report["audio"][0]["bytes"]/48000)
+                    await speech_after(0, complete=not args.interrupt_menu)
                     for i, pcm in enumerate(frames):
-                        n = len(buffers)
+                        count = len(buffers)
+                        # Send microphone data in real time. Only native server VAD can
+                        # interrupt the model or mark end of speech, just as in the portal.
                         if i == 0 and args.interrupt_menu:
-                            await ws.send('{"type":"interrupt"}')
+                            await asyncio.sleep(.2)
                         start = time.monotonic()
+                        last_voice_ms = None
                         for offset in range(0, len(pcm), 640):
                             block = pcm[offset:offset+640]
                             await ws.send(block)
+                            if audioop.rms(block, 2) > 100:
+                                last_voice_ms = elapsed()
                             await asyncio.sleep(max(0, start+(offset+len(block))/32000-time.monotonic()))
-                        await ws.send('{"type":"end_input"}')
-                        await speech_after(n, 45)
-                        if args.expect_tool == "book_service_visit" and i == len(frames)-2:
-                            async with asyncio.timeout(35):
-                                while not (any(e.get("name") == "prepare_service_visit" and e["type"]=="tool_completed"
-                                               and e.get("status")=="success" for e in report["controls"]) and
-                                           any("shall i book" in a.get("text","").casefold() for a in report["audio"][n:])):
-                                    await asyncio.sleep(.1)
-                            # Let the caller hear the terms before speaking consent.
-                            await asyncio.sleep(min(13, report["audio"][-1].get("bytes",0)/48000))
-                        if args.expect_tool == "book_service_visit" and i == len(frames)-1:
-                            async with asyncio.timeout(40):
-                                while not (any(e.get("type")=="tool_completed" and e.get("name")==args.expect_tool
-                                               for e in report["controls"])
-                                           and any("booked" in a.get("text","").casefold() for a in report["audio"][n:])):
-                                    await asyncio.sleep(.1)
-                        if args.expect_tool == "escalate_to_supervisor" and not args.resume_escalation and i==0:
-                            async with asyncio.timeout(35):
-                                while not any("supervisor alert was sent" in a.get("text","").casefold() for a in report["audio"][n:]):
-                                    await asyncio.sleep(.1)
-                            ref=(await snapshot()).get("escalation",{}).get("reference")
-                            if not ref: raise ValueError("A verified routing reference is missing.")
-                            report["escalationReference"]=ref
-                            print(json.dumps({"escalationReference":ref}),flush=True)
-                            # Give the caller the complete verified route announcement before its follow-up.
-                            await asyncio.sleep(min(12, report["audio"][-1].get("bytes",0)/48000))
-                        if (args.takeover or args.observe_takeover) and i==len(frames)-1:
-                            ref=report["escalationReference"]
-                            async with asyncio.timeout(30):
-                                while not any("while we wait for the supervisor" in a.get("text", "").casefold()
-                                              for a in report["audio"][n:]):
-                                    await asyncio.sleep(.1)
-                            if not buffers[-1] or audioop.max(bytes(buffers[-1]),2)<=100:
-                                raise ValueError("The standby reply did not carry audible native PCM.")
-                            print(json.dumps({"sameSocketStandbyObserved":True,"reference":ref}),flush=True)
-                            if args.takeover:
-                                handoff = (await client.post("/api/supervisor/escalations/"+ref+"/takeover",
-                                          headers={"X-CSRF-Token":account["csrfToken"]})).raise_for_status().json()
-                                if handoff["session"]["status"]!="supervisor": raise ValueError("Supervisor takeover failed.")
-                            async with asyncio.timeout(120 if args.observe_takeover else 8):
-                                while not any(e["type"]=="taken_over" for e in report["controls"]):
-                                    await asyncio.sleep(.1)
-                            report["sameSocketStandbyTakeover"]=True
+                        for _ in range(55):
+                            await ws.send(bytes(640))
+                            await asyncio.sleep(.02)
+                        await speech_after(count)
+                        if last_voice_ms is not None:
+                            report["audio"][count]["lastVoicedInputToFirstOutputMs"] = report["audio"][count]["arrivalMs"] - last_voice_ms
                         await asyncio.sleep(.15)
                 finally:
                     with contextlib.suppress(Exception):
@@ -256,22 +209,16 @@ if __name__ == "__main__":
     parser.add_argument("origin")
     parser.add_argument("--storage-state",required=True,type=Path,help="Private Playwright state from a Google-signed-in customer at this origin.")
     parser.add_argument("--wav",type=Path,action="append",default=[],help="Recorded caller speech, one WAV per turn.")
-    parser.add_argument("--dialect",default="ENGLISH",choices=["AUTO","ENGLISH","HINGLISH","TANGLISH"])
+    parser.add_argument("--dialect",default="ENGLISH",choices=["AUTO","ENGLISH","HINDI","HINGLISH","TAMIL","TANGLISH","TELUGU","KANNADA","MALAYALAM"])
     parser.add_argument("--expect-tool",help="Require a matching successful provider receipt for this call.")
     parser.add_argument("--interrupt-opening","--interrupt-menu",dest="interrupt_menu",action="store_true")
-    parser.add_argument("--resume-escalation",help="Rejoin an existing waiting case for this authenticated customer without requesting another supervisor alert.")
     parser.add_argument("--require-native-function",action="store_true",help="Require the actual Gemini function call and successfully returned matching response for --expect-tool.")
-    take=parser.add_mutually_exclusive_group()
-    take.add_argument("--takeover",action="store_true",help="Use the signed-in supervisor account to accept a verified warm handoff.")
-    take.add_argument("--observe-takeover",action="store_true",help="Keep the connection open for a separate signed-in supervisor to accept in the UI.")
 
     args=parser.parse_args()
-    if args.resume_escalation and not re.fullmatch(r"ESC-[0-9A-F]{12}",args.resume_escalation):
-        parser.error("Use an existing escalation reference.")
     if args.require_native_function and not args.expect_tool:
         parser.error("--require-native-function requires --expect-tool.")
-    if (args.takeover or args.observe_takeover) and (args.expect_tool!="escalate_to_supervisor" or len(args.wav)<(1 if args.resume_escalation else 2)):
-        parser.error("Supervisor takeover requires a refund/hazard utterance and a follow-up WAV on the same call.")
+    if args.interrupt_menu and not args.wav:
+        parser.error("--interrupt-opening requires caller speech")
     os.umask(0o077)
     result=asyncio.run(probe(args))
     print(json.dumps(result))

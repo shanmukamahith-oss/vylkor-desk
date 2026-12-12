@@ -11,7 +11,6 @@ fixed = {"Dockerfile", ".dockerignore", "requirements.txt", "requirements-runtim
          "frontend/tsconfig.json", "frontend/vite.config.ts", "frontend/public/vylkor-audio.js",
          "frontend/public/vylkor-mark.svg", "frontend/public/information.css", "frontend/public/service-kitchen.jpg",
          "frontend/public/privacy/index.html", "frontend/public/terms/index.html", "mcp-servers/vylkor_mcp/catalog/policies.json"}
-fixed.update(f"backend/call_audio/{lang}.wav" for lang in ("en", "hi", "ta", "te"))
 if missing := fixed - tracked:
     sys.exit(f"Missing tracked build inputs: {sorted(missing)}")
 paths = set(fixed)

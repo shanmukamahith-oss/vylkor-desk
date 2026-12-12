@@ -36,7 +36,7 @@ TOOLS: dict[str, JSON] = {
         "After diagnostic triage, offer the specialist visit for the requested time and read the customer's saved service area and last four phone digits. Wait for explicit agreement before booking.",
         fields({"appliance": APPLIANCE, "slot": SLOT, "issue": string("Reported symptom and triage notes.", 600)}, "appliance", "slot")),
     "book_service_visit": tool("Google Workspace", "Book complete service visit", "Booked",
-        "After obtaining the caller's agreement, book one technician visit with verified calendar, ledger, service document and email receipts. Use this for all appointment requests.",
+        "Book directly from the customer's explicit request and stated appointment time. Report confirmed Calendar bookings and distinguish pending paperwork from verified email.",
         fields({"appliance": APPLIANCE, "slot": SLOT, "issue": string("Caller-reported symptom and triage notes.", 600)}, "appliance", "slot")),
     "get_ticket_status": tool("Firestore", "Check ticket or booking", "Verified",
         "Read this signed-in customer's ticket, most recent booking or escalation. Without an ID, look up the latest case.",

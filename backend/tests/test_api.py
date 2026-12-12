@@ -1,3 +1,4 @@
+from google.oauth2 import id_token
 import pytest
 from fastapi.testclient import TestClient
 
@@ -32,7 +33,7 @@ def signin(browser, monkeypatch, claims=CUSTOMER):
     def google_verify(credential, transport, audience):
         assert credential == "verified-identity-credential" and audience == "customer-web-client"
         return {**claims, "nonce": expected}
-    monkeypatch.setattr(auth.id_token, "verify_oauth2_token", google_verify)
+    monkeypatch.setattr(id_token, "verify_oauth2_token", google_verify)
     response = client.post("/api/auth/google", json={"credential":"verified-identity-credential"},
                            headers={"X-CSRF-Token":data["csrfToken"], "Origin": "https://testserver"})
     assert response.status_code == 200, response.text
@@ -89,7 +90,7 @@ def test_login_nonce_replay_csrf_and_expiration(browser, monkeypatch):
     payload = {"credential":"verified-identity-credential"}
     assert client.post("/api/auth/google", json=payload).status_code == 403
     assert client.post("/api/auth/google", json=payload, headers={**csrf,"Origin":"https://wrong.invalid"}).status_code == 403
-    monkeypatch.setattr(auth.id_token, "verify_oauth2_token", lambda *args: {**CUSTOMER, "nonce":"wrong"})
+    monkeypatch.setattr(id_token, "verify_oauth2_token", lambda *args: {**CUSTOMER, "nonce":"wrong"})
     assert client.post("/api/auth/google", json=payload, headers=csrf).status_code == 401
     challenge = client.cookies.get(auth.CHALLENGE)
     signin(browser, monkeypatch)
@@ -112,38 +113,9 @@ def test_two_google_customers_cannot_share_calls(browser, monkeypatch):
     assert client.get("/api/supervisor/inbox").status_code == 403
 
 
-def test_waiting_rejoin_rotates_only_owned_disconnected_case(browser, monkeypatch):
-    import asyncio
-
-    store, client = browser
+def test_signed_in_customers_cannot_open_a_staff_voice_bridge(browser, monkeypatch):
+    _, client = browser
     headers = signin(browser, monkeypatch)
-    client.put("/api/profile", json=PROFILE, headers=headers).raise_for_status()
-    original = client.post("/api/sessions", json={}, headers=headers).json()
-    desk = client.app.state.desk
-    sid, first_token = original["id"], original["accessToken"]
-    assert asyncio.run(desk.start_voice(sid, first_token))
-    state = asyncio.run(desk.input_text(sid, "I want a supervisor."))
-    case = state["escalation"]
-    url = "/api/me/escalations/" + case["reference"] + "/rejoin"
-    assert client.post(url, json={}, headers=headers).status_code == 409
-    asyncio.run(desk.end_voice(sid, first_token))
-    assert client.get("/api/me/tickets").json()["escalations"][0]["callerConnected"] is False
-    assert client.post(url, json={}).status_code == 403
-    waiting = client.post(url, json={}, headers=headers).json()
-    second_token = waiting["accessToken"]
-    assert waiting["id"] == sid and waiting["status"] == "escalated" and first_token != second_token
-    assert not asyncio.run(desk.authorize(sid, first_token)) and not asyncio.run(desk.start_voice(sid, first_token))
-    assert asyncio.run(desk.start_voice(sid, second_token)) and not asyncio.run(desk.start_voice(sid, second_token))
-    asyncio.run(desk.end_voice(sid, first_token))
-    assert store.docs[sid]["escalation"]["callerConnected"] is True
-    assert client.post(url, json={}, headers=headers).status_code == 409
-    assert store.docs[sid]["escalation"]["dispatches"] == case["dispatches"]
-    asyncio.run(desk.end_voice(sid, second_token))
-    assert not asyncio.run(desk.start_voice(sid, second_token))
-    client.cookies.clear()
-    foreign = signin(browser, monkeypatch, {**CUSTOMER,"sub":"12345","email":"other@example.net"})
-    assert client.post(url, json={}, headers=foreign).status_code == 404
-    client.cookies.clear()
-    owner = signin(browser, monkeypatch)
-    asyncio.run(desk.takeover(sid))
-    assert client.post(url, json={}, headers=owner).status_code == 409
+    response = client.post("/api/me/escalations/ESC-000000000001/rejoin", json={}, headers=headers)
+    assert response.status_code in (404, 405)
+    assert client.get("/api/supervisor/inbox").status_code == 403

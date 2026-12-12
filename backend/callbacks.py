@@ -109,7 +109,7 @@ async def calendar(row: Doc, remove: bool = False) -> Doc:
         return {"calendarUrl": result["htmlLink"], "eventId": event_id}
 
 
-async def enqueue(row: Doc) -> Doc:
+async def enqueue(row: Doc, *, confirmation: bool = False) -> Doc:
     project = os.environ["GOOGLE_CLOUD_PROJECT"]
     location = os.environ.get("VYLKOR_CALLBACK_TASK_LOCATION") or os.environ["GOOGLE_CLOUD_LOCATION"]
     queue = os.getenv("VYLKOR_CALLBACK_TASK_QUEUE") or os.environ["VYLKOR_FCR_TASK_QUEUE"]
@@ -119,11 +119,14 @@ async def enqueue(row: Doc) -> Doc:
         raise ValueError("Invalid callback queue configuration.")
     parent = f"projects/{project}/locations/{location}/queues/{queue}"
     unique = generation_id(row)
-    name = f"{parent}/tasks/callback-{unique}"
+    tag = "callback-confirm" if confirmation else "callback"
+    name = f"{parent}/tasks/{tag}-{unique}"
     target = f"{origin.geturl()}/internal/scheduled-callbacks/{row['id']}/{row['generation']}"
-    slot = parse_slot(row["slot"], False)
+    if confirmation:
+        target += "/confirmation"
+    slot = datetime.now(UTC) if confirmation else parse_slot(row["slot"], False)
     ttl = max(3600, int((slot-datetime.now(UTC)).total_seconds()) + 7 * 86400)
-    headers = {"X-Vylkor-Callback": signed(PURPOSE, unique, ttl)}
+    headers = {"X-Vylkor-Callback": signed(PURPOSE + ("-confirmation" if confirmation else ""), unique, ttl)}
     req: Doc = {"httpMethod": "POST", "url": target, "headers": headers}
     if identity := os.getenv("VYLKOR_CALLBACK_TASK_IDENTITY"):
         req["oidcToken"] = {"serviceAccountEmail": identity, "audience": origin.geturl()}
@@ -140,9 +143,9 @@ async def enqueue(row: Doc) -> Doc:
     return {"task": name}
 
 
-async def authorize_task(request: Request, callback_id: str, generation: int) -> None:
+async def authorize_task(request: Request, callback_id: str, generation: int, *, confirmation: bool = False) -> None:
     expected = fingerprint(f"{callback_id}/{generation}")
-    if opened(PURPOSE, request.headers.get("X-Vylkor-Callback", "")) != expected:
+    if opened(PURPOSE + ("-confirmation" if confirmation else ""), request.headers.get("X-Vylkor-Callback", "")) != expected:
         raise HTTPException(403, "Task identity required.")
     if identity := os.getenv("VYLKOR_CALLBACK_TASK_IDENTITY"):
         from google.oauth2.id_token import verify_oauth2_token
@@ -170,7 +173,17 @@ async def notify(row: Doc, ready: bool) -> Doc:
                                  ics=invite, primary=link)
 
 
-async def provision(store: Store, row: Doc) -> Doc:
+async def confirm_email(store: Store, callback_id: str, generation: int) -> Doc:
+    row = await doc_read(store, CALLBACKS, callback_id)
+    if row.get("generation") != generation:
+        return {"status":"superseded"}
+    if not row.get("calendarUrl"):
+        raise HTTPException(503, "The matching Calendar appointment is not ready.")
+    await effect(store, CALLBACKS, callback_id, f"confirmation-{generation}", lambda: notify(row, False))
+    return {"status":"accepted"}
+
+
+async def provision(store: Store, row: Doc, *, defer_notice: bool = False) -> Doc:
     i, gen = row["id"], row["generation"]
     async def ensure_current() -> None:
         if (await doc_read(store, CALLBACKS, i)).get("generation") != gen:
@@ -187,11 +200,16 @@ async def provision(store: Store, row: Doc) -> Doc:
     await ensure_current()
     await effect(store, CALLBACKS, i, f"task-{gen}", lambda: enqueue(row), replayable=True)
     await ensure_current()
-    await effect(store, CALLBACKS, i, f"confirmation-{gen}", lambda: notify(row, False))
-    return public(await doc_read(store, CALLBACKS, i))
+    if defer_notice and os.getenv("VYLKOR_FCR_TASK_QUEUE"):
+        await effect(store, CALLBACKS, i, f"mail-task-{gen}", lambda: enqueue(row, confirmation=True), replayable=True)
+    else:
+        await confirm_email(store, i, gen)
+    fresh = await doc_read(store, CALLBACKS, i)
+    status = fresh.get("_effects", {}).get(f"confirmation-{gen}", {}).get("state", "queued")
+    return {**public(fresh), "emailSent":status == "done", "emailStatus":"accepted" if status == "done" else "pending"}
 
 
-async def schedule(store: Store, uid: str, body: Appointment) -> Doc:
+async def schedule(store: Store, uid: str, body: Appointment, *, defer_notice: bool = False) -> Doc:
     profile = await doc_read(store, "users", uid)
     if not uid or profile.get("uid") != uid or not profile.get("phone") or not profile.get("email"):
         raise HTTPException(422, "Save your signed-in service profile before scheduling.")
@@ -210,10 +228,10 @@ async def schedule(store: Store, uid: str, body: Appointment) -> Doc:
         parse_slot(slot)
         row.update(inputs, id=i, customerUid=uid, customerName=profile["name"], email=profile["email"],
                    phone=profile["phone"], generation=1, status="scheduled", createdAt=now(), updatedAt=now(), _request=inputs)
-    return await provision(store, await store.resource(CALLBACKS, i, reserve))
+    return await provision(store, await store.resource(CALLBACKS, i, reserve), defer_notice=defer_notice)
 
 
-async def reschedule(store: Store, uid: str, i: str, slot: str) -> Doc:
+async def reschedule(store: Store, uid: str, i: str, slot: str, *, defer_notice: bool = False) -> Doc:
     when = parse_slot(slot).isoformat()
     def move(row: Doc) -> None:
         authorized(row, uid)
@@ -222,12 +240,13 @@ async def reschedule(store: Store, uid: str, i: str, slot: str) -> Doc:
         if row["slot"] == when:
             return
         # Serialize completed provisioning before advancing generations.
-        if not (row.get("_effects", {}).get(f"confirmation-{row['generation']}", {}).get("state") == "done"):
+        if not any(row.get("_effects", {}).get(f"{kind}-{row['generation']}", {}).get("state") == "done"
+                   for kind in ("confirmation", "mail-task")):
             raise HTTPException(409, "The previous appointment is still being confirmed.")
         row.update(generation=row["generation"] + 1, status="scheduled", slot=when, updatedAt=now())
         for key in ("calendarUrl","sessionId","answerChannel"):
             row.pop(key,None)
-    return await provision(store, await store.resource(CALLBACKS, i, move))
+    return await provision(store, await store.resource(CALLBACKS, i, move), defer_notice=defer_notice)
 
 
 async def ring(store: Store, i: str, generation: int | None) -> Doc:
@@ -292,7 +311,75 @@ async def create_for_voice(desk: Desk, session_id: str, slot: str, appliance: st
     if not verified_profile(doc) or doc["status"] in {"supervisor","escalated","completed","resolved"}:
         raise HTTPException(403, "A verified active customer call is required.")
     return await schedule(desk.store, doc["customerUid"], Appointment(slot=slot, appliance=appliance, issue=issue,
-                          language=language, requestId=fingerprint(session_id + "/" + request_id)))
+                          language=language, requestId=fingerprint(session_id + "/" + request_id)), defer_notice=True)
+
+
+async def execute_voice_callback(desk: Desk, sid: str, args: Doc, caller_text: str,
+                                 turn_id: str, language: str) -> Doc:
+    """Authorize from the recorded customer turn and replay the same provider journal on retry."""
+    from .call_outcomes import verified_profile
+    from .text_intent import NO_ACTION, appliance_in, callback_requested, confirmed, requested_callback_slot
+
+    session = await desk.store.get(sid)
+    if not verified_profile(session) or session["status"] in {"completed", "resolved", "supervisor", "escalated"}:
+        raise HTTPException(403, "A verified active customer call is required.")
+    turns = [r for r in session.get("transcript", []) if r.get("speaker") == "caller"]
+    if not turns or turns[-1]["id"] != turn_id or turns[-1]["text"].strip() != caller_text.strip():
+        raise HTTPException(409, "Record the current customer request before scheduling.")
+    current = turns[-1]
+    anchor = datetime.fromisoformat(current["time"]).astimezone(IST)
+    clock = requested_callback_slot(caller_text, anchor)
+    latest_request = next((r for r in reversed(turns[-8:]) if callback_requested(r["text"])), None)
+    affirmative = confirmed(caller_text) or caller_text.strip(" .!?।").casefold() in {"అవును", "ஆம்", "ಹೌದು", "അതെ"}
+    if (not latest_request or NO_ACTION.search(caller_text) or
+            (latest_request["id"] != turn_id and not (clock or affirmative))):
+        raise HTTPException(422, "A callback needs a request from the customer.")
+    if clock is None:
+        clock = requested_callback_slot(latest_request["text"], datetime.fromisoformat(latest_request["time"]))
+    if clock is None:
+        # Beyond the local clock grammar, require actual time wording before accepting a model translation.
+        original_timing = caller_text + " " + latest_request["text"]
+        if not re.search(r"\d|minutes?|weeks?|hours?|tomorrow|morning|afternoon|evening|मिनट|घंट|बजे|மணி|நிமிட|గంట|నిమిష|ನಿಮಿಷ|മിനിറ്റ്", original_timing, re.I):
+            raise HTTPException(422, "Ask for the requested callback time.")
+        clock = parse_slot(str(args.get("slot") or ""), False)
+    slot = clock.astimezone(IST).replace(microsecond=0).isoformat()
+    history = [r["text"] for r in turns[-16:]]
+    appliance = str(appliance_in(" ".join(history)) or args.get("appliance") or "Appliance service")[:90]
+    subject = next((t for t in history if appliance_in(t) and len(t.split()) > 4 and not callback_requested(t)), "")
+    issue = str(args.get("issue") or subject or (appliance + " follow-up"))[:600]
+    if not issue.strip():
+        issue = appliance + " follow-up"
+    names = {"en":"ENGLISH","hi":"HINDI","ta":"TAMIL","te":"TELUGU","kn":"KANNADA","ml":"MALAYALAM"}
+    lang = names.get(language.lower(), language.upper())
+    if lang not in LANGUAGES or lang == "AUTO":
+        lang = str(args.get("language") or session.get("dialect") or "ENGLISH").upper()
+    if lang not in LANGUAGES or lang == "AUTO":
+        lang = "ENGLISH"
+
+    inputs = {"slot":slot, "appliance":appliance, "issue":issue, "language":lang}
+    relative_seconds = int((clock - anchor.replace(microsecond=0)).total_seconds()) if re.search(
+        r"\b(?:in|after)\s+\w+\s+(?:min|hour|hr)", caller_text, re.I) else None
+    separate = bool(re.search(r"\b(?:another|second|separate|additional)\s+callback\b", caller_text, re.I))
+    def claim(row: Doc) -> None:
+        prior = row.get("_voiceCallback") or {}
+        if prior.get("turn") == turn_id:
+            return
+        if prior and not separate:
+            same_request = affirmative or (relative_seconds is not None and prior.get("relativeSeconds") == relative_seconds)
+            prior.update(turn=turn_id, source=latest_request["id"])
+            if not same_request:
+                prior.update(slot=slot, relativeSeconds=relative_seconds)
+            return
+        row["_voiceCallback"] = {**inputs, "initial":inputs, "turn":turn_id, "source":latest_request["id"],
+                                 "relativeSeconds":relative_seconds, "key":fingerprint(sid + "/" + turn_id)}
+    bound = (await desk.store.update(sid, claim))["_voiceCallback"]
+    initial = bound.get("initial") or bound
+    result = await create_for_voice(desk, sid, initial["slot"], initial["appliance"], initial["issue"], initial["language"], bound["key"])
+    if result["slot"] != bound["slot"]:
+        result = await reschedule(desk.store, session["customerUid"], result["id"], bound["slot"], defer_notice=True)
+    # Gmail acceptance is independently journaled by the signed confirmation task.
+    return {**result, "success": True, "status": "scheduled", "externalId": result["id"],
+            "proofUrl":result["calendarUrl"], "delivery":"in-app ring and email"}
 
 
 async def due_for_phone(desk: Desk, verified_customer_uid: str, phone_session_id: str) -> Doc:

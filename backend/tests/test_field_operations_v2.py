@@ -146,6 +146,8 @@ async def seed_job(desk):
 
 async def test_job_otp_and_provider_finalization_retries(desk,monkeypatch):
     ref=await seed_job(desk)
+    progress_mail = AsyncMock(return_value={"messageId":"progress-receipt"})
+    monkeypatch.setattr(field_mail, "send", progress_mail)
     staff="tech@example.invalid"
     with pytest.raises(HTTPException):
         await field_jobs.assign(desk.store,ref,"not-staff@example.invalid")
@@ -162,7 +164,8 @@ async def test_job_otp_and_provider_finalization_retries(desk,monkeypatch):
     with pytest.raises(HTTPException):
         await field_jobs.progress(desk,ref,staff,field_jobs.Progress(status="Resolved",otp="0000" if code!="0000" else "1111",partsCost=2,serviceCost=0))
     assert desk.store.resources["bookings",ref]["_otpFailures"]==1
-    effects=[AsyncMock(return_value={"id":"receipt"}) for _ in range(4)]
+    assert progress_mail.await_count == 4  # assignment and three status emails
+    effects=[AsyncMock(return_value={"id":"receipt","messageId":"invoice-accepted"}) for _ in range(4)]
     monkeypatch.setattr(field_jobs,"close_zendesk",effects[0]);monkeypatch.setattr(field_jobs,"ledger",effects[1])
     monkeypatch.setattr(LiveTools,"generate_slides",effects[2]);monkeypatch.setattr(field_mail,"send",effects[3])
     monkeypatch.setenv("GOOGLE_SHEET_ID","sheet");monkeypatch.setenv("GOOGLE_SLIDES_ID","slides")
@@ -310,3 +313,64 @@ async def test_operator_completion_gets_final_receipt_after_preliminary_confirma
     assert (await desk.store.get(sid))["finalConfirmation"]["messageId"]=="operator-final"
     assert mail.await_count==1 and mail.await_args.args[0]=="customer@example.invalid"
     assert ("Service summary","https://docs.example.invalid/summary") in mail.await_args.args[5]
+
+
+async def test_voice_callback_uses_original_spoken_time_replays_once_and_moves_same_appointment(desk, providers):
+    sid = (await desk.create(customer_profile=profile()))["id"]
+    await desk.input_text(sid, "My refrigerator is running but it is not cooling.", "symptom")
+    request = "Can you call me right after two minutes?"
+    await desk.input_text(sid, request, "request")
+    result = await callbacks.execute_voice_callback(desk, sid, {"slot":"2003-12-12T11:52:00+05:30"}, request, "request", "en")
+    state = await desk.store.get(sid)
+    anchor = datetime.fromisoformat(state["transcript"][-1]["time"]).replace(microsecond=0)
+    assert (datetime.fromisoformat(result["slot"])-anchor) == timedelta(minutes=2)
+    assert result["emailSent"] and result["delivery"] == "in-app ring and email"
+    assert result["issue"].startswith("My refrigerator")
+    assert (await callbacks.execute_voice_callback(desk, sid, {}, request, "request", "en"))["id"] == result["id"]
+    await desk.input_text(sid, "Please call me after two minutes.", "repeat")
+    assert (await callbacks.execute_voice_callback(desk, sid, {}, "Please call me after two minutes.", "repeat", "en"))["slot"] == result["slot"]
+    assert providers == {"calendar":1,"task":1,"invite":1}
+    later = (anchor.astimezone(callbacks.IST) + timedelta(minutes=10)).strftime("%I:%M %p")
+    change = "Schedule at " + later + " instead."
+    await desk.input_text(sid, change, "correction")
+    moved = await callbacks.execute_voice_callback(desk, sid, {}, change, "correction", "en")
+    assert moved["id"] == result["id"] and moved["slot"] != result["slot"]
+    assert providers == {"calendar":2, "cancel":1, "task":2, "invite":2}
+    await desk.input_text(sid, "Don't call me after two minutes.", "decline")
+    with pytest.raises(HTTPException, match="request from the customer"):
+        await callbacks.execute_voice_callback(desk, sid, {"slot":future()}, "Don't call me after two minutes.", "decline", "en")
+
+
+def test_callback_clocks_use_the_real_india_turn_including_midnight():
+    from backend.text_intent import requested_callback_slot
+    instant = datetime.fromisoformat("2026-12-12T23:49:04+05:30")
+    assert requested_callback_slot("Schedule at 11:52.", instant).isoformat() == "2026-12-12T23:52:00+05:30"
+    late = instant.replace(minute=59)
+    for words in ("call me right after two minutes", "दो मिनट बाद मुझे कॉल करें", "రెండు నిమిషాల తర్వాత నాకు కాల్ చేయండి"):
+        assert requested_callback_slot(words, late).isoformat() == "2026-12-13T00:01:04+05:30"
+
+
+async def test_phone_records_and_schedules_first_request_with_verified_background_gmail(desk, providers, monkeypatch):
+    from backend.phone import PhoneCall
+    from backend.field_data import doc_read
+    monkeypatch.setenv("VYLKOR_FCR_TASK_QUEUE", "production-queue")
+    queued = []
+    async def enqueue(row, *, confirmation=False):
+        queued.append((row["id"], row["generation"], confirmation))
+        return {"task":"mail" if confirmation else "ring"}
+    monkeypatch.setattr(callbacks, "enqueue", enqueue)
+    call = PhoneCall(desk, "verified-test-session", "+12025550123", "1")
+    await call.start()
+    await desk.store.update(call.sid, lambda d: d.update(customerUid="customer", customerProfile=profile()))
+    await call.caller_turn("The refrigerator is running but not cooling.", "")
+    call.turn = "2"
+    result = await call.caller_turn("Can you call me right after two minutes?", "")
+    receipt = result["callbackReceipt"]
+    assert receipt["status"] == "scheduled" and receipt["emailStatus"] == "pending" and not receipt["emailSent"]
+    assert queued == [(receipt["id"], 1, False), (receipt["id"], 1, True)] and providers == {"calendar":1}
+    await callbacks.confirm_email(desk.store, receipt["id"], 1)
+    await callbacks.confirm_email(desk.store, receipt["id"], 1)
+    assert providers == {"calendar":1, "invite":1}
+    assert (await doc_read(desk.store, CALLBACKS, receipt["id"]))["_effects"]["confirmation-1"]["state"] == "done"
+    repeated = await call.schedule_callback("bad model time", "", "", "ENGLISH")
+    assert repeated["id"] == receipt["id"] and repeated["emailSent"]

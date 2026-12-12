@@ -15,7 +15,7 @@ const roles = ['customer','technician','supervisor','admin']
 const fixture = {
   profile: {name: 'Local customer', phone: '+12025550104', address: {line1:'Unit A', street:'Test street',
     landmark:'', city:'Chennai', state:'Tamil Nadu', pincode:'600001'}, location:null},
-  chat: [], callbacks: [], sessions: 0, answers: 0, menu: [], reads: [], writes: [], closedSocket: false,
+  chat: [], updates: [], callbacks: [], sessions: 0, answers: 0, menu: [], reads: [], writes: [], closedSocket: false,
   staff: [{email:'technician@example.test',role:'technician'}],
   settings:{refundThreshold:5000, workingStart:'09:00',workingEnd:'18:00'},
   job:{reference:'VISIT-FIXTURE',ticketId:'VKT-FIXTURE',customerName:'Local customer',appliance:'AC',
@@ -30,7 +30,7 @@ const projections = (endpoint,role) => {
   if (endpoint === '/api/callbacks') return {items:fixture.callbacks.filter(c=>c.owner===role)}
   if (endpoint === '/api/me/jobs') return {items:[fixture.job]}
   if (endpoint === '/api/supervisor/inbox') return {items:[fixture.escalation]}
-  if (endpoint.startsWith('/api/supervisor/escalations/')) return {item:fixture.escalation,session:snapshot()}
+  if (endpoint.startsWith('/api/supervisor/escalations/')) return {item:fixture.escalation,session:snapshot(),updates:fixture.updates,canEmail:true}
   return snapshot()
 }
 function broadcast() {
@@ -63,12 +63,12 @@ function serverHandler(req, res) {
   if (req.method === 'GET') {
     if (['/api/callbacks','/api/me/jobs','/api/supervisor/inbox'].includes(p)) return json(projections(p,role))
     if (p === '/api/admin/callbacks') return json({items:fixture.callbacks})
-    if (p === '/api/me/tickets') return json({tickets:[],bookings:[],escalations:[]})
+    if (p === '/api/me/tickets') return json({tickets:[{ticketId:'VKT-FIXTURE',appliance:'AC',status:'open',staffUpdates:fixture.updates}],bookings:[],escalations:[]})
     if (p === '/api/admin/jobs' || p === '/api/technician/jobs') return json({items:[fixture.job]})
     if (p === '/api/admin/settings') return json({...fixture.settings,staff:fixture.staff,metrics:{calls:8,completed:6,knownOutcomes:4,fixed:3,firstContactFixPct:75,meanLatencyMs:630}})
     if (p === '/api/admin/qa') return json({items:fixture.qa})
     if (p === '/api/connectors') return json({connectors:[{id:'zendesk',label:'Zendesk',status:fixture.fallback?'fallback':'verified',detail:fixture.fallback?'FIRESTORE NATIVE':'verified'}]})
-    if (p.includes('/api/supervisor/escalations/')) return json({item:fixture.escalation,session:snapshot()})
+    if (p.includes('/api/supervisor/escalations/')) return json(projections(p,role))
     if (p.startsWith('/api/supervisor/phone')) return json({items:[],nextCursor:null})
     if (p.startsWith('/api/sessions/')) return json(snapshot())
     return json({detail:'Unknown fixture read'},404)
@@ -90,6 +90,15 @@ function serverHandler(req, res) {
     if (p === '/api/sessions/session-fixture/message') {
       fixture.chat.push({id:'chat-fixture',speaker:'caller',text:body.text,time:new Date().toISOString()})
       broadcast();return json(snapshot())
+    }
+    if (p.endsWith('/takeover')) {
+      fixture.escalation.status='taken';broadcast();return json(projections(p,role))
+    }
+    if (p.startsWith('/api/supervisor/escalations/') && p.endsWith('/message')) {
+      if(!body.requestId) return json({detail:'Missing idempotency key'},422)
+      fixture.updates.push({ticketId:'VKT-FIXTURE',reference:'ESC-FIXTURE',team:role,status:'open',
+        message:body.text,createdAt:new Date().toISOString(),emailStatus:'accepted'})
+      broadcast();return json(projections(p,role))
     }
     if (p.endsWith('/status')) {
       if (body.status==='Resolved' && body.otp!==fixture.job.completionOtp) return json({detail:'Invalid completion code'},409)
@@ -137,15 +146,14 @@ async function main() {
     })
     await context.routeWebSocket('**/ws/**',ws=>{
       assert.equal(new URL(ws.url()).host,new URL(origin).host)
+      assert.equal(new URL(ws.url()).pathname,'/ws/voice','only customers open voice sockets')
       ws.onMessage(raw=>{
         if(typeof raw!=='string')return
         const message=JSON.parse(raw)
         const respond=m=>ws.send(JSON.stringify(m))
         if(message.type==='auth') {fixture.customerSocket=ws;respond({type:'setup_complete'})}
-        if(message.type==='human_ready') respond({type:'conference_ready'})
         if(message.type==='audio_ready') respond({type:'ready',resumed:true})
         if(message.type==='menu_select') fixture.menu.push(message.option)
-        if(message.type==='operator_ready') respond({type:'conference_ready'})
         if(message.type==='stop') fixture.closedSocket=true
       })
     })
@@ -225,12 +233,6 @@ async function main() {
       await eventually(()=>fixture.menu.at(-1)===String(index+1),'menu option '+(index+1))
     }
     assert.deepEqual(fixture.menu,['1','2','3','4','5','6','7'])
-    fixture.customerSocket.send(JSON.stringify({type:'conference_pending'}))
-    await p.getByText('Live with Supervisor / Technical Specialist · AI Muted',{exact:true}).waitFor()
-    assert.equal(await button(p,'Menu').count(),0)
-    await p.getByRole('textbox',{name:'Message the service desk'}).fill('Local human chat check')
-    await button(p,'Send message').click()
-    await p.getByRole('log').getByText('Local human chat check').waitFor()
     await p.evaluate(()=>{localStorage.setItem('fixture-auth','cached');sessionStorage.setItem('fixture-token','cached')})
     await p.getByRole('banner').getByRole('button',{name:'Sign out'}).click()
     await heading(p,'Home appliance support.').waitFor()
@@ -272,21 +274,34 @@ async function main() {
     await t.getByLabel('Customer completion OTP').fill('1234');await button(t,'Resolve visit & issue invoice').click()
     await eventually(()=>fixture.job.status==='Resolved','OTP closure')
     await button(t,'Technical specialist queue').click();await button(t,'Review').click()
-    await button(t,'Join Live Voice Call').waitFor()
+    assert.equal(await button(t,'Join Live Voice Call').count(),0)
+    await button(t,'Accept case').click()
+    await t.getByLabel('Customer email message').fill('Local technician update')
+    await button(t,'Email customer').click()
+    await t.getByText('Local technician update',{exact:true}).waitFor()
     assert.ok(!fixture.reads.some(([who,endpoint])=>who==='technician' && (endpoint.startsWith('/api/admin') || endpoint==='/api/connectors')))
     assert.ok(!fixture.reads.some(([who,endpoint])=>who==='customer' && (endpoint.startsWith('/api/admin') || endpoint.startsWith('/api/supervisor'))))
     assert.equal(await t.evaluate(()=>document.documentElement.scrollWidth <= window.innerWidth),true,'mobile layout')
     const superview=await open('supervisor','/#inbox'), s=superview.page
     await s.getByText('FIRESTORE NATIVE',{exact:true}).first().waitFor()
-    await button(s,'Review').click();await button(s,'Join Live Voice Call').click()
-    await button(s,'Leave voice call').waitFor()
-    await button(s,'Leave voice call').click()
+    await s.getByRole('button',{name:/Technical Specialist.*ESC-FIXTURE/}).click()
+    assert.equal(await button(s,'Join Live Voice Call').count(),0)
+    await s.getByLabel('Customer email message').fill('Local supervisor update')
+    await button(s,'Email customer').click()
+    await s.getByText('Local supervisor update',{exact:true}).waitFor()
+    const history=await open('customer')
+    await nav(history.page,'My tickets & bookings')
+    await history.page.getByText('Staff updates (2)',{exact:true}).click()
+    for (const message of ['Local technician update','Local supervisor update']) {
+      await history.page.getByText(message,{exact:true}).waitFor()
+    }
+    await history.context.close()
     assert.deepEqual(errors,[]);assert.deepEqual(external,[])
     console.log(JSON.stringify({result:'PASS',browser:browser.version(),origin:'loopback fixture',productionRequests:0,
       coverage:['customer-role navigation','US and India profile normalization','mobile width','IST scheduling','reschedule',
         'Firestore-event projection into ring dialog','email deep link, user-initiated answer, permission/autoplay/hidden/anonymous fallback and automatic ready-email answer','seven menu frames',
-        'human bridge mute banner and authenticated chat','active-call logout and anonymous refresh','ticket OTP display','four technician stages','OTP failure and cost closure',
-        'restricted technician inbox','operator join controls','admin settings, staff, QA and ring','Zendesk failover badge']},null,2))
+        'active-call logout and anonymous refresh','ticket OTP display','four technician stages','OTP failure and cost closure',
+        'restricted technician inbox','email-only staff replies and customer history','admin settings, staff, QA and ring','Zendesk failover badge']},null,2))
   } catch (e) {
     for(const ctx of browser.contexts()) for(const page of ctx.pages()) {
       console.error('Fixture page:',page.url(),await page.locator('h1,dialog[open] h2,[role="alert"]').allTextContents().catch(()=>[]))

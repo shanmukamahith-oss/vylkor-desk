@@ -7,7 +7,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
-from backend import conference, voice
+from backend import voice
 from backend.service import Desk
 from backend.storage import MemoryStore
 
@@ -51,7 +51,6 @@ def sockets(monkeypatch):
         contexts.append(context)
         yield native
     monkeypatch.setattr(voice, "identity_from_connection", AsyncMock(return_value=OWNER))
-    monkeypatch.setattr(conference, "identity_from_connection", AsyncMock(return_value=STAFF))
     monkeypatch.setattr(voice, "voice_configured", lambda: True)
     monkeypatch.setattr(voice, "reserve_customer_call", admit)
     monkeypatch.setattr(voice, "_connect_gemini", connect)
@@ -83,67 +82,11 @@ def test_failed_media_setup_releases_claim_without_charging(sockets):
     assert admit.await_args.args == (desk.store, call["id"])
 
 
-def test_both_directions_after_ai_closed_and_customer_mute_ack(sockets):
-    client, desk, call, native, _, _ = sockets
-    sid = call["id"]
-    with client.websocket_connect("/ws/voice", headers=ORIGIN) as caller:
-        authenticate(caller, call)
-        caller.send_json({"type": "audio_ready"})
-        until(caller, "ready")
-        def route(doc):
-            doc.update(status="escalated", escalation={"reference": "ESC-1234567890AB", "status": "waiting",
-                       "reason": "TECHNICAL_SPECIALIST", "callerConnected": True, "createdAt": doc["createdAt"],
-                       "route": "Technical Specialist", "dispatches": []})
-        client.portal.call(desk.store.update, sid, route)
-        with client.websocket_connect("/ws/conference/" + sid, headers=ORIGIN) as operator:
-            operator.send_json({"type": "operator_ready"})
-            until(operator, "conference_pending")
-            until(caller, "conference_pending")
-            native.close.assert_awaited()
-            assert client.portal.call(desk.store.get, sid)["agent_state"] == conference.MUTING
-            caller.send_bytes(b"\x60\x01" * 320)  # stale uplink before mute ACK
-            caller.send_json({"type": "human_ready"})
-            until(caller, "conference_ready")
-            until(operator, "conference_ready")
-            assert client.portal.call(desk.store.get, sid)["agent_state"] == conference.MUTED
-            native.send_realtime_input.reset_mock()
-            a, b = b"\x20\x01" * 320, b"\x61\x03" * 320
-            caller.send_bytes(a)
-            assert operator.receive_bytes() == a
-            operator.send_bytes(b)
-            assert caller.receive_bytes() == b
-            native.send_realtime_input.assert_not_awaited()
-            operator.send_json({"type": "stop"})
-        caller.send_json({"type": "stop"})
-
-
-def test_expired_ai_allowance_rejoins_waiting_human_without_model_or_charge(sockets):
-    client, desk, call, native, admit, contexts = sockets
-    sid = call["id"]
-    def exhausted(doc):
-        doc.update(status="escalated", _voiceConnected=True, _voiceDeadline=1,
-                   escalation={"reference":"ESC-0123456789AB", "sessionId":sid, "customerUid":OWNER["uid"],
-                               "route":"Technical Specialist", "reason":"TECHNICAL_SPECIALIST",
-                               "status":"waiting", "callerConnected":False, "updatedAt":doc["createdAt"]})
-    client.portal.call(desk.store.update, sid, exhausted)
-    call = client.portal.call(desk.rejoin, "ESC-0123456789AB", OWNER["uid"])
-    with client.websocket_connect("/ws/voice", headers=ORIGIN) as ws:
-        ws.send_json({"type":"auth", "sessionId":sid, "token":call["accessToken"], "audioHandshake":1})
-        until(ws, "human_waiting")
-        ws.send_json({"type":"ping"})
-        until(ws, "pong")
-        assert client.portal.call(desk.store.get, sid)["_voiceDeadline"] == 1
-        assert not contexts
-        admit.assert_not_awaited()
-        native.send_realtime_input.assert_not_awaited()
-        ws.send_json({"type":"stop"})
-
-
-def test_unrouted_case_rejects_staff_and_customer(sockets):
-    client, _, call, *_ = sockets
+def test_staff_audio_endpoint_is_unavailable(sockets):
+    client, _, call, _, _, _ = sockets
     with pytest.raises(WebSocketDisconnect):
         with client.websocket_connect("/ws/conference/" + call["id"], headers=ORIGIN):
-            pass
+            pytest.fail("Removed staff audio endpoint accepted a connection")
 
 
 def test_transient_browser_drop_rejoins_saved_context_without_duplicate_greeting(sockets):
@@ -173,36 +116,33 @@ def test_language_switch_sticks_through_identifiers_and_repeat_menu():
     assert lang == "hi"
     assert voice.phrases.language("ENGLISH", "AC 123", lang) == "hi"
     assert voice.phrases.language("HINDI", "తెలుగులో మాట్లాడండి", lang) == "te"
+    assert voice.phrases.language("AUTO", "the compressor is off but the display is on", "hi") == "hi"
     assert voice.phrases.language("HINDI", "please switch to English", "te") == "en"
-    assert not voice.phrases.in_language("ठीक है। Your booking is confirmed.", "hi")
-    for lang in ("hi", "te", "ta", "kn", "ml"):
-        assert voice.phrases.in_language(voice.phrases.MENU[lang]["7"], lang)
+    assert voice.phrases.language("TAMIL", "AC 123", "ta") == "ta"
+    assert list(voice.OPTIONS) == list("1234567")
 
 
-async def test_callback_requires_a_delivered_proposal_and_fresh_customer_yes(monkeypatch):
-    from datetime import datetime, timedelta, UTC
+async def test_direct_callback_executes_on_the_original_request_without_a_proposal(monkeypatch):
     from backend import callbacks
+    from datetime import datetime, timedelta
     desk = Desk(MemoryStore())
     sess = await desk.create(customer_profile=OWNER)
     sid = sess["id"]
     bridge = voice.Bridge(desk, sid, AsyncMock(), AsyncMock())
-    bridge.turn = 1
-    bridge.caller = "Please call me back about my refrigerator."
-    hook = AsyncMock(return_value={"id": "callback-id", "calendarUrl": "https://calendar.google.test/callback"})
+    spoken = "My refrigerator stopped cooling. Please call me after two minutes."
+    turn = bridge.next_turn()
+    turn.text = spoken
+    hook = AsyncMock(side_effect=lambda *a: {"id":"callback-id", "slot":a[2], "calendarUrl":"https://calendar.google.com/example"})
     monkeypatch.setattr(callbacks, "create_for_voice", hook)
-    args = {"slot": (datetime.now(UTC) + timedelta(days=1)).isoformat(),
-            "appliance": "refrigerator", "issue": "stops cooling", "language": "ENGLISH"}
-    proposal = await bridge.callback_tool(args)
-    assert proposal["requiresConfirmation"]
-    hook.assert_not_awaited()
-    await desk.start_voice(sid, sess["accessToken"])
-    await desk.agent_text(sid, proposal["confirmation"])
-    bridge.turn += 1
-    bridge.caller = "Yes, please."
-    result = await bridge.callback_tool(args)
-    assert result["externalId"] == "callback-id"
+    result = await bridge.operation(turn, "schedule_callback", {}, "request-one")
+    stored = await desk.store.get(sid)
+    requested_at = datetime.fromisoformat(stored["transcript"][-1]["time"])
+    slot = datetime.fromisoformat(hook.await_args.args[2])
+    assert abs((slot - requested_at - timedelta(minutes=2)).total_seconds()) < 1.1
+    assert result["externalId"] == "callback-id" and result["success"]
+    assert not any(r["speaker"] == "agent" for r in stored["transcript"])
+    assert "_callbackOffer" not in stored
     hook.assert_awaited_once()
-    assert "_callbackOffer" not in await desk.store.get(sid)
 
 
 async def test_budget_preflight_and_resumption_are_read_only(monkeypatch):
@@ -232,41 +172,3 @@ async def test_budget_preflight_and_resumption_are_read_only(monkeypatch):
     with pytest.raises(HTTPException) as err:
         await connectivity.reserve_customer_call(store, check_only=True)
     assert err.value.status_code == 429
-
-
-async def test_cross_worker_rooms_lease_isolated_topics_and_reclaim_both_legs(monkeypatch):
-    monkeypatch.setenv("GOOGLE_CLOUD_PROJECT", "unit-fixture")
-    store = MemoryStore()
-    a = conference.HumanMedia("customer-a", "room-a", "customer", store)
-    b = conference.HumanMedia("operator-a", "room-a", "operator", store)
-    other = conference.HumanMedia("operator-b", "room-b", "operator", store)
-    await asyncio.gather(a.lease(), b.lease(), other.lease())
-    assert a.topic == b.topic != other.topic
-    assert a.sub != b.sub
-    assert a.sub.endswith("-customer") and b.sub.endswith("-operator")
-    await a.release()
-    assert b.lane in store.resources[("vylkor_voice_lanes", "pool")]
-    await b.release()
-    await other.release()
-    assert store.resources[("vylkor_voice_lanes", "pool")] == {}
-
-
-async def test_old_epoch_pcm_never_reaches_a_reused_lane(monkeypatch):
-    import base64
-    import time
-    from unittest.mock import MagicMock
-    media = conference.HumanMedia("correct-endpoint", "fresh-epoch", "customer", MemoryStore())
-    media.remote = AsyncMock()
-    def entry(ack, endpoint, epoch, seq, data):
-        return {"ackId": ack, "message": {"attributes": {"destination": endpoint, "epoch": epoch,
-                "sent": str(time.time()), "sequence": str(seq)}, "data": base64.b64encode(data).decode()}}
-    rows = [entry("a", "old", "fresh-epoch", 99, b"old"), entry("b", "correct-endpoint", "old-room", 100, b"stale"),
-            entry("c", "correct-endpoint", "fresh-epoch", 0, b"current")]
-    response = MagicMock()
-    response.json.return_value = {"receivedMessages": rows}
-    media.remote.post.side_effect = [response, MagicMock(), asyncio.CancelledError()]
-    capture = AsyncMock()
-    with pytest.raises(asyncio.CancelledError):
-        await media.listen(capture)
-    capture.send_bytes.assert_awaited_once_with(b"current")
-    assert set(media.remote.post.await_args_list[1].kwargs["json"]["ackIds"]) == {"a", "b", "c"}

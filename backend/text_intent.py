@@ -28,7 +28,7 @@ def resolved_text(text: str) -> bool:
 VISIT = re.compile(r"\b(?:book|reserve|schedule|arrange)\b.{0,36}\b(?:visit|appointment|service|dispatch|technician|engineer|specialist)|"
                    r"\b(?:send|bhejo|anuppunga|need)\b.{0,28}\b(?:technician|engineer|specialist)|"
                    r"\b(?:technician|engineer|specialist)\b.{0,32}\b(?:bhej\w*|anupp\w*|venum|chahiye|visit|tomorrow|at)\b", re.I)
-# A visit request in either script still requires the separate prepared-offer confirmation.
+# Preserve the caller’s verb in both English and Indic visit requests.
 INDIC_VISIT = re.compile(r"भेज दो|भेजना|भेज दीजिए|டெக்னீஷியன்.{0,24}அனுப்ப|டெக்னிஷியன்.{0,24}அனுப்ப|அனுப்புங்க|\bbhej do\b|\banuppung[a-z]*\b", re.I)
 CANCEL = re.compile(r"\b(?:cancel|never mind|nevermind|no need (?:for|to)|mat bhej\w*|"
                     r"(?:don't|do not)\s+(?:book|send|schedule|proceed|dispatch))\b", re.I)
@@ -147,6 +147,61 @@ def visit_slot(line: str, today: date | None = None) -> str | None:
         if hour <= 23 and minute <= 59:
             return datetime.combine(day, time(hour, minute), IST).isoformat()
     return None
+
+
+CALLBACK = re.compile(r"\b(?:call(?:ing)? me(?: back)?|(?:schedule|book|set up|arrange|want|need|request|give me)\b.{0,30}\b(?:a )?call ?back|"
+                      r"(?:a )?callback (?:please|at|in|after|tomorrow)|mujhe.{0,25}call|call back kar|enakku.{0,24}call|naaku.{0,24}call)\b"
+                      r"|(?:मुझे|मुझको).{0,35}(?:कॉल|फोन)|(?:मिनट|बजे).{0,20}(?:कॉल|फोन)|(?:என்னை|எனக்கு).{0,55}(?:அழை|கால்)"
+                      r"|(?:என்னை|எனக்கு).{0,20}பேச|(?:నాకు|నన్ను).{0,55}(?:కాల్|ఫోన్)|(?:ನನಗೆ|എന്നെ).{0,40}(?:ಕರೆ|വിളി)", re.I)
+NO_ACTION = re.compile(r"\b(?:do not|don['’]t|never|if|whether|instead of|no need|avoid|stop|cancel|"
+                       r"how (?:can|do|would)|what if|do you support|are you able to)\b|मत (?:कर|कीजि)|வேண்டாம்|వద్దు", re.I)
+
+
+def callback_requested(text: str) -> bool:
+    return bool(CALLBACK.search(text) and not NO_ACTION.search(text))
+
+
+def requested_callback_slot(text: str, observed_at: datetime) -> datetime | None:
+    """Interpret relative time against the actual caller turn, including midnight."""
+    anchor = observed_at.astimezone(IST)
+    clean = re.sub(r"(?<=[a-z])-(?=[a-z])", " ", text.casefold())
+    clean = COMPOUND_CLOCK.sub(lambda m: f"{HOUR_WORDS.index(m[1])+1}:{CLOCK_MINUTES[m[2]]:02d}", clean)
+    clean = CLOCK_WORD.sub(lambda m: str(HOUR_WORDS.index(m[0])+1), clean)
+    numbers = {"एक":"1", "दो":"2", "तीन":"3", "पाँच":"5", "दस":"10", "இரண்டு":"2", "ஐந்து":"5",
+               "రెండు":"2", "ఐదు":"5", "ಎರಡು":"2", "രണ്ട്":"2", "do":"2", "paanch":"5", "rendu":"2"}
+    for word, digit in numbers.items():
+        clean = re.sub(r"(?<!\w)" + word + r"(?!\w)", digit, clean)
+    regional = re.search(r"(\d{1,3})\s*(मिनट|घंट[ेा]|நிமிட|மணி|నిమిష|గంట|ನಿಮಿಷ|മിനിറ്റ്|minute|minat|nimish)\S*\s*(?:के )?(?:बाद|में|பிறகு|கழித்து|తర్వాత|తరువాత|ನಂತರ|ശേഷം|baad|mein|lo)", clean)
+    if regional:
+        hours = regional[2].startswith(("घंट", "மணி", "గంట"))
+        return anchor.replace(microsecond=0) + timedelta(minutes=int(regional[1]) * (60 if hours else 1))
+    relative = re.search(r"\b(?:in|after)\s+(\d{1,3})\s*(minutes?|mins?|hours?|hrs?)\b", clean)
+    if relative:
+        n = int(relative[1])
+        return anchor.replace(microsecond=0) + timedelta(minutes=n * (60 if relative[2].startswith("h") else 1))
+    if slot := visit_slot(text, anchor.date()):
+        return datetime.fromisoformat(slot)
+    match = re.search(r"(?<![\d:-])(\d{1,2})(?::([0-5]\d)\s*(a\.?m\.?|p\.?m\.?)?|\s*(a\.?m\.?|p\.?m\.?))(?![\d:-])", clean)
+    if not match:
+        return None
+    hour, minute = int(match[1]), int(match[2] or "0")
+    mark = (match[3] or match[4] or "").replace(".", "")
+    if hour > 23 or (mark and not 1 <= hour <= 12):
+        return None
+    if mark:
+        hours = [hour % 12 + (12 if mark == "pm" else 0)]
+    elif 1 <= hour <= 12:
+        hours = [hour % 12, hour % 12 + 12]
+    else:
+        hours = [hour]
+    try:
+        dated = dated_text(clean, anchor.date())
+    except ValueError:
+        return None
+    day = dated[0] if dated else anchor.date()
+    dates = [day] if dated else [day, day + timedelta(days=1)]
+    candidates = sorted(datetime.combine(d, time(h, minute), IST) for d in dates for h in hours)
+    return next((dt for dt in candidates if dt > anchor), candidates[0] if dated else None)
 
 
 def intent(doc: Doc, text: str) -> tuple[str | None, Doc, str, str]:

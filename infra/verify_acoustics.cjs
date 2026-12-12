@@ -25,7 +25,7 @@ async function setup(page, language) {
   const source = name => fs.readFileSync(path.join(fixtureDir, language+'-'+name+'.wav')).toString('base64')
   await page.evaluate(({ambient, mixed}) => {
     const q = window.acousticQA = {
-      controls:[], callerPCM:0, ends:[], assistantStarts:0, measuredCutoffs:[], rendered:[], firstResponseOutput:null,
+      controls:[], callerPCM:0, ends:[], assistantStarts:0, measuredCutoffs:[], serverInterrupts:[], clientInterrupts:0, rendered:[], firstResponseOutput:null,
     }
     q.playout = []
     q.insideOpening = () => {
@@ -84,7 +84,7 @@ async function setup(page, language) {
             meter.getFloatTimeDomainData(bins)
             const peak = bins.reduce((v,x) => Math.max(v,Math.abs(x)),0)
             if (peak > .003) {
-              if (q.speechEnd && context.currentTime > q.speechEnd && !q.firstResponseOutput) {
+              if (q.speechEnd && q.replyStarted && context.currentTime > q.speechEnd && !q.firstResponseOutput) {
                 q.firstResponseOutput = context.currentTime
               }
               q.rendered.push({t:context.currentTime, peak})
@@ -103,11 +103,15 @@ async function setup(page, language) {
             if (typeof e.data !== 'string') return
             const m = JSON.parse(e.data)
             q.controls.push({type:m.type, voice:m.voice, source:m.source, ms:m.ms, name:m.name, turn:m.turn, t:q.context.currentTime})
-            if (m.type === 'audio_start') q.assistantStarts++
+            if (m.type === 'clear' && m.source === 'gemini-interrupted') q.serverInterrupts.push(q.context.currentTime)
+            if (m.type === 'audio_start') {
+              q.assistantStarts++
+              if (q.speechEnd && q.context.currentTime >= q.speechEnd) q.replyStarted = true
+            }
             if ((m.type === 'audio_start' || m.type === 'audio_end') && m.text) q.ends.push(m.text)
           })
         }
-        if (event.type === 'interrupt') q.interrupts = (q.interrupts || 0)+1
+        if (event.type === 'interrupt') q.clientInterrupts++
       } else if (data.byteLength === 640) q.callerPCM++
       return send.call(this,data)
     }
@@ -157,12 +161,12 @@ async function trial(browser, language) {
     // Verify a real recently rendered opening and interrupt DURING its actual playout.
     await page.waitForFunction(() => {
       const q=window.acousticQA
-      return q.assistantStarts>=1 && q.insideOpening() && q.ends.some(t=>/Vylkor/i.test(t)) &&
+      return q.assistantStarts>=1 && q.insideOpening() &&
         q.rendered.length && q.context.currentTime - q.rendered.at(-1).t < .035
     },undefined,{timeout:45000})
     await page.evaluate(c => {
       const q=window.acousticQA
-      if (q.interrupts) throw new Error('False interruption from the ambient track before speech')
+      if (q.serverInterrupts.length || q.clientInterrupts) throw new Error('False interruption from the ambient track before speech')
       if (q.context.currentTime - q.rendered.at(-1).t > .09) throw new Error('No active assistant audio at interruption')
       q.openingProof = q.insideOpening()
       if (!q.openingProof) throw new Error('Sustained opening speech ended before injection')
@@ -184,7 +188,8 @@ async function trial(browser, language) {
       return {sustainedOpeningVerified:!!q?.openingProof, sessionId:q?.sessionId, voice:q?.controls.find(e=>e.type==='ready')?.voice,
         caller:texts[i]?.text, reply:i>=0?texts.slice(i+1).find(l=>l.speaker==='agent')?.text:null,
         fixtureOnsetToCutoffMs:Number.isFinite(q?.silencedAt) ? Math.round((q.silencedAt-q.speechStart)*1000) : null,
-        applicationCutoffMs:q?.measuredCutoffs, interruptions:q?.interrupts || 0, micFrames:q?.callerPCM,
+        applicationCutoffMs:q?.measuredCutoffs, interruptions:q?.serverInterrupts.length || 0, clientInterrupts:q?.clientInterrupts,
+        fixtureOnsetToGeminiClearMs:q?.serverInterrupts.length ? Math.round((q.serverInterrupts[0]-q.speechStart)*1000) : null, micFrames:q?.callerPCM,
         modelFirstAudioMs:firstAudio?.ms??null,
         fixtureEndToModelNoticeMs:firstAudio ? Math.round((firstAudio.t-q.speechEnd)*1000) : null,
         firstRenderedReplyMs:q?.firstResponseOutput?Math.round((q.firstResponseOutput-q.speechEnd)*1000):null,
@@ -206,9 +211,9 @@ async function trial(browser, language) {
   const localLanguage=language==='hinglish'?/[\u0900-\u097f]|\b(hai|kya|raha|aap)\b/iu:/[\u0b80-\u0bff]|\b(irukka|enna|kaatru|unga)\b/iu
   report.intent = {appliance:asset.test(heard),cooling:fault.test(heard),tomorrow:timeRequest.test(heard),ten:atTen.test(heard),repairReply:repairResponse.test(said),languageMatched:localLanguage.test(said)}
   report.passed=!report.failure && report.voice==='Kore' && report.replyNative && report.sustainedOpeningVerified && report.audibleBeforeInterruption &&
-    report.interruptions===1 && report.applicationCutoffMs.length===1 && Number.isFinite(report.fixtureOnsetToCutoffMs) &&
+    report.interruptions===1 && report.clientInterrupts===0 && report.fixtureOnsetToGeminiClearMs>=0 && report.applicationCutoffMs.length===1 && Number.isFinite(report.fixtureOnsetToCutoffMs) &&
     report.firstRenderedReplyMs>0 && Number.isFinite(report.modelFirstAudioMs) && report.modelFirstAudioMs>=0 && Object.values(report.intent).every(Boolean) &&
-    (report.tools||[]).every(t=>['prepare_service_visit','search_sop','get_ticket_status'].includes(t))
+    (report.tools||[]).every(t=>['diagnose_or_reset_appliance','search_sop','get_ticket_status','book_service_visit'].includes(t))
   fs.writeFileSync(outfile,JSON.stringify(report,null,2)+'\n',{mode:0o600})
   console.log(JSON.stringify({language,passed:report.passed,cutoff:report.applicationCutoffMs,intent:report.intent,firstAudio:report.modelFirstAudioMs,failure:report.failure}))
   return report.passed

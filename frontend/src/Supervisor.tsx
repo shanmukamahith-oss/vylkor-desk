@@ -19,7 +19,6 @@ import {
 } from "./session";
 import type { HandoffItem, Receipt, SupervisorDetail } from "./session";
 import { ProofLink, ReceiptProof, zendeskTicketLink } from "./Proof";
-import { ConferenceButton } from "./ConferenceButton";
 import { PhoneActivity } from "./PhoneActivity";
 
 type Connector = { id: string; label: string; status: string; detail: string };
@@ -89,6 +88,7 @@ export default function Supervisor({ initialRef, technician = false, onWaiting }
     audio = useRef<AudioContext | null>(null),
     announced = useRef(new Set<string>());
   const wanted = useRef(selected);
+  const draft = useRef({target: "", text: "", id: ""});
   const [visible, setVisible] = useState(!document.hidden);
   useEffect(() => {
     const change = () => setVisible(!document.hidden);
@@ -262,13 +262,16 @@ export default function Supervisor({ initialRef, technician = false, onWaiting }
     setBusy(true);
     setDetailError("");
     try {
+      if (action === "message" && (draft.current.target !== target || draft.current.text !== reply)) {
+        draft.current = {target, text: reply, id: crypto.randomUUID()};
+      }
       const next = await request<SupervisorDetail>(
         detailPath(target) + "/" + action,
-        { data: action === "message" ? { text: reply.trim() } : {} },
+        { data: action === "message" ? { text: reply, requestId: draft.current.id } : {} },
       );
       if (wanted.current === target) {
         setDetail(next);
-        setReply("");
+        setReply(""); draft.current = {target: "", text: "", id: ""};
       }
       setRows((old) => old.map((r) => (r.ref === target ? next.item : r)));
     } catch (e) {
@@ -282,7 +285,7 @@ export default function Supervisor({ initialRef, technician = false, onWaiting }
       <div className="page-intro intro-actions">
         <div>
           {technician ? <h2>Technical specialist queue</h2> : <h1>Supervisor inbox</h1>}
-          <p>Review escalations and join callers waiting for a handoff.</p>
+          <p>Review escalations and email customers about their cases.</p>
         </div>
         <div className="button-line">
           <button className="neutral-btn" onClick={toggleSound}>
@@ -314,7 +317,7 @@ export default function Supervisor({ initialRef, technician = false, onWaiting }
         <div className="handoff-note" role="status">
           <BellRing size={20} />
           <div>
-            <strong>Incoming warm escalation</strong>
+            <strong>New case for review</strong>
             <p>
               {incoming.route} · {incoming.ref}
             </p>
@@ -357,7 +360,7 @@ export default function Supervisor({ initialRef, technician = false, onWaiting }
         <section className="card case-detail">
           <h2>
             <Headphones size={19} />
-            Call handoff
+            Case details
           </h2>
           {detailError && (
             <p className="error-text" role="alert">
@@ -380,7 +383,7 @@ export default function Supervisor({ initialRef, technician = false, onWaiting }
               <p>{detail.item.summary}</p>
               {detail.item.callbackPhone && /^\+[1-9]\d{7,14}$/.test(detail.item.callbackPhone) && (
                 <a className="neutral-btn" href={"tel:" + detail.item.callbackPhone}>
-                  <PhoneCall size={16} /> Return customer call
+                  <PhoneCall size={16} /> Call back by phone
                 </a>
               )}
               {detail.item.risks?.map((risk, i) => (
@@ -410,16 +413,22 @@ export default function Supervisor({ initialRef, technician = false, onWaiting }
                   </div>
                 ))}
               </div>
-              {detail.item.callerConnected !== false && detail.session.sourceChannel !== "google-cx" && ["waiting", "taken", "accepted"].includes(detail.item.status) &&
-                <ConferenceButton key={detail.session.id} sessionId={detail.session.id} onError={setDetailError} />}
+              {detail.updates?.length > 0 && <section aria-label="Customer email updates">
+                <h3>Customer updates</h3>
+                {detail.updates.map((update, i) => <div key={i} className="dispatch">
+                  <strong>{update.team} · {update.status}</strong><p>{update.message}</p>
+                  <small>{clockTime(update.createdAt)} · {update.emailStatus === "accepted" ? "Emailed" : "Email pending"}</small>
+                </div>)}
+              </section>}
+              {detail.canEmail === false && <p>This caller needs a verified customer email before you can send an update.</p>}
               {detail.item.status === "waiting" && (
                 <button
                   className="primary-btn"
-                  disabled={busy}
+                  disabled={busy || detail.canEmail === false}
                   onClick={() => change("takeover")}
                 >
                   <Headphones size={16} />
-                  Take over by text
+                  Accept case
                 </button>
               )}
               {["taken", "accepted"].includes(detail.item.status) && (
@@ -432,8 +441,8 @@ export default function Supervisor({ initialRef, technician = false, onWaiting }
                     }}
                   >
                     <input
-                      aria-label="Supervisor reply"
-                      placeholder="Reply to the caller…"
+                      aria-label="Customer email message"
+                      placeholder="Write an email update for the customer…"
                       required
                       maxLength={1800}
                       value={reply}
@@ -441,8 +450,8 @@ export default function Supervisor({ initialRef, technician = false, onWaiting }
                     />
                     <button
                       className="send-btn"
-                      aria-label="Send reply"
-                      disabled={busy || !reply.trim()}
+                      aria-label="Email customer"
+                      disabled={busy || !reply.trim() || detail.canEmail === false}
                     >
                       <Send size={16} />
                     </button>
@@ -453,7 +462,7 @@ export default function Supervisor({ initialRef, technician = false, onWaiting }
                     onClick={() => change("resolve")}
                   >
                     <Check size={15} />
-                    End Handoff / Resolve
+                    Resolve case
                   </button>
                 </>
               )}

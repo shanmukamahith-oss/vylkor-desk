@@ -1,7 +1,6 @@
 """Lightweight entry points. Load Gemini SDK on the first voice socket."""
 import os
 from fastapi import APIRouter, WebSocket
-from .conference import conference_router
 from .service import Desk
 
 
@@ -21,5 +20,4 @@ def make_voice_router(service: Desk) -> APIRouter:
     async def browser(ws: WebSocket) -> None:
         from .voice import serve_browser
         await serve_browser(service, ws)
-    router.include_router(conference_router(service))
     return router

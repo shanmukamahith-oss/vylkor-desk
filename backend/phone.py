@@ -20,11 +20,12 @@ from google.auth.exceptions import GoogleAuthError
 from vylkor_mcp.common import IST
 
 from .fcr_receipts import enqueue
-from .callbacks import create_for_voice, due_for_phone
+from .callbacks import execute_voice_callback, due_for_phone
 from .field_data import settings
 from vylkor_mcp.phone_numbers import canonical_phone, public_phones
-from .call_menu import TARGETS, forwarding_phone, selected_option
-from .text_intent import confirmed, visit_slot
+from .call_menu import TARGETS, conference_request, forwarding_phone, selected_option
+from .text_intent import callback_requested, confirmed, requested_callback_slot, visit_slot
+from .voice_language import language as caller_language
 from .customer_auth import identity_from_connection, is_supervisor, mac, opened, read
 from .service import Desk, DeskError, line, new_call_document
 from .storage import Doc, FirestoreStore, MemoryStore, Store, now
@@ -326,10 +327,13 @@ class PhoneCall:
 
     async def schedule_callback(self, slot: str, appliance: str, issue: str, language: str) -> Doc:
         doc = await self.start()
-        if not self.turn or not any(t["id"] == "cx-" + self.turn and t["speaker"] == "caller" for t in doc["transcript"]):
+        caller: Doc = next((r for r in reversed(doc.get("transcript", [])) if r["speaker"] == "caller"), {})
+        turn_id = "cx-" + self.turn
+        if not self.turn or caller.get("id") != turn_id:
             raise DeskError("A recorded caller turn is required.", 409)
         try:
-            return await create_for_voice(self.desk, self.sid, slot, appliance, issue, language, self.turn)
+            return await execute_voice_callback(self.desk, self.sid, {"slot":slot, "appliance":appliance, "issue":issue,
+                                                "language":language}, caller["text"], turn_id, language)
         except HTTPException as exc:
             raise DeskError(str(exc.detail), exc.status_code) from exc
 
@@ -377,6 +381,9 @@ class PhoneCall:
         else:
             state = await self.desk.input_text(self.sid, utterance, turn_key, wait_dispatch=not queue)
         result = self.handoff_view(state)
+        preferred = caller_language(str(initial.get("dialect", "AUTO")), utterance, initial.get("_phoneLanguage"))
+        if preferred != initial.get("_phoneLanguage"):
+            await self.desk.store.update(self.sid, lambda doc: doc.update(_phoneLanguage=preferred))
         if pair_code:
             pairing = await self.lookup(pair_code)
             result.update(pairing=True, verifiedAccount=pairing.get("verified", False),
@@ -386,6 +393,8 @@ class PhoneCall:
         if selection and selection != "continue":
             result["selectedOption"] = selection
         result["offerHumanChoice"] = bool((state.get("handoffOffer") or {}).get("active"))
+        if conference_request(utterance):
+            result["conferenceUnavailable"] = True
         target = TARGETS.get(selection, "")
         risk = (state.get("escalation") or {}).get("reason")
         if not target and risk in {"HIGH_VALUE_REFUND", "SAFETY_HAZARD"} and not initial.get("forwarding"):
@@ -411,6 +420,15 @@ class PhoneCall:
         result["serviceTimeIST"] = local_now.isoformat(timespec="minutes")
         if slot := visit_slot(utterance, local_now.date()):
             result["requestedSlotIST"] = slot
+        if state.get("customerUid") and state["status"] not in {"completed", "resolved", "supervisor", "escalated"}:
+            callers = [r for r in state["transcript"] if r["speaker"] == "caller"][-8:]
+            if (callers and callers[-1]["id"] == turn_key and any(callback_requested(r["text"]) for r in callers)
+                    and requested_callback_slot(utterance, datetime.fromisoformat(callers[-1]["time"]))):
+                try:
+                    receipt = await execute_voice_callback(self.desk, self.sid, {}, utterance, turn_key, preferred)
+                    result["callbackReceipt"] = {k: receipt[k] for k in ("id", "status", "slot", "emailSent", "emailStatus", "delivery")}
+                except HTTPException as exc:
+                    result["callbackError"] = str(exc.detail)
         if finished_caller(utterance):
             ended = await self.desk.end_voice(self.sid)
             result.update(endRequested=True, farewell=closing_words(utterance, ended))
@@ -429,10 +447,6 @@ class PhoneCall:
                 supervisorAlertAccepted=case.get("alertAccepted"),
                 callerConnected=case.get("callerConnected", True),
             )
-        if state["status"] == "supervisor":
-            latest = next((t for t in reversed(state["transcript"]) if t["speaker"] == "supervisor"), None)
-            if latest:
-                result.update(supervisorMessage=latest["text"], supervisorMessageId=latest["id"])
         return result
 
     async def prepare_transfer(self) -> Doc:
@@ -467,13 +481,9 @@ class PhoneCall:
                     (" We have your callback number." if callback else " You can stay on the line while we follow up.")}
         await self.desk.note_transfer(self.sid, target, "transfer_requested")
         await self.desk.end_voice(self.sid, queued_phone_close=queued_close)
-        # Use words for each digit so phone TTS cannot read it as an amount.
-        digit_names = "zero one two three four five six seven eight nine".split()
-        direct = "plus " + " ".join(digit_names[int(d)] for d in number[1:])
-        message = ("I’m putting you through to our " + role + "." + ticket +
-                   " If we get disconnected, their direct number is " + direct + ".")
-        return {"transferStatus": "transfer_requested", "destination": number,
-                "target": target, "confirmation": message, "reference": reference}
+        return {"transferStatus":"transfer_requested", "target":target, "destination":number,
+                "reference":reference, "confirmation":"Native transfer requested."}
+
 
     async def handoff(self) -> Doc:
         try:
@@ -514,13 +524,12 @@ class PhoneCall:
                 "confirmation": phone_confirmation(case, doc["transcript"]),
             }
         current_turn = next(t for t in doc["transcript"] if t["id"] == "cx-" + self.turn and t["speaker"] == "caller")
+        if name == "book_service_visit":
+            return await self.desk.book_requested_visit(self.sid, args, current_turn["id"], current_turn["text"])
         if name == "prepare_service_visit":
-            # Ground relative dates in the customer's own words and the service timezone.
             requested = visit_slot(current_turn["text"], datetime.now(IST).date())
             if requested:
                 args = {**args, "slot": requested}
-        elif name == "book_service_visit" and confirmed(current_turn["text"]) and doc.get("_visitOffer"):
-            args = doc["_visitOffer"]["arguments"]
         elif name == "create_ticket":
             latest = current_turn["text"]
             previous = next((t["text"] for t in reversed(doc["transcript"]) if t["speaker"] == "agent"), "")

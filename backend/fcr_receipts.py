@@ -28,7 +28,7 @@ def eligible(doc: Doc) -> bool:
             and doc.get("mode") == "live" and case.get("sessionId") == doc.get("id") and verified_profile(doc))
 
 
-async def enqueue(sid: str, queue: str, *, field_receipt: bool = False, phone_phase: str = "") -> None:
+async def enqueue(sid: str, queue: str, *, field_receipt: bool = False, phone_phase: str = "", staff_email: bool = False, visit_work: bool = False) -> None:
     project = os.environ["GOOGLE_CLOUD_PROJECT"]
     location = os.environ["GOOGLE_CLOUD_LOCATION"]
     origin = urlsplit(os.environ["PUBLIC_BASE_URL"])
@@ -44,6 +44,16 @@ async def enqueue(sid: str, queue: str, *, field_receipt: bool = False, phone_ph
             raise ValueError("Invalid telephone task phase.")
         tag = purpose = "phone-handoff-" + phone_phase
         path = "/internal/phone-handoff/" + phone_phase
+    if staff_email:
+        if field_receipt or phone_phase:
+            raise ValueError("A staff update must use its own delivery task.")
+        tag = purpose = "staff-email"
+        path = "/internal/staff-email"
+    if visit_work:
+        if field_receipt or phone_phase or staff_email:
+            raise ValueError("Visit paperwork requires a dedicated receipt task.")
+        tag = purpose = "visit-paperwork"
+        path = "/internal/visit-paperwork"
     name = f"{parent}/tasks/{tag}-{sid}"
     ticket = signed(purpose, sid, 2 * 86400)
     task = {"name": name, "scheduleTime": (datetime.now(UTC) + timedelta(seconds=15)).isoformat(),

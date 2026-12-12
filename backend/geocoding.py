@@ -9,11 +9,9 @@ import time
 from collections import OrderedDict
 from typing import Any
 
-import google.auth
 import httpx
 from fastapi import HTTPException
 from google.auth.exceptions import GoogleAuthError
-from google.auth.transport.requests import Request
 
 from .storage import Doc, Store
 
@@ -52,6 +50,9 @@ def osm_fields(body: Doc) -> dict[str, str]:
 
 
 def google_lookup(lat: float, lng: float, project: str) -> dict[str, str]:
+    import google.auth
+    from google.auth.transport.requests import Request
+
     credentials, _ = google.auth.default(scopes=[SCOPE])
     credentials.refresh(Request())  # type: ignore[no-untyped-call]
     response = httpx.get(f"https://geocode.googleapis.com/v4/geocode/location/{lat:.6f},{lng:.6f}",

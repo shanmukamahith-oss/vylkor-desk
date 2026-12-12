@@ -58,9 +58,7 @@
 .ops-dialog h2 {font-size:1.45rem;line-height:1.2;margin:.9rem 0 .6rem;}
 .ops-dialog .ops-form,.ops-dialog>.button-line {margin-top:1rem;}
 .ops-icon {display:grid;place-items:center;width:3.25rem;height:3.25rem;border-radius:50%;color:var(--green);background:var(--lime);}
-.otp-details,.conference-control {padding:.65rem .8rem;border-radius:.6rem;background:var(--pale);margin:.6rem 0;}
-.conference-control button {padding:.55rem .8rem;color:#fff;background:var(--green);border-radius:.5rem;font-weight:650;}
-.conference-control p {margin:.2rem 0 .5rem;}
+.otp-details {padding:.65rem .8rem;border-radius:.6rem;background:var(--pale);margin:.6rem 0;}
 @media(max-width:960px) {
   .ops-columns {grid-template-columns:minmax(0,1fr);}
   .portal-header .hotline-options {gap:.5rem .8rem;}

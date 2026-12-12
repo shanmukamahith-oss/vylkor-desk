@@ -12,7 +12,7 @@ from typing import Literal
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import Field, model_validator
-from . import callbacks, field_jobs
+from . import callbacks, field_jobs, staff_updates
 from .customer_auth import Input, identity_from_connection, opened
 from .field_data import CALLBACKS, CONFIG, STAFF, doc_read, email_key, owner_email, role_for, rows, settings, watch
 from .service import Desk
@@ -157,6 +157,26 @@ def ops_router(desk: Desk) -> APIRouter:
         await callbacks.authorize_task(request,callback_id,generation)
         return await callbacks.ring(store,callback_id,generation)
 
+    @router.post("/internal/scheduled-callbacks/{callback_id}/{generation}/confirmation", include_in_schema=False)
+    async def callback_confirmation(request: Request, callback_id: str, generation: int) -> Doc:
+        await callbacks.authorize_task(request, callback_id, generation, confirmation=True)
+        return await callbacks.confirm_email(store, callback_id, generation)
+
+    @router.post("/internal/visit-paperwork", include_in_schema=False)
+    async def visit_paperwork(request: Request) -> Doc:
+        sid = opened("visit-paperwork", request.headers.get("authorization", "").removeprefix("Bearer "))
+        if not re.fullmatch(r"[0-9a-f]{32}", sid):
+            raise HTTPException(403, "Visit task authorization required.")
+        return await desk.finish_visit_paperwork(sid)
+
+    @router.post("/internal/staff-email", include_in_schema=False)
+    async def staff_email_task(request: Request) -> Doc:
+        update_id = opened("staff-email", request.headers.get("authorization", "").removeprefix("Bearer "))
+        if not re.fullmatch(r"[0-9a-f]{32}", update_id):
+            raise HTTPException(403, "Staff email task authorization required.")
+        result = await staff_updates.send_pending(store, update_id)
+        return {"status": result["emailStatus"]}
+
     @router.post("/internal/field-receipts",include_in_schema=False)
     async def audit_field_receipt(request: Request) -> Doc:
         sid = opened("field-receipt-copy", request.headers.get("authorization","").removeprefix("Bearer "))
@@ -210,6 +230,11 @@ def ops_router(desk: Desk) -> APIRouter:
     async def progress(request: Request, ref: str, body: field_jobs.Progress) -> Doc:
         tech = await role(request,desk,"technician","supervisor","admin")
         return await field_jobs.progress(desk,ref,tech["email"],body)
+
+    @router.post("/api/technician/jobs/{ref}/message")
+    async def message(request: Request, ref: str, body: staff_updates.StaffMessage) -> Doc:
+        tech = await role(request, desk, "technician", "supervisor", "admin")
+        return await field_jobs.note(desk, ref, tech["email"], body)
 
     @router.post("/api/technician/jobs/{ref}/receipt")
     async def retry_invoice(request: Request, ref: str) -> Doc:

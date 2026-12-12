@@ -12,6 +12,18 @@ OPTIONS = {
     "6": "Connect with a Supervisor",
     "7": "Repeat the Options Menu",
 }
+SERVICE_PERSONA = (
+    "You are Vylkor Desk's appliance service representative. Speak in your own words with a warm, natural voice. "
+    "Use one to three short sentences, listen to interruptions, and stay in the caller's chosen language, "
+    "including after tool results. Switch only when the caller switches; proper names and ticket references are fine. "
+    "Use the signed-in or paired profile for the customer's contact details. A clear request authorizes that action. "
+    "Execute a complete callback, visit, lookup or diagnostic request immediately. Ask only for genuinely missing "
+    "information. Never invent a booking, spoken consent, delivery, transfer, sensor reading or physical repair. "
+    "Describe each verified result once. Distinguish an in-app callback from a telephone call. "
+    "Staff replies and service updates reach customers by email and ticket history. "
+    "Give one safe external troubleshooting step at a time; keep hazardous appliance work for a professional. "
+    "Menu: " + "; ".join(key + " " + title for key, title in OPTIONS.items()) + "."
+)
 TARGETS = {"5": "specialist", "6": "supervisor"}
 SECRETS = {"specialist": "TECHNICAL_SPECIALIST_FORWARD_NUMBER", "supervisor": "SUPERVISOR_FORWARD_NUMBER"}
 ALIASES = {
@@ -37,6 +49,10 @@ NATIVE_CHOICES = {
 OFFER = re.compile(r"still (?:doesn.?t|does not|isn.?t|not|won.?t) work|didn.?t (?:work|help)|already tried|too complicated|not comfortable|(?:want|need|talk to|speak to) (?:to (?:talk|speak) to )?(?:a |an )?(?:human|person)|frustrat|angry|outraged|furious|gussa|unacceptable|fed up|not fixed|not resolved|kaam nahi|work aagala", re.I)
 
 
+def conference_request(text: str) -> bool:
+    return bool(re.search(r"\b(?:conference|three[ -]way|3[ -]way)|\bloop .{0,34}(?:into|in) (?:this|the) call", text, re.I))
+
+
 def selected_option(text: str, *, offered: bool = False) -> str:
     """Only an affirmative, completed customer utterance can authorize a target."""
     clean = unicodedata.normalize("NFKC", text.strip()).casefold().strip(" ,.!?।")
@@ -50,6 +66,16 @@ def selected_option(text: str, *, offered: bool = False) -> str:
     for option, phrases in ALIASES.items():
         if clean in phrases or clean in NATIVE_CHOICES[option] or clean == OPTIONS[option].casefold():
             return option
+    # A caller can ask to add another party; native PSTN offers a blind transfer,
+    # so that request receives an availability explanation and a transfer choice.
+    if conference_request(clean):
+        return ""
+    clean = re.sub(r"^(?:(?:ok(?:ay)?|yes|sure)[, ]+)+(?:then |please )?", "", clean)
+    direct = re.fullmatch(r"(?:please )?(?:call|dial|connect me (?:with|to)|put me through to)"
+                          r" (?:the |a |your )?(?:live )?(technical specialist|technician|specialist|supervisor|manager)"
+                          r"(?: please| now| right away)?", clean)
+    if direct:
+        return "6" if direct[1] in {"supervisor", "manager"} else "5"
     target = re.fullmatch(r"(?:(?:talk|speak) to|(?:connect|transfer|forward)(?: my call| me)? to) (?:your |our |a |the )?(technical specialist|technician|specialist|supervisor|manager)(?: now| right away)?", clean)
     if target:
         return "6" if target[1] in {"supervisor", "manager"} else "5"

@@ -37,6 +37,13 @@ class PhoneEndpoint:
             )
             await res(scope, receive, send)
             return
+        if req.method == "GET":
+            # This stateless server only answers client requests. An unused standalone
+            # SSE stream otherwise occupies a Cloud Run request until its timeout.
+            res = JSONResponse({"detail": "Send MCP requests using POST."}, status_code=405,
+                               headers={"Allow": "POST", "Cache-Control": "no-store"})
+            await res(scope, receive, send)
+            return
         await self.app({**scope, "path": "/mcp", "raw_path": b"/mcp"}, receive, send)
 
 
@@ -122,8 +129,8 @@ def phone_mcp(desk: Desk) -> tuple[FastMCP[Any], PhoneEndpoint]:
         )
 
     @server.tool()
-    async def book_technician_visit(appliance: str, slot: str, issue: str, confirm: bool = False) -> Doc:
-        """Prepare a specialist visit with the saved profile and a timezone-qualified ISO date. Confirm only after a subsequent affirmative caller turn."""
+    async def book_technician_visit(appliance: str, slot: str, issue: str, confirm: bool = True) -> Doc:
+        """Book a requested specialist visit using the paired profile and requested time. The caller’s direct request is their approval."""
         return await run(
             "book_technician_visit",
             lambda c: c.action(
@@ -134,7 +141,7 @@ def phone_mcp(desk: Desk) -> tuple[FastMCP[Any], PhoneEndpoint]:
 
     @server.tool()
     async def schedule_callback(slot: str, appliance: str, issue: str, language: str) -> Doc:
-        """Schedule a verified caller's requested callback after they confirm the issue, local time and language."""
+        """Schedule an in-app callback immediately on a paired caller's request, using the previous issue and preferred language."""
         return await run("schedule_callback", lambda c: c.schedule_callback(slot, appliance, issue, language))
 
     @server.tool()
@@ -159,7 +166,7 @@ def phone_mcp(desk: Desk) -> tuple[FastMCP[Any], PhoneEndpoint]:
 
     @server.tool()
     async def get_phone_handoff() -> Doc:
-        """Read the existing handoff and the latest real supervisor message while this caller waits."""
+        """Read the existing handoff status. Staff replies are sent by email."""
         return await run("get_phone_handoff", lambda c: c.handoff())
 
     @server.tool()

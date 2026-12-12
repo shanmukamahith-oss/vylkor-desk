@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 from decimal import Decimal
 import hmac
+from hashlib import sha256
 import os
 import re
 import secrets
@@ -18,7 +19,7 @@ from vylkor_mcp.http import Gateway, path_id, required_id
 from vylkor_mcp.mail import action_proofs, maps_link, workspace_links
 from vylkor_mcp.live import LiveTools
 from vylkor_mcp.zendesk import Zendesk, ZendeskAccessUnavailable, enabled
-from . import field_mail
+from . import field_mail, staff_updates
 from .customer_auth import Input, key
 from .field_data import doc_read, effect, role_for
 from .storage import Doc, Store, now
@@ -114,8 +115,12 @@ async def assign(store: Store, ref: str, email: str) -> Doc:
             return
         status = row.get("jobStatus") or "Assigned"
         row.update(details, technicianEmail=email, jobStatus=status, status=status, updatedAt=now(),
-                   latestUpdate="Technician assigned.", _otpSalt=salt, _otpFailures=0, _otpLockedUntil=0)
-    return view(await store.resource("bookings", ref, claim), False)
+                   latestUpdate="Technician assigned.", assignmentVersion=row.get("assignmentVersion", 0)+1, _otpSalt=salt, _otpFailures=0, _otpLockedUntil=0)
+    row = await store.resource("bookings", ref, claim)
+    context = await store.get(row["sessionId"])
+    await staff_updates.deliver(store, context, row["ticketId"], ref, "Supervisor", row["jobStatus"],
+                               "A technician has been assigned to your service visit.", "assignment-" + str(row.get("assignmentVersion", 0)))
+    return view(row, False)
 
 
 def cost(value: Decimal | None) -> str:
@@ -157,7 +162,23 @@ async def progress(desk: Desk, ref: str, email: str, body: Progress) -> Doc:
     if body.status == "Resolved":
         await finalize(desk, row)
         row = await doc_read(desk.store,"bookings",ref)
+    else:
+        await staff_updates.deliver(desk.store, await desk.store.get(row["sessionId"]), row["ticketId"], ref,
+                                   "Technician", body.status, "Visit status changed to " + body.status + ".", "progress-" + body.status)
     return view(row, False)
+
+
+async def note(desk: Desk, ref: str, email: str, message: staff_updates.StaffMessage) -> Doc:
+    verify_reference(ref)
+    row = await doc_read(desk.store, "bookings", ref)
+    if not valid(row) or row.get("technicianEmail") != email.casefold():
+        raise HTTPException(404, "Assigned visit unavailable.")
+    if row.get("jobStatus") == "Resolved":
+        raise HTTPException(409, "This service visit is already closed.")
+    event_id = message.requestId or sha256(message.text.encode()).hexdigest()
+    return await staff_updates.deliver(desk.store, await desk.store.get(row["sessionId"]), row["ticketId"], ref,
+                                       "Technician", row["jobStatus"], message.text, "note-" + event_id)
+
 
 
 async def close_zendesk(ticket: Doc, email: str) -> Doc:
@@ -217,7 +238,7 @@ async def finalize(desk: Desk, row: Doc) -> None:
     context = await desk.store.get(row["sessionId"])
     if context.get("customerUid") != row["customerUid"]:
         raise HTTPException(409, "Visit ownership differs from the service call.")
-    email = row["email"]
+    email = staff_updates.require_customer(context)
     def close(ticket: Doc) -> None:
         if ticket.get("customerUid") != row["customerUid"] or ticket.get("sessionId") != row["sessionId"]:
             raise HTTPException(409, "Visit ownership differs from the service ticket.")
@@ -244,6 +265,9 @@ async def finalize(desk: Desk, row: Doc) -> None:
     pending = any(isinstance(result,BaseException) for result in results)
     try:
         accepted = await effect(desk.store,"bookings",ref,"invoice",invoice)
+        await staff_updates.deliver(desk.store, context, row["ticketId"], ref, "Technician", "Resolved",
+                                   "Your technician completed the visit and verified your service completion code.",
+                                   "progress-Resolved", receipt=accepted)
         if accepted.get("receiptHtmlSha256") and accepted.get("zendeskTicketId") and (queue := os.getenv("VYLKOR_FCR_TASK_QUEUE")):
             from .fcr_receipts import enqueue
             async def queue_receipt() -> Doc:
@@ -285,6 +309,9 @@ async def handoff_confirmation(desk: Desk, context: Doc) -> None:
           "handoff-final-"+sid, "Your service team has completed your handoff. Your case and service records are included below.",
           fields,items,binding=ticket)
     receipt = await effect(desk.store,"vylkor_resolutions",sid,"final_confirmation",final_mail)
+    await staff_updates.case_update(desk.store, context, "Resolved",
+                                    "Your service team has completed your handoff. Your case and service records are included below.",
+                                    "resolved", receipt=receipt)
     await desk.store.update(sid,lambda d:d.update(finalConfirmation={"status":"accepted","messageId":receipt["messageId"],
                       "reference":ticket["ticketId"],"workflow":"human-resolution"}))
 

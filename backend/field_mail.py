@@ -8,6 +8,7 @@ from email.message import EmailMessage
 import httpx
 
 from hashlib import sha256
+from vylkor_mcp.common import ToolError
 from vylkor_mcp.first_contact import receipt_html_proof
 from vylkor_mcp.http import Gateway
 from vylkor_mcp.mail import OPERATIONS_CC, format_receipt, mailbox, message_headers, send_message
@@ -27,16 +28,20 @@ def portal_links() -> list[tuple[str, str]]:
 
 async def send(email: str, subject: str, message_id: str, intro: str, fields: list[tuple[str, str]],
                links: list[tuple[str, str]], *, ics: bytes | None = None, primary: tuple[str, str] | None = None,
-               binding: Doc | None = None, invoice: bool = False) -> Doc:
+               binding: Doc | None = None, invoice: bool = False, optional_thread: bool = False) -> Doc:
     thread = None
     if binding and binding.get("zendeskTicketId"):
         from vylkor_mcp.zendesk import Zendesk, ZendeskAccessUnavailable, enabled
         if enabled():
             try:
                 async with httpx.AsyncClient(timeout=12) as client:
-                    thread = await Zendesk(client).mail_thread(binding,email,binding["zendeskExternalId"])
+                    thread = await Zendesk(client).mail_thread(binding,email,binding.get("zendeskExternalId", ""))
             except ZendeskAccessUnavailable:
                 pass
+            except (ToolError, httpx.RequestError):
+                # A written staff update can use its verified local ticket if the Zendesk thread cannot be confirmed.
+                if not optional_thread:
+                    raise
     message = EmailMessage()
     message_headers(message, email, subject, message_id, thread)
     tenant = os.getenv("ZENDESK_SUBDOMAIN", "").strip() or "hcltechnologies-17985"

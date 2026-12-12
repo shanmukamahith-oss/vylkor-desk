@@ -10,8 +10,8 @@ class Capture16k extends AudioWorkletProcessor {
     this.noise = false
     this.randomState = 51197
     this.road = 0
-    // A second-order 160 Hz high-pass removes motor rumble before near-end
-    // speech detection and uplink. Its coefficients use the resampled 16 kHz rate.
+    // A second-order 160 Hz high-pass removes motor rumble from the
+    // caller’s uplink. Its coefficients use the resampled 16 kHz rate.
     const w = 2 * Math.PI * 160 / 16000
     const c = Math.cos(w), a = Math.sin(w) / Math.SQRT2
     this.hpGain = (1 + c) / (2 * (1 + a))
@@ -61,18 +61,14 @@ class Capture16k extends AudioWorkletProcessor {
 }
 registerProcessor('vylkor-capture-16k', Capture16k)
 
-// Pass samples through unchanged. Confirm actual silence at the render graph after a local interruption.
+// Pass samples through unchanged. Confirm actual silence at the render graph after Gemini signals an interruption.
 class CutoffMeter extends AudioWorkletProcessor {
   constructor() {
     super()
     this.lastAudible = -Infinity
     this.probe = null
     this.renderReady = false
-    this.reportLevel = false
-    this.peak = 0
-    this.nextLevel = 0
     this.port.onmessage = ({data}) => {
-      if (typeof data?.reportLevel === 'boolean') this.reportLevel = data.reportLevel
       if (Number.isFinite(data?.onset) && Number.isFinite(data?.cut)) {
         this.probe = {...data, recent: this.lastAudible >= data.onset - .12}
       }
@@ -88,16 +84,10 @@ class CutoffMeter extends AudioWorkletProcessor {
     if (input) output.set(input)
     for (let i = 0; i < output.length; i++) {
       const amplitude = Math.abs(output[i])
-      if (this.reportLevel && amplitude > this.peak) this.peak = amplitude
       if (amplitude > .0005) {
         this.lastAudible = (currentFrame + i) / sampleRate
         if (this.probe) this.probe.recent = true
       }
-    }
-    if (this.reportLevel && currentTime >= this.nextLevel) {
-      this.port.postMessage({renderPeak: this.peak})
-      this.nextLevel = currentTime + .125
-      this.peak = 0
     }
     const p = this.probe
     if (p && currentTime >= p.cut + .008 && currentTime - this.lastAudible >= .008) {

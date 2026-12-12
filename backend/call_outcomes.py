@@ -19,9 +19,13 @@ def public_outcome(case: Doc) -> str:
     return "Technical specialist handoff requested" if case["reason"] == "TECHNICAL_SPECIALIST" else "Supervisor review requested"
 
 
+def service_ticket_id(session_id: str, case: Doc) -> str:
+    return "VKT-" + fingerprint(session_id, "technical-handoff" if case.get("independent") else "case")[:14].upper()
+
+
 async def upsert_service_ticket(store: Store, context: Doc, case: Doc) -> Doc:
     sid = context["id"]
-    key = "VKT-" + fingerprint(sid, "technical-handoff" if case.get("independent") else "case")[:14].upper()
+    key = service_ticket_id(sid, case)
     owner = context.get("customerUid", "")
     def update(row: Doc) -> None:
         if (row and row.get("sessionId") == sid and row.get("customerUid") == "" and owner

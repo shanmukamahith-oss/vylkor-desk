@@ -9,8 +9,9 @@ from contextlib import aclosing, suppress
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, Field
 
+from . import staff_updates
+from .call_outcomes import service_ticket_id, verified_profile
 from .customer_auth import identity_from_connection, is_supervisor
 from .service import Desk
 from .storage import Doc
@@ -60,10 +61,6 @@ def inbox_item(row: Doc) -> Doc:
     return {**row, "ref": row["reference"], "status": "taken" if row["status"] == "accepted" else row["status"],
             "summary": row.get("summary") or row["route"],
             "risks": row.get("risks", [])}
-
-
-class Reply(BaseModel):
-    text: str = Field(min_length=1, max_length=2000)
 
 
 def supervisor_router(desk: Desk) -> APIRouter:
@@ -128,12 +125,16 @@ def supervisor_router(desk: Desk) -> APIRouter:
         except KeyError:
             raise HTTPException(404,"Escalation unavailable.") from None
 
-    def detail(session: Doc) -> Doc:
-        return {"item": own_rows(session)[0], "session": session}
+    async def detail(session: Doc) -> Doc:
+        case = session["escalation"]
+        known = verified_profile(session)
+        updates = (await staff_updates.history(desk.store, session["customerUid"], service_ticket_id(session["id"], case))
+                   if known else [])
+        return {"item": own_rows(session)[0], "session": session, "canEmail": known, "updates": updates}
 
     @router.get("/escalations/{ref}")
     async def inspect(ref: str, request: Request) -> Doc:
-        return detail(await lookup(ref, request))
+        return await detail(await lookup(ref, request))
 
     @router.get("/escalations/{ref}/events")
     async def case_events(ref: str, request: Request) -> StreamingResponse:
@@ -148,21 +149,27 @@ def supervisor_router(desk: Desk) -> APIRouter:
                         break
                     if case.get("reference") != ref or not can_handle(staff,case):
                         break
-                    yield detail(current)
+                    yield await detail(current)
         return event_stream(updates(),request,lambda event: event["item"]["status"] == "resolved")
 
     @router.post("/escalations/{ref}/takeover")
     async def accept(ref: str, request: Request) -> Doc:
         session = await lookup(ref, request)
-        return detail(await desk.takeover(session["id"],case_reason=session["escalation"]["reason"]))
+        staff_updates.require_customer(session)
+        updated = await desk.takeover(session["id"], case_reason=session["escalation"]["reason"])
+        await staff_updates.case_update(desk.store, updated, "Accepted", "Your service team accepted this case for email follow-up.", "accepted")
+        return await detail(updated)
 
     @router.post("/escalations/{ref}/message")
-    async def reply(ref: str, body: Reply, request: Request) -> Doc:
+    async def reply(ref: str, body: staff_updates.StaffMessage, request: Request) -> Doc:
         session = await lookup(ref, request)
-        return detail(await desk.supervisor_text(session["id"], body.text, case_reason=session["escalation"]["reason"]))
+        updated = await desk.supervisor_text(session["id"], body.text, request_id=body.requestId,
+                                             case_reason=session["escalation"]["reason"])
+        return await detail(updated)
 
     @router.post("/escalations/{ref}/resolve")
     async def resolve(ref: str, request: Request) -> Doc:
         session = await lookup(ref, request)
-        return detail(await desk.resolve(session["id"],case_reason=session["escalation"]["reason"]))
+        staff_updates.require_customer(session)
+        return await detail(await desk.resolve(session["id"],case_reason=session["escalation"]["reason"]))
     return router

@@ -56,3 +56,12 @@ async def test_safety_phone_prepares_mandatory_supervisor_transfer(monkeypatch):
     outcome=await call.caller_turn("My appliance is sparking and smoke is coming out.","")
     assert outcome["prepareTransfer"]=="supervisor"
     assert (await call.prepare_transfer())["transferStatus"]=="transfer_requested"
+
+
+def test_reported_three_way_request_and_following_blind_transfer_are_distinct():
+    from backend.call_menu import conference_request
+    for line in ("Can you loop supervisor into this call? I mean, keep supervisor in this conference.",
+                 "No, no, no. Add him in the conference. Add supervisor in the conference."):
+        assert conference_request(line) and not selected_option(line)
+    assert selected_option("Okay, okay then call live technical specialist.") == "5"
+    assert not selected_option("Don't call a technical specialist.")

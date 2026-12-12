@@ -189,3 +189,43 @@ async def test_latest_booking_preserves_type_among_newer_unrelated_cases(desk):
     assert {r["ticketId"] for r in result["records"]} == {"VKT-OLDER"}
     exact = await desk.invoke(session,"get_ticket_status",{"ticket_id":"VKT-NEW0"})
     assert exact["found"] and "Assigned to" not in exact["confirmation"]
+
+
+async def test_direct_visit_queues_one_idempotent_paperwork_job_after_booking(desk, monkeypatch):
+    import backend.service as service
+    from unittest.mock import AsyncMock
+    monkeypatch.setenv("VYLKOR_FCR_TASK_QUEUE", "demo-receipts")
+    enqueued = AsyncMock()
+    monkeypatch.setattr(service, "enqueue_receipt", enqueued)
+    names = []
+    async def run(self, name, args, sid):
+        names.append(name)
+        return {
+            "book_dispatch": {"eventId":"calendar-visit", "ticketId":args.get("ticketId"), "slot":args.get("slot"),
+                              "url":"https://calendar.example.invalid/visit"},
+            "publish_visit_reference": {"eventId":"reference", "url":"https://calendar.example.invalid/ref"},
+            "append_ledger":{"rowNumber":5, "updatedRange":"Service!A5:F5"},
+            "create_service_document":{"documentId":"report"},
+            "generate_slides":{"presentationId":"week"},
+            "send_dispatch":{"messageId":"dispatch"},
+            "send_receipt":{"messageId":"receipt"}
+        }[name]
+    monkeypatch.setattr(ToolHub, "execute", run)
+    sid = (await desk.create(customer_profile=PROFILE))["id"]
+    text = "Please book a technician for my television on 2099-02-11 at 10 AM."
+    await desk.input_text(sid, text, "customer-request")
+    receipt = await desk.book_requested_visit(sid, {"slot":"2001-02-11T15:00:00+05:30", "appliance":"television"},
+                                              "customer-request", text)
+    assert receipt["bookingVerified"] and receipt["workspaceStatus"] == "pending" and receipt["slot"] == SLOT
+    assert names == ["book_dispatch"] and not receipt.get("messageId")
+    enqueued.assert_awaited_once_with(sid, "demo-receipts", visit_work=True)
+    await desk.store.update(sid, lambda doc: doc.update(status="completed"))
+    assert await desk.finish_visit_paperwork(sid) == {"status":"complete"}
+    assert await desk.finish_visit_paperwork(sid) == {"status":"complete"}
+    assert set(names) == {"book_dispatch", "publish_visit_reference", "append_ledger", "create_service_document",
+                          "generate_slides", "send_dispatch", "send_receipt"} and len(names) == 7
+    current = await desk.store.get(sid)
+    assert current["_visitWork"]["state"] == "complete" and current["finalConfirmation"]["messageId"] == "receipt"
+    with pytest.raises(DeskError):
+        await desk.invoke(sid, "send_receipt", {"ticketId":"some-other-ticket", "slot":SLOT},
+                          _within_booking=True, _receipt_work=True)

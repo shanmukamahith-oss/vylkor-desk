@@ -17,7 +17,7 @@ if TYPE_CHECKING:
 Doc = dict[str, Any]
 Change = Callable[[Doc], None]
 FIELDS = ("calls", "completed", "knownOutcomes", "fixed", "latencySum", "latencyCount")
-RESOURCE_COLLECTIONS = {"vylkor_voice_lanes", "tickets", "bookings", "vylkor_dispatch_slots", "appliances", "appliance_diagnostics",
+RESOURCE_COLLECTIONS = {"vylkor_staff_updates", "tickets", "bookings", "vylkor_dispatch_slots", "appliances", "appliance_diagnostics",
                         "vylkor_admin", "vylkor_resolutions", "vylkor_staff", "scheduled_callbacks", "users", "vylkor_phone_activity", "vylkor_phone_codes", "vylkor_geocode_limits"}
 
 
@@ -110,7 +110,7 @@ def customer_history(uid: str, rows: list[tuple[str, Doc]], reference: str | Non
         history.append({
             "kind": {"tickets":"ticket", "bookings":"booking", "escalations":"escalation"}[collection],
             **({"callerConnected": row["callerConnected"]} if collection == "escalations" and "callerConnected" in row else {}),
-            **{k:row[k] for k in ("ticketId","reference","slot","appliance","assignedSpecialist","zendeskTicketId","zendeskTenant","zendeskExternalId") if row.get(k)},
+            **{k:row[k] for k in ("ticketId","reference","slot","appliance","assignedSpecialist","workspaceStatus","zendeskTicketId","zendeskTenant","zendeskExternalId") if row.get(k)},
             "status":row.get("status") or row.get("state", "open"),
             "queue":row.get("queue") or row.get("route") or "",
             "latestUpdate":row.get("latestUpdate") or row.get("issue") or row.get("confirmation", ""),

@@ -154,11 +154,6 @@ def create_app(store: Store | None = None) -> FastAPI:
         await reserve_customer_call(desk.store, check_only=True)
         return await desk.create(dialect, live=True, customer_profile={**profile, "uid": identity["uid"], "email": identity["email"]})
 
-    @api.post("/api/me/escalations/{reference}/rejoin")
-    async def rejoin(reference: str, request: Request) -> Doc:
-        identity = await identity_from_connection(request, desk.store)
-        return await desk.rejoin(reference, identity["uid"])
-
     @api.get("/api/sessions/{session_id}")
     async def read_call(session_id: Annotated[str, Depends(owner)]) -> Doc:
         return await desk.get(session_id)

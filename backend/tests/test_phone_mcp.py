@@ -65,6 +65,9 @@ def test_authenticated_streamable_mcp_and_phone_ownership(monkeypatch):
             return result["structuredContent"]
 
         assert rpc("tools/list", {}, {}).status_code == 401
+        assert client.get("/mcp").status_code == 401
+        idle_stream = client.get("/mcp", headers={"X-Vylkor-MCP-Key": KEY, "Accept": "text/event-stream"})
+        assert idle_stream.status_code == 405 and idle_stream.headers["allow"] == "POST"
         init = rpc(
             "initialize",
             {
@@ -124,17 +127,13 @@ def test_anonymous_high_refund_in_supervisor_inbox(monkeypatch):
         assert case["queue"] == "Billing & Refund Supervisor"
         path = "/api/supervisor/escalations/" + case["reference"]
         assert client.get("/api/supervisor/inbox").json()["items"][0]["ref"] == case["reference"]
-        assert client.post(path + "/takeover", json={}, headers=portal).status_code == 200
-        assert (
-            client.post(path + "/message", json={"text": "I can hear you."}, headers=portal).status_code
-            == 200
-        )
+        detail = client.get(path).json()
+        assert detail["canEmail"] is False and detail["updates"] == []
+        denied = client.post(path + "/takeover", json={}, headers=portal)
+        assert denied.status_code == 409 and "verified email" in denied.json()["detail"]
+        assert client.post(path + "/message", json={"text":"Private case update"}, headers=portal).status_code >= 400
         held = call("get_phone_handoff", {})
-        assert (
-            held["supervisorMessage"] == "I can hear you."
-            and held["supervisorMessageId"]
-            and held["callerConnected"]
-        )
+        assert not held.get("supervisorMessage") and held["callerConnected"]
         assert call("end_phone_call", {})["callerConnected"] is False
 
 

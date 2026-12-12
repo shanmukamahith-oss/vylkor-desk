@@ -13,8 +13,6 @@
 !frontend/public/**
 !backend/
 !backend/*.py
-!backend/call_audio/
-!backend/call_audio/*.wav
 !mcp-servers/
 !mcp-servers/vylkor_mcp/
 !mcp-servers/vylkor_mcp/**

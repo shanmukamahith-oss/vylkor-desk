@@ -9,6 +9,11 @@ from backend.supervisor import supervisor_router
 @pytest.mark.parametrize("operator", [True, False])
 def test_supervisor_role_and_case_takeover(monkeypatch,operator):
     import asyncio
+    from unittest.mock import AsyncMock
+    mail = AsyncMock(return_value={"messageId":"gmail-accepted"})
+    monkeypatch.setattr("backend.field_mail.send", mail)
+    for key in ("GOOGLE_SHEET_ID","GOOGLE_SLIDES_ID","GOOGLE_PROOF_FOLDER_ID"):
+        monkeypatch.setenv(key,"fixture")
     service=Desk(MemoryStore())
     state=asyncio.run(service.create(customer_profile={"uid":"customer","email":"customer@example.com"}))
     asyncio.run(service.input_text(state["id"],"I want a refund of ₹6500"))
@@ -27,8 +32,12 @@ def test_supervisor_role_and_case_takeover(monkeypatch,operator):
             return
         assert inbox.json()["items"][0]["ref"]==case["reference"]
         assert client.post(base+"/takeover").json()["item"]["status"]=="taken"
-        assert client.post(base+"/message",json={"text":"I have your handoff."}).json()["session"]["transcript"][-1]["speaker"]=="supervisor"
-        assert client.post(base+"/resolve").json()["item"]["status"]=="resolved"
+        detail=client.post(base+"/message",json={"text":"I have your handoff."}).json()
+        assert detail["updates"][0]["message"]=="I have your handoff." and detail["updates"][0]["emailStatus"]=="accepted"
+        assert all(line["speaker"]!="supervisor" for line in detail["session"]["transcript"])
+        resolved=client.post(base+"/resolve").json()
+        assert resolved["item"]["status"]=="resolved" and resolved["updates"][0]["status"]=="Resolved"
+        assert mail.await_count==3 and all(call.args[0]=="customer@example.com" for call in mail.await_args_list)
 
 
 def test_booking_ticket_links_are_supervisor_only_tenant_scoped_and_pageable(monkeypatch):

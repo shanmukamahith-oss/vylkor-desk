@@ -49,16 +49,16 @@ async def settings(store: Store) -> Doc:
     return {**DEFAULTS, **await doc_read(store, CONFIG, "settings")}
 
 
-def query(store: FirestoreStore, collection: str, field: str | None, value: str | None, limit: int) -> Any:
+def query(store: FirestoreStore, collection: str, field: str | None, value: str | None, limit: int | None) -> Any:
     result: Any = store.client.collection(collection)
     if field:
         from google.cloud.firestore_v1.base_query import FieldFilter
         result = result.where(filter=FieldFilter(field, "==", value))
-    return result.limit(limit)
+    return result.limit(limit) if limit is not None else result
 
 
 async def rows(store: Store, collection: str, field: str | None = None, value: str | None = None,
-               limit: int = 500) -> list[Doc]:
+               limit: int | None = 500) -> list[Doc]:
     if isinstance(store, MemoryStore):
         return [deepcopy(data) for (kind, _), data in store.resources.items()
                 if kind == collection and (field is None or data.get(field) == value)][:limit]

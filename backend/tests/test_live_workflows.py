@@ -53,7 +53,9 @@ async def test_routing_inbox_and_takeover_stream_across_service_instances(phrase
     assert (await second.escalation_by_reference(first_ref))["revision"] == wait["revision"]
     taken = await second.takeover(sid)
     assert taken["escalation"]["status"] == "accepted"
-    assert (await live.supervisor_text(sid, "I am reviewing this."))["transcript"][-1]["speaker"] == "supervisor"
+    from fastapi import HTTPException
+    with pytest.raises(HTTPException, match="verified email"):
+        await live.supervisor_text(sid, "I am reviewing this.")
     await second.resolve(sid)
     assert (await live.inbox())[0]["status"] == "resolved"
     await stream.aclose()

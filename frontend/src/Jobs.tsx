@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { BellRing, Check, CheckCircle2, ClipboardList, MapPinned, Phone } from "lucide-react";
 import { safeProofUrl } from "./Proof";
@@ -16,6 +16,9 @@ function Stepper({ status }: { status: string }) {
 }
 function TechnicianJob({ job, onChanged }: { job: Job; onChanged: () => void }) {
   const [otp, setOtp] = useState("");
+  const [note, setNote] = useState("");
+  const [mailState, setMailState] = useState("");
+  const draft = useRef({text: "", id: ""});
   const [parts, setParts] = useState(String(job.partsCost ?? 0));
   const [service, setService] = useState(String(job.serviceCost ?? 0));
   const [error, setError] = useState("");
@@ -36,6 +39,18 @@ function TechnicianJob({ job, onChanged }: { job: Job; onChanged: () => void }) 
     } catch (e) { setError(errorMessage(e)); }
     finally { setBusy(false); }
   }
+  async function emailCustomer(e: FormEvent) {
+    e.preventDefault();
+    if (busy || !note.trim()) return;
+    setBusy(true); setMailState("");
+    if (draft.current.text !== note) draft.current = {text: note, id: crypto.randomUUID()};
+    try {
+      await request("/api/technician/jobs/" + encodeURIComponent(job.reference) + "/message", {
+        data: {text: note, requestId: draft.current.id}
+      });
+      setMailState("Email sent to the customer."); setNote(""); draft.current = {text: "", id: ""};
+    } catch (err) { setMailState(errorMessage(err)); } finally { setBusy(false); }
+  }
   async function retryReceipt() {
     if (busy) return;
     setBusy(true); setError("");
@@ -50,6 +65,11 @@ function TechnicianJob({ job, onChanged }: { job: Job; onChanged: () => void }) 
     <div className="button-line">{job.phone && /^\+[1-9]\d{7,14}$/.test(job.phone) && <a className="neutral-btn" href={"tel:" + job.phone}>
       <Phone size={15}/>Call customer</a>}{maps && <a href={maps} target="_blank" rel="noreferrer" className="neutral-btn"><MapPinned size={15}/>Navigate in Google Maps</a>}</div>
     <Stepper status={job.status}/>
+    {next && <form className="ops-form" onSubmit={emailCustomer}>
+      <label>Customer email update<textarea maxLength={2000} value={note} onChange={e => setNote(e.target.value)} required/></label>
+      <button type="submit" disabled={busy || !note.trim()} className="neutral-btn">Email customer</button>
+      {mailState && <p role="status">{mailState}</p>}
+    </form>}
     {job.status === "Resolved" && job.receiptStatus === "pending" &&
       <div className="note"><p>Workspace updates pending.</p><button className="neutral-btn" onClick={() => void retryReceipt()} disabled={busy}>
         {busy ? "Retrying…" : "Retry service receipt"}</button>{error && <p role="alert">{error}</p>}</div>}
@@ -83,12 +103,12 @@ export function Technician({ initialRef }: { initialRef: string }) {
   const [queue, setQueue] = useState(!!initialRef);
   const [waiting, setWaiting] = useState("");
   return <>
-    <div className="page-intro"><h1>Technician portal</h1><p>Manage your assigned visits and join callers in the technical specialist queue.</p></div>
+    <div className="page-intro"><h1>Technician portal</h1><p>Manage assigned visits and email customers about their cases.</p></div>
     <div className="ops-tabs" aria-label="Technician views"><button aria-pressed={!queue} onClick={() => setQueue(false)}>Assigned visits</button>
       <button aria-pressed={queue} onClick={() => setQueue(true)}>Technical specialist queue</button></div>
     <div hidden={!queue}><Supervisor initialRef={initialRef} technician onWaiting={setWaiting}/></div>
     {!queue && <>
-      {waiting && <div className="handoff-note" role="status"><BellRing size={19}/><div><strong>Incoming technical specialist call</strong>
+      {waiting && <div className="handoff-note" role="status"><BellRing size={19}/><div><strong>New technical specialist case</strong>
         <p>{waiting}</p></div><button className="neutral-btn" onClick={() => setQueue(true)}>Open queue</button></div>}
       {jobs.error && <p className="error-text" role="alert">{jobs.error}</p>}
       {!jobs.data ? !jobs.error && <p>Loading assigned visits…</p> : !jobs.data.items.length ? <section className="card ops-card">

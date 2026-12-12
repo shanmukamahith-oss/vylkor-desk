@@ -15,8 +15,6 @@ from urllib.parse import urlsplit
 
 from fastapi import APIRouter, HTTPException, Request, Response
 from google.auth import exceptions as google_errors
-from google.auth.transport.requests import Request as GoogleRequest
-from google.oauth2 import id_token
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from starlette.requests import HTTPConnection
 
@@ -141,6 +139,9 @@ async def identity_from_connection(conn: HTTPConnection, store: Store, *, refres
 
 
 def verify_credential(credential: str, audience: str, nonce: str) -> Doc:
+    from google.auth.transport.requests import Request as GoogleRequest
+    from google.oauth2 import id_token
+
     try:
         claims = id_token.verify_oauth2_token(credential, GoogleRequest(), audience)  # type: ignore[no-untyped-call]
     except google_errors.TransportError:
@@ -255,6 +256,13 @@ def auth_router(store: Store) -> APIRouter:
     async def history(request: Request) -> Doc:
         user = await identity_from_connection(request, store)
         rows = await store.read_customer_records(user["uid"])
+        from .staff_updates import history as staff_history
+        updates: dict[str, list[Doc]] = {}
+        for update in await staff_history(store, user["uid"]):
+            updates.setdefault(update["ticketId"], []).append(update)
+        for row in rows:
+            if row["kind"] == "ticket" and row.get("ticketId") in updates:
+                row["staffUpdates"] = updates[row["ticketId"]]
         return {plural: [r for r in rows if r.get("kind") == singular][:100] for singular, plural in
                 (("ticket", "tickets"), ("booking", "bookings"), ("escalation", "escalations"))}
 

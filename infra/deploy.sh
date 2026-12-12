@@ -12,9 +12,8 @@ repo=vylkor-desk
 receipt_queue=vylkor-fcr-receipts
 runtime="vylkor-runtime@${project}.iam.gserviceaccount.com"
 builder="vylkor-builder@${project}.iam.gserviceaccount.com"
-apis=(pubsub.googleapis.com ces.googleapis.com dialogflow.googleapis.com run.googleapis.com cloudbuild.googleapis.com artifactregistry.googleapis.com firestore.googleapis.com aiplatform.googleapis.com secretmanager.googleapis.com calendar-json.googleapis.com gmail.googleapis.com sheets.googleapis.com drive.googleapis.com docs.googleapis.com slides.googleapis.com bigquery.googleapis.com geocoding-backend.googleapis.com cloudtasks.googleapis.com)
+apis=(ces.googleapis.com dialogflow.googleapis.com run.googleapis.com cloudbuild.googleapis.com artifactregistry.googleapis.com firestore.googleapis.com aiplatform.googleapis.com secretmanager.googleapis.com calendar-json.googleapis.com gmail.googleapis.com sheets.googleapis.com drive.googleapis.com docs.googleapis.com slides.googleapis.com bigquery.googleapis.com geocoding-backend.googleapis.com cloudtasks.googleapis.com)
 cloud() { gcloud --quiet --account="$account" --project="$project" "$@"; }
-source infra/conference_iam.sh
 ensure_receipt_queue() {
   local names action=create
   names="$(cloud tasks queues list --location="$region" --format='value(name.basename())')"
@@ -150,7 +149,6 @@ if [[ "$1" = build ]]; then
   exit 0
 fi
 ensure_receipt_queue
-ensure_conference
 if [[ -z "${VYLKOR_US_HOTLINE:-}" ]] && grep -Fxq "$service" <<< "$services"; then
   VYLKOR_US_HOTLINE="$(cloud run services describe "$service" --region="$region" --format=json | python3 -c 'import json,sys; e=json.load(sys.stdin)["spec"]["template"]["spec"]["containers"][0].get("env",[]); print(next((v.get("value","") for v in e if v["name"]=="VYLKOR_US_HOTLINE"),""))')"
   export VYLKOR_US_HOTLINE
@@ -221,5 +219,5 @@ optional_group INDIA_HOTLINE_NUMBER
 optional_group SDM_PROJECT_ID SDM_CLIENT_ID SDM_CLIENT_SECRET SDM_REFRESH_TOKEN SDM_DEVICE_MAP
 cloud run deploy "$service" --image="$image" --region="$region" --service-account="$runtime" \
   --allow-unauthenticated --min=0 --max=2 --min-instances=0 --max-instances=2 --cpu=1 --memory=512Mi \
-  --concurrency=40 --timeout=300 --cpu-throttling --cpu-boost --startup-probe=httpGet.path=/healthz,periodSeconds=1,timeoutSeconds=1,failureThreshold=120 --env-vars-file="$tmpdir/env.json" --remove-secrets="$remove_bindings" --update-secrets="$bindings" --labels=app=vylkor-desk
+  --execution-environment=gen1 --concurrency=40 --timeout=300 --cpu-throttling --cpu-boost --startup-probe=httpGet.path=/healthz,periodSeconds=1,timeoutSeconds=1,failureThreshold=120 --env-vars-file="$tmpdir/env.json" --remove-secrets="$remove_bindings" --update-secrets="$bindings" --labels=app=vylkor-desk
 cloud run services describe "$service" --region="$region" --format='value(status.url)'

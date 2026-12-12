@@ -4,16 +4,13 @@ import {
   errorMessage,
   request,
   visitTime,
-  waitingCallReference,
 } from "./session";
 import type { Records, RecordItem } from "./session";
 
 export default function History({
   onService,
-  onRejoin,
 }: {
   onService: () => void;
-  onRejoin: (reference: string) => void;
 }) {
   const [records, setRecords] = useState<Records | null>(null),
     [error, setError] = useState(""),
@@ -37,7 +34,6 @@ export default function History({
   ] as const;
   const render = (item: RecordItem, index: number) => {
     const id = item.ticketId || item.reference || item.id || "";
-    const waiting = item.kind === "escalation" && waitingCallReference(item);
     return (
       <li key={[id, index].join("-")}>
         <div>
@@ -52,6 +48,12 @@ export default function History({
           {item.latestUpdate && typeof item.latestUpdate === "string" && (
             <small>{item.latestUpdate}</small>
           )}
+          {!!item.staffUpdates?.length && <details><summary>Staff updates ({item.staffUpdates.length})</summary>
+            {item.staffUpdates.map((update, i) => <div key={i}>
+              <strong>{update.team} · {update.status}</strong><p style={{whiteSpace: "pre-wrap"}}>{update.message}</p>
+              <small>{visitTime(update.createdAt)} · {update.emailStatus === "accepted" ? "Emailed" : "Email pending"}</small>
+            </div>)}
+          </details>}
         </div>
         <div className="record-status">
           <span className="status-pill">
@@ -59,11 +61,6 @@ export default function History({
           </span>
           {(item.updatedAt || item.createdAt) && (
             <small>{visitTime(item.updatedAt || item.createdAt)}</small>
-          )}
-          {waiting && (
-            <button className="text-btn" onClick={() => onRejoin(waiting)}>
-              Rejoin waiting call
-            </button>
           )}
         </div>
       </li>

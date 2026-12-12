@@ -255,13 +255,7 @@ function Portal({
           {page === "technician" && technician && <Technician initialRef={new URLSearchParams(location.search).get("escalation") || ""}/>}
           {page === "device-node" && <DeviceNode />}
           {page === "tickets" && (<>
-            <History
-              onService={() => go("desk")}
-              onRejoin={(reference) => {
-                go("desk");
-                callPanel.current?.rejoin(reference);
-              }}
-            />
+            <History onService={() => go("desk")}/>
             <CustomerJobs/>
             <CallbackList items={rows} error={callbacks.error} onReschedule={setEditing} onAnswer={answer}/>
           </>)}

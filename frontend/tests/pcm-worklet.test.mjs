@@ -55,19 +55,23 @@ test('a short last packet plays without waiting forever for 70ms', () => {
   assert.ok(Math.abs(audible / 44100 - .023) < .0001)
 })
 
-test('operator level reflects the actual post-mute speaker samples', () => {
+test('cutoff probe measures actual render silence only after the server interrupt', () => {
   let meter
   const messages = []
   const realm = {sampleRate: 48000, currentFrame: 0, currentTime: 0,
     AudioWorkletProcessor: class { port = {postMessage: x => messages.push(x)} },
     registerProcessor(name, Type) { if (name === 'vylkor-cutoff-meter') meter = new Type() }}
   runInNewContext(source, realm)
-  meter.port.onmessage({data: {reportLevel: true}})
   const out = new Float32Array(128), tone = new Float32Array(128).fill(.25)
   meter.process([[tone]], [[out]])
   assert.ok(out.every(s => s === .25))
-  assert.equal(messages.at(-1).renderPeak, .25)
-  realm.currentTime = .15
+  assert.equal(messages.filter(m => m.cutoffMs !== undefined).length, 0)
+  realm.currentTime = 128 / 48000
+  realm.currentFrame = 128
+  meter.port.onmessage({data: {onset: realm.currentTime, cut: realm.currentTime + .003}})
+  realm.currentTime = .016
+  realm.currentFrame = 768
   meter.process([[new Float32Array(128)]], [[out]])
-  assert.equal(messages.at(-1).renderPeak, 0)
+  assert.ok(out.every(s => s === 0))
+  assert.ok(Number.isFinite(messages.at(-1).cutoffMs))
 })

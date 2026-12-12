@@ -237,6 +237,23 @@ async def ready_for_delivery(store: Store, row: Doc) -> Doc:
     return await doc_read(store, CALLBACKS, row["id"])
 
 
+class SupersededNotice(Exception):
+    """The scheduled time or ring status changed before the email was claimed."""
+
+
+async def deliver_notice(store: Store, row: Doc, *, ready: bool) -> Doc:
+    generation = row["generation"]
+    def current(doc: Doc) -> None:
+        if doc.get("generation") != generation or (ready and doc.get("status") != "ringing"):
+            raise SupersededNotice
+    name = ("ready-" if ready else "confirmation-") + str(generation)
+    try:
+        await effect(store, CALLBACKS, row["id"], name, lambda: notify(row, ready), before_claim=current)
+    except SupersededNotice:
+        return {"status":"superseded"}
+    return {"status":"accepted"}
+
+
 async def confirm_email(store: Store, callback_id: str, generation: int) -> Doc:
     row = await doc_read(store, CALLBACKS, callback_id)
     if row.get("generation") != generation:
@@ -246,8 +263,7 @@ async def confirm_email(store: Store, callback_id: str, generation: int) -> Doc:
         return {"status":"superseded"}
     if not row.get("calendarUrl"):
         raise HTTPException(503, "The matching Calendar appointment is not ready.")
-    await effect(store, CALLBACKS, callback_id, f"confirmation-{generation}", lambda: notify(row, False))
-    return {"status":"accepted"}
+    return await deliver_notice(store, row, ready=False)
 
 
 async def provision(store: Store, row: Doc, *, defer_notice: bool = False) -> Doc:
@@ -306,9 +322,17 @@ async def reschedule(store: Store, uid: str, i: str, slot: str, *, defer_notice:
             raise HTTPException(409, "This callback has already been answered.")
         if row["slot"] == when:
             return
-        # Serialize completed provisioning before advancing generations.
-        if not any(row.get("_effects", {}).get(f"{kind}-{row['generation']}", {}).get("state") == "done"
-                   for kind in ("confirmation", "mail-task")):
+        old = row["generation"]
+        effects = row.get("_effects", {})
+        # A queued old notice can be superseded. A Gmail call already holding the claim must finish.
+        if any(effects.get(f"{kind}-{old}", {}).get("state") == "sending" for kind in ("confirmation", "ready")):
+            raise HTTPException(409, "The previous email is currently being sent. Retry the time change after its receipt.")
+        required = [f"confirmation-{old}"]
+        if row.get("_namedProvision") or f"mail-task-{old}" in effects:
+            required = [f"calendar-{old}", f"task-{old}", f"mail-task-{old}"]
+            if old > 1:
+                required.append(f"cancel-{old-1}")
+        if any(effects.get(key, {}).get("state") != "done" for key in required):
             raise HTTPException(409, "The previous appointment is still being confirmed.")
         row.update(generation=row["generation"] + 1, status="scheduled", slot=when, updatedAt=now(),
                    _namedProvision=bool(defer_notice and os.getenv("VYLKOR_FCR_TASK_QUEUE")))
@@ -337,7 +361,7 @@ async def ring(store: Store, i: str, generation: int | None) -> Doc:
             row.update(status="ringing", ringGeneration=row["generation"], updatedAt=now())
     row = await store.resource(CALLBACKS, i, mark)
     if (generation is None or row["generation"] == generation) and row.get("ringGeneration") == row["generation"]:
-        await effect(store, CALLBACKS, i, f"ready-{row['generation']}", lambda: notify(row, True))
+        await deliver_notice(store, row, ready=True)
     return public(row)
 
 

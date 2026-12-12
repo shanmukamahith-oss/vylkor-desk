@@ -407,3 +407,67 @@ async def test_named_provision_retries_only_missing_idempotent_provider_receipts
     assert result["emailStatus"] == "pending" and attempted == {"mail":2, "ring":1} and providers == {"calendar":1}
     await callbacks.confirm_email(desk.store, result["id"], 1)
     assert providers == {"calendar":1, "invite":1}
+
+
+async def test_generation_change_between_worker_read_and_mail_claim_suppresses_stale_gmail(desk, providers, monkeypatch):
+    monkeypatch.setenv("VYLKOR_FCR_TASK_QUEUE", "production-queue")
+    monkeypatch.setattr(callbacks, "enqueue", AsyncMock(return_value={"task":"named"}))
+    body = callbacks.Appointment(slot=future(), appliance="fridge", issue="noise", language="ENGLISH", requestId="late-mail")
+    first = await callbacks.schedule(desk.store, "customer", body, defer_notice=True)
+    entered, resume = asyncio.Event(), asyncio.Event()
+    original = callbacks.effect
+    async def pause_at_claim(store, collection, key, name, execute, **kwargs):
+        if name == "confirmation-1":
+            entered.set()
+            await resume.wait()
+        return await original(store, collection, key, name, execute, **kwargs)
+    monkeypatch.setattr(callbacks, "effect", pause_at_claim)
+    worker = asyncio.create_task(callbacks.confirm_email(desk.store, first["id"], 1))
+    await asyncio.wait_for(entered.wait(), 2)
+    moved = await callbacks.reschedule(desk.store, "customer", first["id"], future(2), defer_notice=True)
+    assert first["slot"] != moved["slot"]
+    resume.set()
+    assert await worker == {"status":"superseded"} and providers["invite"] == 0
+    await callbacks.confirm_email(desk.store, first["id"], 2)
+    await callbacks.confirm_email(desk.store, first["id"], 2)
+    assert providers["invite"] == 1
+
+
+async def test_manual_reschedule_requires_calendar_and_both_named_task_receipts(desk, providers, monkeypatch):
+    monkeypatch.setenv("VYLKOR_FCR_TASK_QUEUE", "production-queue")
+    monkeypatch.setattr(callbacks, "enqueue", AsyncMock(return_value={"task":"named"}))
+    monkeypatch.setattr(callbacks, "calendar", AsyncMock(side_effect=ValueError("provider unavailable")))
+    body = callbacks.Appointment(slot=future(), appliance="fridge", issue="noise", language="ENGLISH", requestId="partial-cal")
+    with pytest.raises(HTTPException, match="still pending"):
+        await callbacks.schedule(desk.store, "customer", body, defer_notice=True)
+    i = callbacks.fingerprint("customer/partial-cal")[:32]
+    with pytest.raises(HTTPException) as paused:
+        await callbacks.reschedule(desk.store, "customer", i, future(2), defer_notice=True)
+    assert paused.value.status_code == 409 and desk.store.resources[CALLBACKS, i]["generation"] == 1
+
+
+async def test_inflight_and_ambiguous_gmail_receipts_survive_correction_without_redelivery(desk, providers, monkeypatch):
+    monkeypatch.setenv("VYLKOR_FCR_TASK_QUEUE", "production-queue")
+    monkeypatch.setattr(callbacks, "enqueue", AsyncMock(return_value={"task":"named"}))
+    body = callbacks.Appointment(slot=future(), appliance="fridge", issue="noise", language="ENGLISH", requestId="ambiguous-mail")
+    i = (await callbacks.schedule(desk.store, "customer", body, defer_notice=True))["id"]
+    entered, resume = asyncio.Event(), asyncio.Event()
+    async def delayed(row, ready):
+        entered.set()
+        await resume.wait()
+        raise TimeoutError("Gmail response lost after submission")
+    send = AsyncMock(side_effect=delayed)
+    monkeypatch.setattr(callbacks, "notify", send)
+    old = asyncio.create_task(callbacks.confirm_email(desk.store, i, 1))
+    await asyncio.wait_for(entered.wait(), 2)
+    with pytest.raises(HTTPException, match="currently being sent"):
+        await callbacks.reschedule(desk.store, "customer", i, future(2), defer_notice=True)
+    resume.set()
+    with pytest.raises(HTTPException):
+        await old
+    with pytest.raises(HTTPException):
+        await callbacks.confirm_email(desk.store, i, 1)
+    assert desk.store.resources[CALLBACKS, i]["_effects"]["confirmation-1"]["state"] == "review"
+    await callbacks.reschedule(desk.store, "customer", i, future(2), defer_notice=True)
+    assert await callbacks.confirm_email(desk.store, i, 1) == {"status":"superseded"}
+    send.assert_awaited_once()

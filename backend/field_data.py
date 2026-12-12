@@ -87,12 +87,14 @@ async def watch(store: Store, collection: str, field: str, value: str) -> AsyncG
 
 
 async def effect(store: Store, collection: str, key: str, name: str, execute: Callable[[], Awaitable[Doc]],
-                 *, replayable: bool = False) -> Doc:
+                 *, replayable: bool = False, before_claim: Callable[[Doc], None] | None = None) -> Doc:
     """Claim once. A lost Gmail response requires reconciliation, never blind redelivery."""
     token = uuid4().hex
     def claim(data: Doc) -> None:
         if not data:
             raise HTTPException(404, "Record unavailable.")
+        if before_claim is not None:
+            before_claim(data)
         ledger = data.setdefault("_effects", {})
         previous = ledger.get(name, {})
         if previous.get("state") == "done":

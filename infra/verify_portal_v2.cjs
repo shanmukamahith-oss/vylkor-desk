@@ -106,16 +106,26 @@ async function main() {
   await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve))
   const origin='http://127.0.0.1:'+server.address().port
   const browser=await chromium.launch({executablePath:process.env.CHROMIUM_PATH||undefined,
-    headless:true,args:['--use-fake-device-for-media-stream','--use-fake-ui-for-media-stream']})
+    headless:true,args:['--use-fake-device-for-media-stream','--use-fake-ui-for-media-stream','--autoplay-policy=no-user-gesture-required']})
   const errors=[],external=[]
   async function capture(page,name) {
     if (!process.env.PORTAL_SCREENSHOTS) return
     fs.mkdirSync(process.env.PORTAL_SCREENSHOTS,{recursive:true})
     await page.screenshot({path:path.join(process.env.PORTAL_SCREENSHOTS,name+'.png')})
   }
-  async function open(role,initial='/',mobile=false) {
+  async function open(role,initial='/',mobile=false,capability='normal') {
     const context=await browser.newContext({viewport:mobile?{width:390,height:844}:{width:1440,height:950},permissions:['microphone']})
     await context.addCookies([{name:'fixture-role',value:role,url:origin}])
+    await context.addInitScript(mode=>{
+      window.captureAttempts=0
+      const acquire=navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices)
+      navigator.mediaDevices.getUserMedia=(...args)=>{window.captureAttempts++;return acquire(...args)}
+      const query=navigator.permissions.query.bind(navigator.permissions)
+      navigator.permissions.query=descriptor=>descriptor.name==='microphone' && mode==='needs-permission'
+        ? Promise.resolve({state:'prompt'}) : query(descriptor)
+      if(mode==='no-autoplay') Object.defineProperty(AudioContext.prototype,'state',{get:()=> 'suspended'})
+      if(mode==='background') Object.defineProperty(document,'visibilityState',{get:()=> 'hidden'})
+    },capability)
     await context.addInitScript(()=>{
       window.google={accounts:{id:{initialize(){},disableAutoSelect(){},renderButton(node){
         const el=document.createElement('button');el.textContent='Sign in with Google';node.append(el)
@@ -229,6 +239,27 @@ async function main() {
     await capture(p,'mobile-home')
     assert.equal(await p.evaluate(()=>localStorage.length+sessionStorage.length),0)
     assert.ok(fixture.closedSocket,'voice socket was stopped on logout')
+    const readyPath='/?callback=callback-fixture&answer=1'
+    fixture.callbacks[0].status='ringing'
+    for(const mode of ['needs-permission','no-autoplay','background']) {
+      const fallback=await open('customer',readyPath,false,mode)
+      await fallback.page.getByRole('dialog').waitFor()
+      if(mode!=='background') await fallback.page.getByRole('dialog').getByText(/Choose Answer to enable/).waitFor()
+      assert.equal(await fallback.page.evaluate(()=>window.captureAttempts),0,mode)
+      assert.equal(fixture.answers,1,mode)
+      await fallback.context.close()
+    }
+    const anonymous=await open('anonymous',readyPath)
+    await heading(anonymous.page,'Home appliance support.').waitFor()
+    assert.equal(fixture.answers,1);await anonymous.context.close()
+    const capable=await open('customer',readyPath)
+    await capable.page.bringToFront()
+    await capable.page.getByText('Connected · Listening',{exact:true}).waitFor()
+    assert.equal(fixture.answers,2,'ready-email link answers once on a capable browser')
+    assert.equal(await capable.page.evaluate(()=>window.captureAttempts),1)
+    assert.equal(new URL(capable.page.url()).search,'')
+    await button(capable.page,'End call').click()
+    await capable.context.close()
     const tech=await open('technician','/technician',true), t=tech.page
     await heading(t,'Technician portal').waitFor();assert.equal(await t.getByRole('link',{name:'Call customer',exact:true}).getAttribute('href'),'tel:+12025550104')
     assert.match(await t.getByRole('link',{name:'Navigate in Google Maps'}).getAttribute('href'),/^https:\/\/www.google.com\/maps/)
@@ -253,7 +284,7 @@ async function main() {
     assert.deepEqual(errors,[]);assert.deepEqual(external,[])
     console.log(JSON.stringify({result:'PASS',browser:browser.version(),origin:'loopback fixture',productionRequests:0,
       coverage:['customer-role navigation','US and India profile normalization','mobile width','IST scheduling','reschedule',
-        'Firestore-event projection into ring dialog','email deep link and user-initiated answer','seven menu frames',
+        'Firestore-event projection into ring dialog','email deep link, user-initiated answer, permission/autoplay/hidden/anonymous fallback and automatic ready-email answer','seven menu frames',
         'human bridge mute banner and authenticated chat','active-call logout and anonymous refresh','ticket OTP display','four technician stages','OTP failure and cost closure',
         'restricted technician inbox','operator join controls','admin settings, staff, QA and ring','Zendesk failover badge']},null,2))
   } catch (e) {

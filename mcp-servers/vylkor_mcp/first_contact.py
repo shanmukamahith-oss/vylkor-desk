@@ -44,7 +44,26 @@ def service_solve(audit: JSON, reference: str, integration_id: str, *, field_vis
                     e.get("value") == "solved" for e in events))
 
 
-def support_copy(audit: JSON, reference: str, proof: JSON) -> bool:
+def field_receipt_metadata(audit: JSON) -> bool:
+    """Zendesk's system actor annotates first public invoices with triage and SLA metrics."""
+    via = audit.get("via") or {}
+    source = via.get("source") or {}
+    events = audit.get("events") or []
+    if (str(audit.get("author_id")) != "-1" or any(source.get(k) for k in ("from","to","rel"))
+            or not events or any(e.get("type") != "Change" for e in events)):
+        return False
+    if via.get("channel") == "sla":
+        def sla_timer(event: JSON) -> bool:
+            native = event.get("via") or {}
+            return bool(event.get("field_name") == "first_reply_time" and (
+                not native or (isinstance(native,dict) and set(native) <= {"source","current_sla_policy"}
+                and native.get("source") == {"rel":"sla_target_change"} and isinstance(native.get("current_sla_policy"),str))))
+        return all(sla_timer(e) for e in events)
+    return bool(via.get("channel") == "system" and all(not e.get("via") and
+                re.fullmatch(r"[1-9][0-9]{0,18}", str(e.get("field_name"))) for e in events))
+
+
+def support_copy(audit: JSON, reference: str, proof: JSON, *, field_visit: bool = False) -> bool:
     if (audit.get("via") or {}).get("channel") != "email":
         return False
     events = audit.get("events", [])
@@ -59,7 +78,9 @@ def support_copy(audit: JSON, reference: str, proof: JSON) -> bool:
         return False
     # Zendesk may also record a custom status change and send an automatic notification.
     if any(e.get("type") not in {"Comment", "Notification", "NotificationWithCcs"} and
-           not (e.get("type") == "Change" and e.get("field_name") in {"status", "custom_status_id"}) for e in events):
+           not (e.get("type") == "Change" and e.get("field_name") in {"status", "custom_status_id"}) and
+           not (field_visit and e.get("type") == "Change" and e.get("field_name") == "is_public"
+                and e.get("previous_value") == "0" and e.get("value") == "1" and not e.get("via")) for e in events):
         return False
     rfc = (((audit.get("metadata") or {}).get("system") or {}).get("message_id") or "").strip().strip("<>").casefold()
     if "@" not in rfc:

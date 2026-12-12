@@ -22,7 +22,7 @@ import { CustomerJobs, Technician } from "./Jobs";
 import { CallbackDialog, CallbackList, ScheduleCall, useRingAlerts } from "./Callbacks";
 import { useDeskData } from "./operations";
 import type { Callback, Items } from "./operations";
-import { stopAllVoice } from "./voice";
+import { stopAllVoice, type unlockCallAudio } from "./voice";
 import "./operations.css";
 import History from "./History";
 import DeviceNode from "./DeviceNode";
@@ -93,15 +93,15 @@ function Portal({
   const alerts = useRingAlerts(!editing && ringing ? ringing.id : undefined, signingOut);
   function clearLink() {
     if (!deepId) return;
-    const url = new URL(location.href); url.searchParams.delete("callback");
+    const url = new URL(location.href); url.searchParams.delete("callback"); url.searchParams.delete("answer");
     window.history.replaceState(null, "", url.pathname + url.search + url.hash);
   }
   function dismiss() {
     if (ringing) setDismissed(prev => [...prev, ringing.id + ringing.slot]);
     setEditing(null); clearLink();
   }
-  function answer(item: Callback) {
-    dismiss(); go("desk"); callPanel.current?.answer(item.id);
+  function answer(item: Callback, audio?: ReturnType<typeof unlockCallAudio>) {
+    dismiss(); go("desk"); callPanel.current?.answer(item.id, audio);
   }
   function instantCall() {
     if (!complete) { go("profile"); return; }
@@ -277,7 +277,8 @@ function Portal({
         </main>
       </div>
       {modalItem && <CallbackDialog key={modalItem.id + String(!!editing)} item={modalItem}
-        reschedule={!!editing} onClose={dismiss} onAnswer={() => { if (ringing) answer(ringing); }} onSaved={callbacks.refresh}/>}
+        reschedule={!!editing} autoAnswer={!editing && modalItem.id === deepId && new URLSearchParams(location.search).get("answer") === "1"}
+        onClose={dismiss} onAnswer={audio => { if (ringing) answer(ringing, audio); }} onSaved={callbacks.refresh}/>}
       <Footer />
     </div>
   );

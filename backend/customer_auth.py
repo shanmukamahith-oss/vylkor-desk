@@ -14,7 +14,6 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, HTTPException, Request, Response
-from google.api_core.exceptions import AlreadyExists
 from google.auth import exceptions as google_errors
 from google.auth.transport.requests import Request as GoogleRequest
 from google.oauth2 import id_token
@@ -103,6 +102,7 @@ async def read(store: Store, collection: str, doc_id: str) -> Doc:
 
 async def save(store: Store, collection: str, doc_id: str, data: Doc, *, create: bool = False) -> None:
     if isinstance(store, FirestoreStore):
+        from google.api_core.exceptions import AlreadyExists
         ref = store.client.collection(collection).document(doc_id)
         try:
             if create:

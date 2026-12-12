@@ -431,7 +431,7 @@ class Desk:
             case = doc.get("escalation") or {}
             if (token and doc["status"] == "escalated" and case.get("status") == "waiting"
                     and (case.get("callerConnected") or doc.get("_rejoinUntil", 0) >= time.time())):
-                doc.pop("_rejoinUntil")
+                doc.pop("_rejoinUntil", None)
                 doc["_voiceClaim"] = claim
                 case.update(callerConnected=True, updatedAt=now())
         result = await self.store.update(sid, begin)

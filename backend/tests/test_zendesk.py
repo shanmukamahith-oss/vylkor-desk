@@ -10,6 +10,7 @@ import httpx
 import pytest
 
 from backend import service
+from backend.field_data import CONFIG
 from backend.service import Desk
 from backend.storage import MemoryStore
 from vylkor_mcp import ToolError, ToolHub
@@ -190,8 +191,9 @@ async def test_booking_owned_dual_lookup_and_links_in_both_delivered_templates(d
     assert tenant.requests["POST", "tickets.json"] == 1
 
 
-@pytest.mark.parametrize("group_exists", [True, False])
-async def test_urgent_supervisor_ticket_and_queue_require_readback(desk, tenant, monkeypatch, group_exists):
+@pytest.mark.parametrize(("group_exists", "threshold"), [(True, 5000), (False, 5000), (True, 2500)])
+async def test_urgent_supervisor_ticket_and_queue_require_readback(desk, tenant, monkeypatch, group_exists, threshold):
+    await desk.store.resource(CONFIG, "settings", lambda row: row.update(refundThreshold=threshold))
     tenant.group_exists = group_exists
     original = Desk._notify
     async def notify(self, channel, doc):
@@ -200,16 +202,16 @@ async def test_urgent_supervisor_ticket_and_queue_require_readback(desk, tenant,
         return {"externalId": channel + "-verified"}
     monkeypatch.setattr(Desk, "_notify", notify)
     sid = (await desk.create(customer_profile=PROFILE))["id"]
-    await desk.input_text(sid, "I request a refund of Rs. 5000")
+    await desk.input_text(sid, f"I request a refund of Rs. {threshold}")
     assert tenant.requests["POST", "tickets.json"] == 0
-    call = await desk.input_text(sid, "My refund amount is Rs. 6500")
+    call = await desk.input_text(sid, f"My refund amount is Rs. {threshold + 1}")
     route = call["escalation"]
     assert route["route"] == GROUP and route["alertAccepted"]
     zd = next(d for d in route["dispatches"] if d["name"] == "zendesk")
     assert zd["success"] is group_exists and zd["externalId"] == "ZD-381"
     assert zd["proofUrl"] == "https://scoped-vylkor.zendesk.com/agent/tickets/381"
     assert tenant.grants == {TICKET_SCOPE: 1, GROUP_SCOPE: 1}
-    assert tenant.ticket["priority"] == "urgent" and {"refund-over-5000", "billing-refund-supervisor"} <= set(tenant.ticket["tags"])
+    assert tenant.ticket["priority"] == "urgent" and {f"refund-over-{threshold}", "billing-refund-supervisor"} <= set(tenant.ticket["tags"])
     assert (route["routingStatus"] == "verified") is group_exists
     await desk.escalate(sid)
     assert tenant.requests["POST", "tickets.json"] == 1

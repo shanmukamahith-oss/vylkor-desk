@@ -8,10 +8,11 @@ from collections import Counter
 from collections.abc import AsyncGenerator, Callable
 from functools import cached_property
 from datetime import UTC, datetime, timedelta
-from typing import Any, Protocol, cast
+from typing import TYPE_CHECKING, Any, Protocol, cast
 import time
 
-from google.cloud import firestore
+if TYPE_CHECKING:
+    from google.cloud import firestore
 
 Doc = dict[str, Any]
 Change = Callable[[Doc], None]
@@ -259,8 +260,11 @@ class FirestoreStore:
 
     @cached_property
     def client(self) -> firestore.Client:
-        return self._client or firestore.Client(project=os.getenv("GOOGLE_CLOUD_PROJECT") or None,
-                                                 database=os.getenv("FIRESTORE_DATABASE", "(default)"))
+        if self._client is not None:
+            return self._client
+        from google.cloud import firestore
+        return firestore.Client(project=os.getenv("GOOGLE_CLOUD_PROJECT") or None,
+                                database=os.getenv("FIRESTORE_DATABASE", "(default)"))
 
     @cached_property
     def sessions(self) -> Any:
@@ -291,6 +295,7 @@ class FirestoreStore:
         return self.value(await asyncio.to_thread(self.sessions.document(sid).get))
 
     async def update(self, sid: str, change: Change) -> Doc:
+        from google.cloud import firestore
         ref = self.sessions.document(sid)
 
         def commit(transaction: Any) -> Doc:
@@ -324,6 +329,7 @@ class FirestoreStore:
     async def resource(self, collection: str, key: str, change: Change) -> Doc:
         if collection not in RESOURCE_COLLECTIONS:
             raise ValueError("Unknown resource collection.")
+        from google.cloud import firestore
         ref = self.client.collection(collection).document(key)
         def commit(transaction: Any) -> None:
             snapshot = ref.get(transaction=transaction)
@@ -336,6 +342,7 @@ class FirestoreStore:
         return self.value(await asyncio.to_thread(ref.get))
 
     async def record_booking(self, booking: Doc) -> None:
+        from google.cloud import firestore
         ticket = self.client.collection("tickets").document(booking["ticketId"])
         visit = self.client.collection("bookings").document(booking["reference"])
         def commit(transaction: Any) -> None:
@@ -378,6 +385,7 @@ class FirestoreStore:
         return public_visit_fields(snapshot.to_dict() or {}, reference)
 
     def _inbox_query(self, limit: int) -> Any:
+        from google.cloud import firestore
         return self.escalations.order_by("updatedAt", direction=firestore.Query.DESCENDING).limit(limit)
 
     async def inbox(self, limit: int) -> list[Doc]:

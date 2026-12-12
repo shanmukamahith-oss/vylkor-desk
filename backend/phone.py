@@ -16,8 +16,6 @@ from typing import Any, cast
 
 from fastapi import APIRouter, HTTPException, Request, Response
 from google.auth.exceptions import GoogleAuthError
-from google.cloud import firestore
-from google.cloud.firestore_v1.base_query import FieldFilter
 
 from vylkor_mcp.common import IST
 
@@ -126,6 +124,7 @@ async def find_profile(store: Store, phone: str) -> Doc:
     if not phone:
         return {}
     if isinstance(store, FirestoreStore):
+        from google.cloud.firestore_v1.base_query import FieldFilter
         query = store.client.collection("users").where(filter=FieldFilter("phone", "==", phone)).limit(2)
         rows = await asyncio.to_thread(lambda: [doc.to_dict() or {} for doc in query.stream()])
     elif isinstance(store, MemoryStore):
@@ -185,6 +184,7 @@ def phone_router(desk: Desk) -> APIRouter:
         store = desk.store
         rows: list[Doc]
         if isinstance(store, FirestoreStore):
+            from google.cloud import firestore
             q = (
                 store.client.collection("vylkor_phone_activity")
                 .order_by("updatedAt", direction=firestore.Query.DESCENDING)
@@ -245,6 +245,7 @@ class PhoneCall:
             return check(await store.get(self.sid))
         if not isinstance(store, FirestoreStore):
             raise DeskError("Telephone call storage unavailable.", 503)
+        from google.cloud import firestore
         today = datetime.now(UTC).date().isoformat()
         session = store.sessions.document(self.sid)
         usage = store.client.collection("vylkor_customer_usage").document(today)

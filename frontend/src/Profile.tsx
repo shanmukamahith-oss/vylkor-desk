@@ -294,7 +294,7 @@ export function ProfileForm({
             <small>
               {location
                 ? location.lat.toFixed(5) + ", " + location.lng.toFixed(5)
-                : "Detect your location to look up the address with Google Maps or OpenStreetMap."}
+                : "Detect your location to find the service address, or enter it manually."}
             </small>
           </div>
           <div className="button-line">

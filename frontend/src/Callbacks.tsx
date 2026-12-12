@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { BellRing, CalendarClock, Clock3, PhoneIncoming, Volume2 } from "lucide-react";
 import { ProofLink } from "./Proof";
+import { unlockCallAudio } from "./voice";
 import { categories } from "./Identity";
 import { errorMessage, request, visitTime } from "./session";
 import { istInput, istSlot, languages } from "./operations";
@@ -96,14 +97,74 @@ export function CallbackList({ items, error, onReschedule, onAnswer, onRing }: {
   </section>;
 }
 
-export function CallbackDialog({ item, reschedule, onClose, onAnswer, onSaved }: {
-  item: Callback; reschedule: boolean; onClose: () => void; onAnswer: () => void; onSaved: () => void;
+export function CallbackDialog({ item, reschedule, autoAnswer, onClose, onAnswer, onSaved }: {
+  item: Callback; reschedule: boolean; autoAnswer: boolean; onClose: () => void;
+  onAnswer: (audio?: ReturnType<typeof unlockCallAudio>) => void; onSaved: () => void;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [editing, setEditing] = useState(reschedule);
   const [slot, setSlot] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [audioHint, setAudioHint] = useState("");
+  const answerAction = useRef(onAnswer);
+  const claimed = useRef(false);
+  useEffect(() => { answerAction.current = onAnswer; }, [onAnswer]);
+  useEffect(() => {
+    if (!autoAnswer || editing || item.status !== "ringing") return;
+    let disposed = false;
+    let checking = false;
+    let context: AudioContext | undefined;
+    let timer = 0;
+    const visible = () => document.visibilityState === "visible" && document.hasFocus() &&
+      !("prerendering" in document && document.prerendering === true);
+    const closeAudio = () => {
+      if (context && context.state !== "closed") void context.close().catch(() => {});
+      context = undefined;
+    };
+    async function check() {
+      if (checking || disposed || claimed.current || !visible()) return;
+      checking = true;
+      try {
+        const permission = await navigator.permissions?.query({ name: "microphone" as PermissionName });
+        if (disposed || claimed.current || !visible()) return;
+        if (permission?.state !== "granted") {
+          setAudioHint(permission?.state === "denied" ? "Allow microphone access in your browser, then choose Answer."
+            : "Choose Answer to enable your microphone and connect.");
+          return;
+        }
+        const unlocked = unlockCallAudio();
+        context = unlocked.context;
+        await Promise.race([unlocked.resumed, new Promise<void>(resolve => { timer = window.setTimeout(resolve, 650); })]);
+        if (disposed || claimed.current || !visible()) return;
+        if (context.state !== "running") { setAudioHint("Choose Answer to enable call audio in this browser."); return; }
+        claimed.current = true;
+        context = undefined; // The customer voice panel now owns the running context.
+        answerAction.current(unlocked);
+      } catch {
+        if (!disposed && !claimed.current) setAudioHint("Choose Answer to enable call audio in this browser.");
+      } finally {
+        window.clearTimeout(timer); closeAudio();
+        if (!disposed && !visible()) checking = false;
+      }
+    }
+    const wake = () => { void check(); };
+    wake();
+    window.addEventListener("focus", wake);
+    document.addEventListener("visibilitychange", wake);
+    document.addEventListener("prerenderingchange", wake);
+    return () => {
+      disposed = true; window.clearTimeout(timer); closeAudio();
+      window.removeEventListener("focus", wake);
+      document.removeEventListener("visibilitychange", wake);
+      document.removeEventListener("prerenderingchange", wake);
+    };
+  }, [autoAnswer, editing, item.status]);
+  function answerNow() {
+    if (claimed.current) return;
+    claimed.current = true;
+    onAnswer();
+  }
   useEffect(() => { const el = dialog.current; el?.showModal(); el?.querySelector("h2")?.focus(); return () => el?.close(); }, []);
   async function submit(e: FormEvent) {
     e.preventDefault(); if (busy) return;
@@ -117,11 +178,12 @@ export function CallbackDialog({ item, reschedule, onClose, onAnswer, onSaved }:
     <span className="ops-icon"><PhoneIncoming size={26}/></span>
     <h2 id="callback-dialog-heading" tabIndex={-1}>{editing ? "Reschedule your callback" : "Incoming Scheduled Call from Vylkor Desk"}</h2>
     <p>{item.appliance} · {item.language}</p><p>{item.issue}</p><small>{visitTime(item.slot)}</small>
+    {audioHint && !editing && <p role="status">{audioHint}</p>}
     {editing ? <form className="ops-form" onSubmit={submit}><SlotField value={slot} onChange={setSlot}/>
       {error && <p className="error-text" role="alert">{error}</p>}
       <div className="button-line"><button className="primary-btn" disabled={busy}>{busy ? "Saving…" : "Save new time"}</button>
         <button type="button" className="neutral-btn" onClick={onClose}>Cancel</button></div></form> :
-      <div className="button-line"><button className="primary-btn" onClick={onAnswer}><PhoneIncoming size={16}/>Answer</button>
+      <div className="button-line"><button className="primary-btn" onClick={answerNow}><PhoneIncoming size={16}/>Answer</button>
         <button className="neutral-btn" onClick={() => setEditing(true)}>Reschedule</button>
         <button className="text-btn" onClick={onClose}>Dismiss</button></div>}
   </dialog>;

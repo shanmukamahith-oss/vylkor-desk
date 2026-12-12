@@ -361,6 +361,12 @@ export async function connectVoice(options: VoiceOptions, unlocked: ReturnType<t
             window.clearTimeout(openingTimeout)
             options.onState?.('standby')
             options.onNotice?.(event.message || 'Connecting to your operator.')
+            if (!options.humanOperator && event.type === 'human_waiting') {
+              window.clearTimeout(timeout)
+              window.clearInterval(heartbeat)
+              heartbeat = window.setInterval(() => { if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({type: 'ping'})) }, 15000)
+              accept()
+            }
             if (!options.humanOperator && event.type === 'conference_pending') pendingHumanAck = flushId
           } else if (event.type === 'conference_ready') {
             ready = conference = standby = true

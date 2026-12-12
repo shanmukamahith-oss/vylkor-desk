@@ -11,7 +11,6 @@ from urllib.parse import quote, urlsplit
 from zoneinfo import ZoneInfo
 
 from fastapi import HTTPException, Request
-from google.api_core.exceptions import AlreadyExists
 import httpx
 
 from vylkor_mcp.http import Gateway, ProviderHTTPError
@@ -159,7 +158,8 @@ async def authorize_task(request: Request, callback_id: str, generation: int) ->
 
 async def notify(row: Doc, ready: bool) -> Doc:
     slot = parse_slot(row["slot"], False)
-    link = ("Answer Call Now" if ready else "View scheduled callback", field_mail.portal() + "/?callback=" + row["id"])
+    view_url = field_mail.portal() + "/?callback=" + quote(row["id"], safe="")
+    link = ("Answer Call Now", view_url + "&answer=1") if ready else ("View scheduled callback", view_url)
     subject = "Your Scheduled Vylkor Desk Call Is Ready Now" if ready else "Your Vylkor Desk callback is scheduled"
     fields = [("Appliance", row["appliance"]), ("Issue", row["issue"]), ("Preferred language", row["language"]),
               ("Callback time (IST)", slot.strftime("%d %b %Y, %I:%M %p")), ("Phone", row["phone"])]
@@ -272,6 +272,7 @@ async def answer(desk: Desk, uid: str, i: str) -> Doc:
         doc = new_call_document(sid, row["language"], profile, recent, desk.store.name, token)
         doc["_scheduledCallback"] = {k: row[k] for k in ("id","issue","appliance","language","customerName")}
         doc["_refundThreshold"] = (await settings(desk.store))["refundThreshold"]
+        from google.api_core.exceptions import AlreadyExists
         try:
             await desk.store.create(doc)
         except AlreadyExists:

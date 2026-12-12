@@ -155,3 +155,27 @@ async def test_fcr_mime_and_verified_send_proof_share_the_unique_marker(monkeypa
     assert marker in next(msg.iter_attachments()).get_content()
     html = msg.get_body(("html",)).get_content()
     assert marker in html and receipt_html_proof(html) == out["receiptHtmlSha256"]
+
+
+@pytest.mark.parametrize("intervening", ["native", "human", "routing", "private_change", "external_rule"])
+async def test_field_invoice_first_public_copy_and_internal_metrics(intervening):
+    p = Provider()
+    p.row["tags"] = ["vylkor-desk","vylkor-field-completed"]
+    p.audits[0]["events"][0]["body"] = "Customer verified field visit · " + REF
+    public = {"type":"Change","field_name":"is_public","previous_value":"0","value":"1"}
+    p.audits[1]["events"].append(public)
+    system = audit(3,-1,"system",[{"type":"Change","field_name":"112233445566","value":"triaged"}])
+    sla = audit(4,-1,"sla",[{"type":"Change","field_name":"first_reply_time","value":"updated",
+                            "via":{"source":{"rel":"sla_target_change"},"current_sla_policy":"First response"}}])
+    p.audits.extend((system,sla))
+    if intervening == "human":
+        p.audits.append(audit(5,7,"web",[{"type":"Comment","body":"Please keep this issue open."}]))
+    elif intervening == "routing":
+        system["events"][0]["field_name"] = "group_id"
+    elif intervening == "private_change":
+        public["value"],public["previous_value"] = "0","1"
+    elif intervening == "external_rule":
+        system["via"]["source"] = {"rel":"rule"}
+    result = await p.reconcile_customer_receipt(BINDING,CUSTOMER,REF,PROOF,field_visit=True)
+    assert result["state"] == ("solved" if intervening=="native" else "protected_external_edit")
+    assert len(p.puts) == int(intervening=="native")

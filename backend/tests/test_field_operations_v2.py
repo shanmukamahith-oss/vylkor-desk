@@ -126,7 +126,10 @@ async def test_invite_contains_real_calendar_attachment_and_approved_copies(desk
     first,second=delivered
     assert first["To"]=="guest@example.invalid" and "support@desk-test.zendesk.com" in str(first["Cc"])
     assert next(first.iter_attachments()).get_payload(decode=True).startswith(b"BEGIN:VCALENDAR")
-    assert "Answer Call Now" in second.get_body(preferencelist=("html",)).get_content()
+    first_html = first.get_body(preferencelist=("html",)).get_content()
+    ready_html = second.get_body(preferencelist=("html",)).get_content()
+    assert "Answer Call Now" in ready_html and "&amp;answer=1" in ready_html
+    assert "answer=1" not in first_html and b"answer=1" not in next(first.iter_attachments()).get_payload(decode=True)
     assert first["Message-ID"]!=second["Message-ID"]
 
 

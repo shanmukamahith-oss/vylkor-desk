@@ -11,7 +11,6 @@ from typing import Any, cast
 from uuid import uuid4
 
 from fastapi import HTTPException
-from google.cloud.firestore_v1.base_query import FieldFilter
 import httpx
 
 from vylkor_mcp.http import ProviderHTTPError
@@ -53,6 +52,7 @@ async def settings(store: Store) -> Doc:
 def query(store: FirestoreStore, collection: str, field: str | None, value: str | None, limit: int) -> Any:
     result: Any = store.client.collection(collection)
     if field:
+        from google.cloud.firestore_v1.base_query import FieldFilter
         result = result.where(filter=FieldFilter(field, "==", value))
     return result.limit(limit)
 

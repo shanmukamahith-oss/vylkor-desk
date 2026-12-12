@@ -61,7 +61,8 @@ async def test_official_sdk_serializes_single_voice_and_waits_for_setup(monkeypa
     async def fixture_socket(uri, **kwargs):
         yield socket
     monkeypatch.setattr(genai_live, "ws_connect", fixture_socket)
-    async with voice._connect_gemini("AUTO", {"customerProfile": PROFILE, "recentRecords": []}):
+    context = voice.customer_context({"customerProfile": PROFILE, "_refundThreshold": 8750} if vertex else {"customerProfile": PROFILE})
+    async with voice._connect_gemini("AUTO", context):
         pass
     setup = json.loads(socket.send.await_args.args[0])["setup"]
     cfg = setup["generationConfig"]
@@ -69,7 +70,9 @@ async def test_official_sdk_serializes_single_voice_and_waits_for_setup(monkeypa
     def folded(obj):
         return {k.replace("_", "").lower(): folded(v) for k, v in obj.items()} if isinstance(obj, dict) else obj
     assert folded(cfg)["speechconfig"]["voiceconfig"]["prebuiltvoiceconfig"]["voicename"] == "Kore"
-    assert "Chennai" in setup["systemInstruction"]["parts"][0]["text"]
+    system = setup["systemInstruction"]["parts"][0]["text"]
+    assert "Chennai" in system
+    assert f"refunds above {8750 if vertex else 5000} rupees" in system
     tools = {f["name"]: f for f in setup["tools"][0]["functionDeclarations"]}
     assert tools["book_service_visit"]["behavior"] == "NON_BLOCKING"
     assert "send_receipt" not in tools and "prepare_service_visit" in tools and "get_ticket_status" in tools
@@ -286,6 +289,29 @@ async def test_provider_generation_complete_before_asr_cannot_clip_opening(bridg
     bridge.channel.output.assert_awaited_once_with(PCM)
     bridge.service.agent_text.assert_awaited_once_with("session", phrase)
     bridge.live.send_client_content.assert_awaited_once()
+
+
+async def test_neutral_menu_streams_only_matching_speech_checkpoints(bridge):
+    bridge.turn = 0
+    await bridge.open(voice.greeting({"customerProfile": PROFILE}))
+    bridge.text = ["Hello ", "Asha, welcome to Vylkor Desk! "]
+    bridge.buffer.extend(PCM)
+    await bridge.opening_prefix()
+    bridge.channel.output.assert_awaited_once_with(PCM)
+    bridge.text.append("Your booking is confirmed.")
+    bridge.buffer.extend(PCM)
+    await bridge.opening_prefix()
+    bridge.channel.output.assert_awaited_once_with(PCM)
+
+
+async def test_mutation_receipt_waits_for_full_utterance_even_with_two_matching_prefixes(bridge):
+    bridge.turn = 0
+    await bridge.open(voice.greeting({"customerProfile": PROFILE}))
+    bridge.prompt_phrase = "Your technician visit has been booked for tomorrow."
+    bridge.text = ["Your technician ", "visit has been booked"]
+    bridge.buffer.extend(PCM)
+    await bridge.opening_prefix()
+    bridge.channel.output.assert_not_awaited()
 
 
 async def test_hello_yields_one_native_answer_and_cannot_release_a_greeting_suffix(bridge):

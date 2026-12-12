@@ -8,7 +8,6 @@ from urllib.parse import quote
 
 import httpx
 from fastapi import HTTPException
-from google.cloud import firestore
 
 from vylkor_mcp.http import Gateway
 from vylkor_mcp.common import ToolError
@@ -31,6 +30,7 @@ async def reserve_customer_call(store: Store, session_id: str = "", *, check_onl
             await connected_for_session(store, doc)
             await store.update(session_id, lambda row: row.update(_voiceConnected=True, _voiceDeadline=deadline))
         return
+    from google.cloud import firestore
     limit = max(0, min(24, int(os.getenv("VYLKOR_CALLS_PER_DAY", "24"))))
     day = datetime.now(UTC).date().isoformat()
     ref = store.client.collection("vylkor_customer_usage").document(day)

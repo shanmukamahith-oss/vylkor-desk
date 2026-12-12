@@ -1,12 +1,21 @@
+from __future__ import annotations
+
 import json
+from functools import cache
+from typing import TYPE_CHECKING
 
 import httpx
-from jsonschema import Draft202012Validator  # type: ignore[import-untyped]
+
+if TYPE_CHECKING:
+    from jsonschema import Draft202012Validator  # type: ignore[import-untyped]
 
 from .common import ToolError, fingerprint, slot_time
 from .schema import JSON, TOOLS
 
-_VALIDATORS = {name: Draft202012Validator(spec["parameters"]) for name, spec in TOOLS.items()}
+@cache
+def _validator(name: str) -> Draft202012Validator:
+    from jsonschema import Draft202012Validator
+    return Draft202012Validator(TOOLS[name]["parameters"])
 
 
 def validated(name: str, args: JSON, session_id: str) -> JSON:
@@ -14,7 +23,7 @@ def validated(name: str, args: JSON, session_id: str) -> JSON:
         raise ToolError("Unknown tool.")
     if not isinstance(session_id, str) or not session_id.strip() or len(session_id) > 128:
         raise ToolError("A valid session identifier is required.")
-    errors = list(_VALIDATORS[name].iter_errors(args))
+    errors = list(_validator(name).iter_errors(args))
     if errors:
         issue = errors[0]
         field = ".".join(str(key) for key in issue.absolute_path) or "arguments"

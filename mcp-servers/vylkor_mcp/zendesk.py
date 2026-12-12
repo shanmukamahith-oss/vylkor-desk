@@ -11,7 +11,7 @@ from typing import Any
 import httpx
 
 from .common import ToolError, fingerprint, slot_time
-from .first_contact import changes_to, only_status_repair, service_solve, support_copy
+from .first_contact import changes_to, field_receipt_metadata, only_status_repair, service_solve, support_copy
 from .mail import OPERATIONS_CC, ZendeskThread, action_proofs, customer_details, customer_profile, maps_link, workspace_links
 from .schema import JSON
 
@@ -405,6 +405,8 @@ class Zendesk:
             return waiting
         if any(str(a.get("ticket_id")) != number for a in audits):
             return protected
+        if field_visit:
+            audits = [a for a in audits if not field_receipt_metadata(a)]
         solve = next((i for i, a in enumerate(audits) if service_solve(a, reference, integration_id, field_visit=field_visit)), None)
         if solve is None:
             return protected
@@ -413,7 +415,7 @@ class Zendesk:
         if solve > 2:
             return protected
         copy = audits[solve - 1]
-        if not support_copy(copy, reference, expected_proof):
+        if not support_copy(copy, reference, expected_proof, field_visit=field_visit):
             return protected
         sender_id = numeric_id(copy.get("author_id"))
         sender = (await self._request("GET", "users/" + sender_id + ".json")).get("user") or {}
@@ -464,7 +466,10 @@ class Zendesk:
         group_ids = [numeric_id(g.get("id")) for g in groups if g.get("name") == route and not g.get("deleted")]
         group = int(group_ids[0]) if len(group_ids) == 1 else None
         assignment = {"group_id": group} if group is not None else {}
-        tags = ["vylkor-desk", TRIGGER_TAG[reason], GROUP_TAG[reason]]
+        trigger_tag = TRIGGER_TAG[reason]
+        if reason == "HIGH_VALUE_REFUND":
+            trigger_tag = f"refund-over-{context.get('_refundThreshold', 5000)}"
+        tags = ["vylkor-desk", trigger_tag, GROUP_TAG[reason]]
         profile = context.get("customerProfile") or {}
         verified_email = profile.get("email") if context.get("customerUid") and profile.get("uid") == context["customerUid"] else None
         details = [("Escalation", ref), ("Route", route), ("Trigger", reason)]
@@ -509,5 +514,5 @@ class Zendesk:
             await self._verify_requester(row, verified_email)
         verified = (group is not None and row.get("group_id") == group and row.get("priority") == "urgent"
                     and set(tags) <= set(row.get("tags", [])))
-        return {**self._receipt(row), "route": route, "groupId": row.get("group_id"), "triggerTag": TRIGGER_TAG[reason],
+        return {**self._receipt(row), "route": route, "groupId": row.get("group_id"), "triggerTag": trigger_tag,
                 "routingVerified": verified}

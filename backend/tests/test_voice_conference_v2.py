@@ -117,6 +117,28 @@ def test_both_directions_after_ai_closed_and_customer_mute_ack(sockets):
         caller.send_json({"type": "stop"})
 
 
+def test_expired_ai_allowance_rejoins_waiting_human_without_model_or_charge(sockets):
+    client, desk, call, native, admit, contexts = sockets
+    sid = call["id"]
+    def exhausted(doc):
+        doc.update(status="escalated", _voiceConnected=True, _voiceDeadline=1,
+                   escalation={"reference":"ESC-0123456789AB", "sessionId":sid, "customerUid":OWNER["uid"],
+                               "route":"Technical Specialist", "reason":"TECHNICAL_SPECIALIST",
+                               "status":"waiting", "callerConnected":False, "updatedAt":doc["createdAt"]})
+    client.portal.call(desk.store.update, sid, exhausted)
+    call = client.portal.call(desk.rejoin, "ESC-0123456789AB", OWNER["uid"])
+    with client.websocket_connect("/ws/voice", headers=ORIGIN) as ws:
+        ws.send_json({"type":"auth", "sessionId":sid, "token":call["accessToken"], "audioHandshake":1})
+        until(ws, "human_waiting")
+        ws.send_json({"type":"ping"})
+        until(ws, "pong")
+        assert client.portal.call(desk.store.get, sid)["_voiceDeadline"] == 1
+        assert not contexts
+        admit.assert_not_awaited()
+        native.send_realtime_input.assert_not_awaited()
+        ws.send_json({"type":"stop"})
+
+
 def test_unrouted_case_rejects_staff_and_customer(sockets):
     client, _, call, *_ = sockets
     with pytest.raises(WebSocketDisconnect):
@@ -198,7 +220,8 @@ async def test_budget_preflight_and_resumption_are_read_only(monkeypatch):
     session.get.return_value.to_dict.side_effect = lambda: dict(state)
     txn = store.client.transaction.return_value
     txn.update.side_effect = lambda ref, fields: state.update(fields) if ref is session else None
-    monkeypatch.setattr(connectivity.firestore, "transactional", lambda fn: fn)
+    from google.cloud import firestore
+    monkeypatch.setattr(firestore, "transactional", lambda fn: fn)
     await connectivity.reserve_customer_call(store, check_only=True)
     txn.set.assert_not_called()
     await connectivity.reserve_customer_call(store, "test", lease="lease", deadline=1800)

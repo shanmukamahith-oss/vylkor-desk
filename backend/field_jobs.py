@@ -294,7 +294,8 @@ async def reconcile_invoice(store: Store, sid: str) -> str:
     row = await doc_read(store,"bookings",public_ref(sid))
     if not valid(row) or row.get("sessionId") != sid or row.get("jobStatus") != "Resolved":
         return "ineligible"
-    if row.get("supportCopyState") in {"solved","protected_external_edit","firestore_native"}:
+    if (row.get("supportCopyState") in {"solved","firestore_native"} or
+            (row.get("supportCopyState") == "protected_external_edit" and row.get("supportCopyVersion") == 2)):
         return str(row["supportCopyState"])
     ticket = await doc_read(store,"tickets",row["ticketId"])
     if ticket.get("customerUid") != row["customerUid"] or ticket.get("sessionId") != sid:
@@ -308,5 +309,5 @@ async def reconcile_invoice(store: Store, sid: str) -> str:
     except ZendeskAccessUnavailable:
         receipt = {"state":"firestore_native"}
     state = str(receipt["state"])
-    await store.resource("bookings",row["reference"],lambda d:d.update(supportCopyState=state))
+    await store.resource("bookings",row["reference"],lambda d:d.update(supportCopyState=state,supportCopyVersion=2))
     return state

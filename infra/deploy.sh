@@ -169,7 +169,7 @@ if set(env) != allowed or not all(isinstance(v,str) and v for v in env.values())
     raise SystemExit("Incomplete or unexpected workspace resource manifest.")
 env.update({"VYLKOR_STORAGE":"firestore","VYLKOR_SUPERVISOR_ACCOUNT":sys.argv[5],"GOOGLE_CLOUD_PROJECT":sys.argv[2],"GOOGLE_CLOUD_LOCATION":sys.argv[3],
             "VYLKOR_VERTEX_LOCATION":os.getenv("VYLKOR_VERTEX_LOCATION",sys.argv[3]),"GOOGLE_GENAI_USE_VERTEXAI":"true","VYLKOR_CONNECTORS":"live",
-            "VYLKOR_CALLS_PER_DAY":"24","VYLKOR_CALLBACK_TASK_QUEUE":"vylkor-scheduled-callbacks","VYLKOR_FCR_TASK_QUEUE":sys.argv[6],
+            "VYLKOR_NOMINATIM_URL":"","VYLKOR_CALLS_PER_DAY":"24","VYLKOR_CALLBACK_TASK_QUEUE":"vylkor-scheduled-callbacks","VYLKOR_FCR_TASK_QUEUE":sys.argv[6],
             "PUBLIC_BASE_URL":f"https://vylkor-desk-{sys.argv[4]}.{sys.argv[3]}.run.app",
             "GEMINI_LIVE_MODEL":os.getenv("GEMINI_LIVE_MODEL") or "gemini-3.8-live"})
 if hotline := os.environ.get("US_HOTLINE_NUMBER") or os.environ.get("VYLKOR_US_HOTLINE"):

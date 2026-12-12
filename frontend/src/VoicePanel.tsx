@@ -33,7 +33,7 @@ type Created = Session & { accessToken: string };
 import Hotline from "./Hotline";
 
 export type VoicePanelControls = {
-  rejoin: (reference: string) => void; start: () => void; answer: (id: string) => void; stop: () => void;
+  rejoin: (reference: string) => void; start: () => void; answer: (id: string, audio?: ReturnType<typeof unlockCallAudio>) => void; stop: () => void;
 };
 const states: Record<VoiceState, string> = {
   closed: "Ready to call",
@@ -232,8 +232,9 @@ export function VoicePanel({
       creating.current = null;
     }
   }
-  async function startCall(rejoin?: string, callbackId?: string) {
+  async function startCall(rejoin?: string, callbackId?: string, readyAudio?: ReturnType<typeof unlockCallAudio>) {
     if (starting.current || connection.current || sending.current) {
+      if (readyAudio) void readyAudio.context.close().catch(() => {});
       if (rejoin || callbackId) setError("Finish the current interaction before joining another call.");
       return;
     }
@@ -241,6 +242,10 @@ export function VoicePanel({
     const run = ++generation.current;
     const ctl = new AbortController();
     mediaAbort.current = ctl;
+    const cancelBackgroundStart = () => {
+      if (document.visibilityState !== "visible") stopCall();
+    };
+    if (readyAudio) document.addEventListener("visibilitychange", cancelBackgroundStart);
     setConference(false);
     const still = () => mounted.current && generation.current === run;
     setError("");
@@ -255,7 +260,7 @@ export function VoicePanel({
     setCaptureSettings(null);
     let unlocked: ReturnType<typeof unlockCallAudio> | undefined;
     try {
-      unlocked = unlockCallAudio(); // The browser gesture is still active here, before any network request.
+      unlocked = readyAudio ?? unlockCallAudio(); // The browser gesture is still active here, before any network request.
       await unlocked.resumed;
       if (!still()) { await unlocked.context.close(); return; }
       const c = await getCall(rejoin, callbackId, ctl.signal);
@@ -333,13 +338,14 @@ export function VoicePanel({
         setVoice("closed");
       }
     } finally {
+      document.removeEventListener("visibilitychange", cancelBackgroundStart);
       starting.current = false;
     }
   }
   useImperativeHandle(ref, () => ({
     rejoin: (reference) => void startCall(reference),
     start: () => void startCall(),
-    answer: id => void startCall(undefined, id),
+    answer: (id, audio) => void startCall(undefined, id, audio),
     stop: stopCall,
   }));
   function choose(input: CallInput) {

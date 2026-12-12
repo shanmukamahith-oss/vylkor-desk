@@ -14,7 +14,7 @@ from vylkor_mcp.common import public_ref
 from vylkor_mcp.mail import booking_message
 
 SLOT = "2099-02-11T10:00:00+05:30"
-PROFILE = {"uid":"sub-10","email":"owner@example.invalid","name":"Nila Kumar","phone":"+919876543210",
+PROFILE = {"uid":"sub-10","email":"owner@example.invalid","name":"Nila Kumar","phone":"+12025550161",
            "address":{"line1":"7","street":"Lake Street","landmark":"North Gate","city":"Chennai","state":"Tamil Nadu","pincode":"600010"},
            "location":{"lat":13.1,"lng":80.2},"updatedAt":"2026-12-06"}
 
@@ -77,7 +77,7 @@ async def test_end_to_end_customer_booking_lookup_and_parallel_mails(desk,monkey
     monkeypatch.setattr(ToolHub,"execute",verify)
     sid=await prepare(desk)
     state=await desk.store.get(sid)
-    assert "Chennai" in state["transcript"][-1]["text"] and "3210" in state["transcript"][-1]["text"]
+    assert "Chennai" in state["transcript"][-1]["text"] and PROFILE["phone"][-4:] in state["transcript"][-1]["text"]
     assert not attempts
     with pytest.raises(DeskError,match="agreement"):
         await desk.invoke(sid,"book_service_visit",{"appliance":"television","slot":SLOT})
@@ -108,7 +108,7 @@ async def test_end_to_end_customer_booking_lookup_and_parallel_mails(desk,monkey
         assert "pending verification" in html.casefold() and "eid=publicopaque" not in html and result["status"]=="partial"
     else:
         assert "Public Calendar event" in html and "eid=publicopaque" in html
-    for needle in ("Nila Kumar","Lake Street","+919876543210","Chennai","television","2099",ref,tid,"calendar.google.com/calendar/render?",
+    for needle in ("Nila Kumar","Lake Street","+12025550161","Chennai","television","2099",ref,tid,"calendar.google.com/calendar/render?",
                    "doc11","drive.google.com/drive/folders/public-proof","presentation/d/week","spreadsheets/d/ledger","https://www.google.com/maps/search/","event?eid=verified"):
         assert needle in html
     ics,summary=list(customer.iter_attachments())
@@ -116,18 +116,18 @@ async def test_end_to_end_customer_booking_lookup_and_parallel_mails(desk,monkey
     assert customer["From"].addresses[0].addr_spec=="shanmukamahith@gmail.com"
     assert ics.get_filename().endswith(".ics")
     assert b"DTSTART:20990211T043000Z" in ics.get_payload(decode=True)
-    assert field["Subject"].startswith("[VYLKOR DISPATCH]") and "tel:+919876543210" in field.get_body(preferencelist=("html",)).get_content()
+    assert field["Subject"].startswith("[VYLKOR DISPATCH]") and "tel:+12025550161" in field.get_body(preferencelist=("html",)).get_content()
     assert "tv-procedure" in field.get_body(preferencelist=("html",)).get_content()
 
 
 async def test_changed_profile_requires_new_agreement_before_any_provider_write(desk):
     sid=await prepare(desk)
-    desk.store.resources["users",PROFILE["uid"]]["phone"]="+919111119999"
+    desk.store.resources["users",PROFILE["uid"]]["phone"]="+12025550162"
     result=await desk.message(sid,"Yes please book.")
     assert "profile changed" in result["transcript"][-1]["text"]
     assert not any(a["tool"]=="book_service_visit" for a in result["actions"])
     offer=await desk.invoke(sid,"prepare_service_visit",{"appliance":"television","slot":SLOT})
-    assert "9999" in offer["confirmation"]
+    assert desk.store.resources["users", PROFILE["uid"]]["phone"][-4:] in offer["confirmation"]
 
 
 async def test_first_contact_fix_observed_only_after_troubleshooting(desk):

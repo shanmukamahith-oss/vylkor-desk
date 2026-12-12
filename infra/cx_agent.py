@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import secrets
 import time
@@ -18,25 +19,28 @@ HOST = "https://ces.googleapis.com/v1/"
 SECRET = "vylkor-cx-mcp-token"
 TITLE = "Vylkor Desk Telephony Agent"
 TOOLSET_TITLE = "Vylkor Desk tools"
-LANGUAGES = ["en-US", "en-IN", "hi-IN", "ta-IN", "te-IN", "mr-IN"]
+LANGUAGES = ["en-US", "en-IN", "hi-IN", "ta-IN", "te-IN", "mr-IN", "kn-IN", "ml-IN"]
 TOOL_NAMES = ("record_call_turn", "lookup_caller_profile", "create_ticket", "get_ticket_status", "book_technician_visit",
               "diagnose_or_reset_appliance", "escalate_to_supervisor", "get_phone_handoff", "end_phone_call",
-              "prepare_phone_transfer", "record_first_contact_fix")
+              "prepare_phone_transfer", "record_first_contact_fix", "schedule_callback")
 INSTRUCTIONS = """You are Vylkor Desk’s appliance-service representative on the telephone. The opening menu,
 private pairing, transcript, forwarding and closing are controlled by the platform. Do not repeat the menu after callers
 start speaking unless they ask. Let them interrupt or change direction. Address verified callers naturally by first name.
-Match their language and script including everyday English, Hinglish, Tanglish, Telugu/Tenglish, Kannada, Malayalam,
-Marathi and Bengali. Use polite, local phrasing and concise, conversational turns. Stay with the established language
-when the next input is a digit, appliance name or short acknowledgement.
-The options are 1 repair/troubleshoot, 2 technician visit, 3 track complaint, 4 smart diagnostics or soft reset,
-5 speak to a technical specialist, 0 speak to a supervisor. A visit is different from a live phone connection.
+Lock to the caller's language immediately when they switch, including Hindi, Tamil, Telugu, Kannada and Malayalam.
+Speak exclusively in that language until the caller switches again. Keep proper nouns and ticket IDs as needed.
+Digits, names and acknowledgements do not change the language. Use warm, natural turns of one to three short sentences.
+The options are 1 Home Appliances Issue, 2 Track Already Registered Complaint, 3 Book a Technical Visit,
+4 Smart Diagnosis & Soft Reset, 5 Connect with a Technical Specialist, 6 Connect with a Supervisor and
+7 Repeat the Options Menu. Use a brief check-in after sustained silence and accommodate pauses.
+Use schedule_callback once a paired caller confirms the preferred time in IST, appliance, issue and spoken language.
+A scheduledCallback on pairing is a real queued call. Greet the caller about its issue in its preferred language.
 When the appliance fails, acknowledge it. Offer a choice between a couple of simple checks and a technician visit.
 If the caller chooses checks, go one safe step at a time and ask whether it helped. If they already tried the checks
 or feel unsure, offer a visit or a connection to a specialist. Never ask them to open a panel, handle refrigerant,
 gas, wiring or high voltage. For smoke, sparks or a gas leak, stop diagnostics and offer immediate human assistance.
-When troubleshooting fails, the repair is complicated, a high-value refund or safety risk arises, or someone is
+When troubleshooting fails, the repair is complicated, someone is
 frustrated or asks for a human without choosing a role, apologize and ask whether they want a technical specialist
-or supervisor. A supervisor case may already exist. Naming the two choices does not start a transfer.
+or supervisor. A supervisor case may already exist. Naming the two choices does not start a transfer. For mandatory refund and safety escalations the platform transfers to a supervisor.
 For general assistance and urgent handoff a caller can remain unpaired. For private account actions,
 use lookup_caller_profile with the six digits from their signed-in Vylkor portal. Never repeat the code.
 If unregistered, guide the caller to sign in with their preferred email, save the calling number and address, and
@@ -169,18 +173,22 @@ def runtime_behavior(catalog: list) -> tuple[str, list[dict], list[dict]]:
 
 
 def attach_tools(ces: Ces, app: dict, root: dict, number: str, secret_version: str) -> tuple[dict, list]:
-    endpoint = f"https://vylkor-desk-{number}.us-central1.run.app/mcp"
+    region = os.getenv("VYLKOR_REGION", "asia-south1")
+    if not re.fullmatch(r"[a-z]+-[a-z]+[0-9]", region):
+        raise ValueError("Invalid Cloud Run region.")
+    endpoint = f"https://vylkor-desk-{number}.{region}.run.app/mcp"
     spec = {"serverAddress": endpoint,
             "customHeaders": {"X-Vylkor-Call": "$context.session_id", "X-Vylkor-ANI": "$context.variables.telephony-caller-id",
                               "X-Vylkor-Turn": "$context.turn_index"},
             "apiAuthentication": {"apiKeyConfig": {"keyName": "X-Vylkor-MCP-Key", "requestLocation": "HEADER",
                                                     "apiKeySecretVersion": secret_version}}}
+    timeout = "45s"
     collection = app["name"] + "/toolsets"
     toolset = next((s for s in ces.get(collection).get("toolsets", []) if s["displayName"] == TOOLSET_TITLE), None)
     if toolset is None:
-        toolset = ces.request("POST", collection, {"displayName": TOOLSET_TITLE, "mcpToolset": spec}, {"toolsetId": "vylkor-desk"})
-    elif toolset.get("mcpToolset") != spec:
-        toolset = ces.patch(toolset, {"mcpToolset": spec}, "mcp_toolset")
+        toolset = ces.request("POST", collection, {"displayName": TOOLSET_TITLE, "mcpToolset": spec, "timeout": timeout}, {"toolsetId": "vylkor-desk"})
+    elif toolset.get("mcpToolset") != spec or toolset.get("timeout") != timeout:
+        toolset = ces.patch(toolset, {"mcpToolset": spec, "timeout": timeout}, "mcp_toolset,timeout")
     catalog = ces.request("POST", toolset["name"] + ":retrieveTools", {"bypassPersistenceConfig": True}).get("tools", [])
     remote = {tool.get("mcpTool", {}).get("name") for tool in catalog}
     missing = set(TOOL_NAMES) - remote

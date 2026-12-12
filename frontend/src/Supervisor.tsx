@@ -19,6 +19,7 @@ import {
 } from "./session";
 import type { HandoffItem, Receipt, SupervisorDetail } from "./session";
 import { ProofLink, ReceiptProof, zendeskTicketLink } from "./Proof";
+import { ConferenceButton } from "./ConferenceButton";
 import { PhoneActivity } from "./PhoneActivity";
 
 type Connector = { id: string; label: string; status: string; detail: string };
@@ -72,7 +73,9 @@ function ZendeskTickets({ cases }: { cases: HandoffItem[] }) {
 
 const detailPath = (ref: string) =>
   "/api/supervisor/escalations/" + encodeURIComponent(ref);
-export default function Supervisor({ initialRef }: { initialRef: string }) {
+export default function Supervisor({ initialRef, technician = false, onWaiting }: {
+  initialRef: string; technician?: boolean; onWaiting?: (reference: string) => void;
+}) {
   const [rows, setRows] = useState<HandoffItem[]>([]),
     [selected, setSelected] = useState(initialRef),
     [detail, setDetail] = useState<SupervisorDetail | null>(null);
@@ -98,7 +101,7 @@ export default function Supervisor({ initialRef }: { initialRef: string }) {
     let timer = 0;
     function update(data: { items: HandoffItem[] }) {
       if (!ctl.signal.aborted) {
-        setRows(data.items);
+        setRows(technician ? data.items.filter(item => item.reason === "TECHNICAL_SPECIALIST") : data.items);
         setSync("Receiving updates");
         setError("");
       }
@@ -127,12 +130,12 @@ export default function Supervisor({ initialRef }: { initialRef: string }) {
       ctl.abort();
       window.clearTimeout(timer);
     };
-  }, [cycle, visible]);
+  }, [cycle, visible, technician]);
   const [connectorsOpen, setConnectorsOpen] = useState(false);
   const [connectors, setConnectors] = useState<Connector[]>([]);
   const [connectorError, setConnectorError] = useState(false);
   useEffect(() => {
-    if (!visible) return;
+    if (!visible || technician) return;
     const ctl = new AbortController();
     async function readConnectors() {
       try {
@@ -145,27 +148,67 @@ export default function Supervisor({ initialRef }: { initialRef: string }) {
     void readConnectors();
     const timer = window.setInterval(readConnectors, 65000);
     return () => { ctl.abort(); window.clearInterval(timer); };
-  }, [cycle, visible]);
-  const zendeskLive = connectors.some(c => c.id === "zendesk" && c.status === "verified");
-  const stamp = rows.find((r) => r.ref === selected)?.updatedAt;
+  }, [cycle, visible, technician]);
+  const zendesk = connectors.find(c => c.id === "zendesk");
+  const zendeskLive = zendesk?.status === "verified";
+  const ticketMode = zendeskLive ? "ZENDESK LIVE" : zendesk?.status === "fallback" ? "FIRESTORE NATIVE" : "";
   useEffect(() => {
     wanted.current = selected;
-    setDetail(null);
+    setDetail(previous => previous?.item.ref === selected ? previous : null);
     setDetailError("");
-    setReply("");
-    if (!selected) return;
+    if (!selected || !visible) return;
     const ctl = new AbortController();
-    void request<SupervisorDetail>(detailPath(selected), { signal: ctl.signal })
-      .then((row) => {
-        if (!ctl.signal.aborted) setDetail(row);
-      })
-      .catch((e) => {
-        if (!ctl.signal.aborted) setDetailError(errorMessage(e));
-      });
-    return () => ctl.abort();
-  }, [selected, stamp, cycle]);
+    let retry = 0;
+    const update = (next: SupervisorDetail) => {
+      if (ctl.signal.aborted) return false;
+      if (technician && next.item.reason !== "TECHNICAL_SPECIALIST") {
+        setDetail(null); setDetailError("This case belongs to a different queue."); return false;
+      }
+      setDetail(next); setDetailError("");
+      return next.item.status !== "resolved";
+    };
+    async function listen() {
+      try {
+        const first = await request<SupervisorDetail>(detailPath(selected), { signal: ctl.signal });
+        if (!update(first)) return;
+        await readEvents<SupervisorDetail>(detailPath(selected) + "/events", ctl.signal, update);
+      } catch (err) {
+        if (ctl.signal.aborted) return;
+        setDetailError(errorMessage(err));
+        if (err instanceof ApiError && [401, 403, 404].includes(err.status)) {
+          setDetail(null); return;
+        }
+      }
+      if (!ctl.signal.aborted) retry = window.setTimeout(listen, 2500);
+    }
+    void listen();
+    return () => { ctl.abort(); window.clearTimeout(retry); };
+  }, [selected, visible, cycle, technician]);
+  useEffect(() => { setReply(""); }, [selected]);
   const incoming = rows.find((r) => r.ref === selected && r.status === "waiting")
     ?? rows.find((r) => r.status === "waiting");
+  useEffect(() => { onWaiting?.(incoming?.ref || ""); }, [incoming?.ref, onWaiting]);
+  useEffect(() => {
+    let mounted = true;
+    const arm = () => {
+      try {
+        audio.current ??= new AudioContext();
+        void audio.current.resume().then(() => {
+          if (mounted && audio.current?.state === "running") setSound(true);
+        }).catch(() => {});
+      } catch { /* The visual alert works without Web Audio. */ }
+      window.removeEventListener("pointerdown", arm); window.removeEventListener("keydown", arm);
+    };
+    if (navigator.userActivation?.isActive) arm();
+    else {
+      window.addEventListener("pointerdown", arm, { passive: true });
+      window.addEventListener("keydown", arm);
+    }
+    return () => {
+      mounted = false;
+      window.removeEventListener("pointerdown", arm); window.removeEventListener("keydown", arm);
+    };
+  }, []);
   useEffect(() => {
     const ctx = audio.current;
     if (
@@ -238,7 +281,7 @@ export default function Supervisor({ initialRef }: { initialRef: string }) {
     <>
       <div className="page-intro intro-actions">
         <div>
-          <h1>Supervisor inbox</h1>
+          {technician ? <h2>Technical specialist queue</h2> : <h1>Supervisor inbox</h1>}
           <p>Review escalations and join callers waiting for a handoff.</p>
         </div>
         <div className="button-line">
@@ -260,13 +303,13 @@ export default function Supervisor({ initialRef }: { initialRef: string }) {
           {error}
         </p>
       )}
-      <details className="card connector-details" onToggle={(event) => setConnectorsOpen(event.currentTarget.open)}>
-        <summary>Service connectors {zendeskLive && <span className="status-pill">ZENDESK LIVE</span>}</summary>
+      {!technician && <><details className="card connector-details" onToggle={(event) => setConnectorsOpen(event.currentTarget.open)}>
+        <summary>Service connectors {ticketMode && <span className="status-pill">{ticketMode}</span>}</summary>
         {connectorError && <p className="muted">Connector status unavailable.</p>}
         {connectors.map(c => <p key={c.id}><strong>{c.label}</strong> · {c.status}<br/><small>{c.detail}</small></p>)}
-        {connectorsOpen && visible && <ZendeskTickets cases={rows} />}
+        {connectorsOpen && visible && zendeskLive && <ZendeskTickets cases={rows} />}
       </details>
-      <PhoneActivity visible={visible} />
+      <PhoneActivity visible={visible} /></>}
       {incoming && (
         <div className="handoff-note" role="status">
           <BellRing size={20} />
@@ -367,6 +410,8 @@ export default function Supervisor({ initialRef }: { initialRef: string }) {
                   </div>
                 ))}
               </div>
+              {detail.item.callerConnected !== false && detail.session.sourceChannel !== "google-cx" && ["waiting", "taken", "accepted"].includes(detail.item.status) &&
+                <ConferenceButton key={detail.session.id} sessionId={detail.session.id} onError={setDetailError} />}
               {detail.item.status === "waiting" && (
                 <button
                   className="primary-btn"
@@ -374,7 +419,7 @@ export default function Supervisor({ initialRef }: { initialRef: string }) {
                   onClick={() => change("takeover")}
                 >
                   <Headphones size={16} />
-                  Accept &amp; take over call
+                  Take over by text
                 </button>
               )}
               {["taken", "accepted"].includes(detail.item.status) && (
@@ -408,7 +453,7 @@ export default function Supervisor({ initialRef }: { initialRef: string }) {
                     onClick={() => change("resolve")}
                   >
                     <Check size={15} />
-                    Resolve case
+                    End Handoff / Resolve
                   </button>
                 </>
               )}

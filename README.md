@@ -1,6 +1,6 @@
 # Vylkor Desk
 
-[Open Vylkor Desk](https://vylkor-desk-491565698054.us-central1.run.app) · [Connected device node](https://vylkor-desk-491565698054.us-central1.run.app/device-node) · [Service ledger](https://docs.google.com/spreadsheets/d/1IikIGv4IQaVE3hZhgaLT66SSHL3Rd-BZui6lhF2NpQo/edit) · [Weekly operations report](https://docs.google.com/presentation/d/10PG2xrWS4t_X1vxiJKlluKM8Fc5-2iAc4dMR7eF_tKo/edit) · [Service documents](https://drive.google.com/drive/folders/1lyFSNBZK0ntlnhbaeoImmFvljR3ExrdC)
+[Open Vylkor Desk](https://vylkor-desk-491565698054.asia-south1.run.app) · [Connected device node](https://vylkor-desk-491565698054.asia-south1.run.app/device-node) · [Service ledger](https://docs.google.com/spreadsheets/d/1IikIGv4IQaVE3hZhgaLT66SSHL3Rd-BZui6lhF2NpQo/edit) · [Weekly operations report](https://docs.google.com/presentation/d/10PG2xrWS4t_X1vxiJKlluKM8Fc5-2iAc4dMR7eF_tKo/edit) · [Service documents](https://drive.google.com/drive/folders/1lyFSNBZK0ntlnhbaeoImmFvljR3ExrdC)
 
 Vylkor Desk helps customers troubleshoot appliances, arrange a technical specialist visit, and track an existing complaint by voice or text. Genz Innovators built the service for Build with Google Gemini, PS 03.
 
@@ -17,7 +17,23 @@ The submission report includes the judge walkthrough, verified customer journeys
 
 Calls use Gemini Live’s Kore voice throughout. The browser streams 20 ms, 16 kHz microphone frames and schedules 24 kHz playback. The voice panel shows end-of-speech to first Gemini PCM, the measured playback cutoff after an interruption, and parallel booking-tool duration. Audibly playing a verified reply also takes network and verification time. A prepared audio cue uses the same call’s Kore voice while booking runs.
 
-The spoken welcome and the web menu offer **1** for troubleshooting, **2** for technician visits, **3** for ticket status, **4** for connected-device diagnostics, **5** for a technical specialist, and **0** for a supervisor. Speak at any time or open **Menu** during a web call. A selected handoff shows its ticket and direct-dial button inside the customer session. The hotline accepts keypad input. Registered callers can pair their service history using **Verify phone call** in the portal.
+The browser and Google telephone agent offer the same seven options. Speak a choice or use the telephone keypad.
+
+| Key | Service |
+| --- | --- |
+| 1 | Home Appliances Issue |
+| 2 | Track Already Registered Complaint |
+| 3 | Book a Technical Visit |
+| 4 | Smart Diagnosis & Soft Reset |
+| 5 | Connect with a Technical Specialist |
+| 6 | Connect with a Supervisor |
+| 7 | Repeat the Options Menu |
+
+India callers can start browser voice without an international telephone charge. The public US hotline is **+1 (218) 270-9087**. The service accepts both US and Indian customer numbers. To enable a separately provisioned public Indian line, bind `INDIA_HOTLINE_NUMBER` in Secret Manager. An optional `INDIA_SIP_URI` identifies an operator-provisioned SIP trunk. The private specialist and supervisor destinations are distinct from public inbound numbers.
+
+Customer sign-in uses Google Identity. A customer can schedule a callback in IST, track a visit, and answer from the portal or ready email. A verified caller can also pick up a due callback on the hotline. Staff roles unlock the technician queue and supervisor tools. Administrators manage assignments, working hours, the refund threshold and targeted QA cleanup. Technician completion uses a customer OTP and produces a service receipt.
+
+Cloud Run and Vertex use Mumbai. The telephone channel remains in the Google US multi-region. The default daily limit covers 24 admitted calls across both channels. Cloud Run scales to zero. [Release verification](docs/v2-verification.md)
 
 The catalog covers air conditioners, refrigerators, televisions, washing machines, microwave and convection ovens, water purifiers, water heaters, chimneys and hobs, dishwashers, coolers and fans, inverters and stabilizers, and pumps and motors.
 
@@ -79,7 +95,7 @@ For Cloud Run, set `VYLKOR_PROJECT` and `VYLKOR_ACCOUNT` to the authorized proje
 infra/deploy.sh plan
 infra/deploy.sh apply
 .venv/bin/python infra/cx_agent.py version --project "$VYLKOR_PROJECT" --account "$VYLKOR_ACCOUNT"
-.venv/bin/python infra/smoke.py https://vylkor-desk-491565698054.us-central1.run.app
+.venv/bin/python infra/smoke.py https://vylkor-desk-491565698054.asia-south1.run.app
 ```
 
 The service uses request-based CPU, zero minimum instances, a maximum of two instances, one vCPU, 512 MiB and a 300-second request timeout. Secret Manager holds authentication and Workspace credentials. Web and phone starts share one Firestore counter capped at 24 per UTC day. Active requests, builds, model use, storage and secrets may incur charges. [Resource inventory](docs/production-resources.json) · [Verification report](docs/production-verification.md)
@@ -94,6 +110,6 @@ To link a real Nest thermostat, supply `SDM_PROJECT_ID`, `SDM_CLIENT_ID`, `SDM_C
 
 ### Telephone deployment
 
-In the `us` multi-region, **Vylkor Desk Telephony Agent → Deploy → Vylkor Desk Phone** identifies Google deployment `04086a37-27ab-4e38-a756-be1c35c43f2a` on the published version **vylkor-94c5015678**. The active Standard PSTN deployment has DTMF keypad input and caller interruptions enabled. Its native transfer reads the private destinations from the pinned `TECHNICAL_SPECIALIST_FORWARD_NUMBER` and `SUPERVISOR_FORWARD_NUMBER` secrets. Set `VYLKOR_US_HOTLINE=+12182709087` when binding the issued number on Cloud Run. The portal reads it from `/api/phone`. To publish a later version to this existing phone deployment, pass both `--phone-deployment` and `--phone-number` to the `infra/cx_agent.py version` command. [Google Telephony Platform guide](https://docs.cloud.google.com/gemini-enterprise-cx/cx-agent-studio/deploy/google-telephony-platform)
+In the `us` multi-region, **Vylkor Desk Telephony Agent → Deploy → Vylkor Desk Phone** identifies Google deployment `04086a37-27ab-4e38-a756-be1c35c43f2a` on the published version **vylkor-73b8f0cec7**. The active Standard PSTN deployment has DTMF keypad input and caller interruptions enabled. Its native transfer reads the private destinations from the pinned `TECHNICAL_SPECIALIST_FORWARD_NUMBER` and `SUPERVISOR_FORWARD_NUMBER` secrets. Set `US_HOTLINE_NUMBER=+12182709087` when binding the issued number on Cloud Run. The portal reads it from `/api/phone`. To publish a later version to this existing phone deployment, pass both `--phone-deployment` and `--phone-number` to the `infra/cx_agent.py version` command. [Google Telephony Platform guide](https://docs.cloud.google.com/gemini-enterprise-cx/cx-agent-studio/deploy/google-telephony-platform)
 
 The customer portal features a kitchen photograph by Max Vakhtbovych. [Photograph](https://www.pexels.com/photo/interior-of-modern-minimalist-kitchen-with-glossy-cabinets-7061668/) · [Pexels license](https://www.pexels.com/license/)

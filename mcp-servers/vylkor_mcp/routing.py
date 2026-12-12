@@ -9,7 +9,7 @@ from .http import path_id, required_id, resource_id
 from .live import CALENDAR, LiveTools
 from .mail import customer_details, format_receipt, maps_link, message_headers, send_customer_escalation, send_message
 from .schema import JSON
-from .zendesk import Zendesk
+from .zendesk import Zendesk, ZendeskAccessUnavailable
 
 
 async def dispatch(provider: LiveTools, channel: str, case: JSON, context: JSON) -> JSON:
@@ -35,8 +35,11 @@ async def dispatch(provider: LiveTools, channel: str, case: JSON, context: JSON)
             verified = context.get("customerUid") and profile.get("uid") == context["customerUid"]
             zd: JSON = next((d["data"] for d in case["dispatches"] if d["name"] == "zendesk" and d.get("success") and d.get("reason") == reason), {})
             thread = None
-            if verified and zd:
-                thread = await Zendesk(provider.gateway.client).mail_thread(zd, profile["email"], zd["zendeskExternalId"])
+            if verified and zd.get("zendeskTicketId"):
+                try:
+                    thread = await Zendesk(provider.gateway.client).mail_thread(zd, profile["email"], zd["zendeskExternalId"])
+                except ZendeskAccessUnavailable:
+                    pass
             message = EmailMessage()
             message_headers(message, addr, "Specialist handoff requested · " + ref,
                             fingerprint(provider.session, "specialist-alert"), thread)

@@ -1,0 +1,75 @@
+.hotline-options, .channel-notes, .ops-tabs, .ops-inline, .ops-item-heading {
+  display: flex; flex-wrap: wrap; align-items: center; gap: .6rem 1.25rem;
+}
+.hotline-options { align-items: stretch; }
+.hotline-options > * { text-align: left; }
+.india-call-btn {
+  display: inline-flex; align-items:center; gap:.55rem; color: var(--green);
+  padding:0; border:0; background: transparent;
+}
+.india-call-btn > span { display:grid; gap:.12rem; }
+.india-call-btn small, .hotline-link small {font-size:.74rem; font-weight:650;}
+.india-call-btn strong {font-size:.88rem; line-height:1.25;}
+.india-call-btn .header-routing {font-size:.64rem;font-weight:530;color:var(--muted);}
+.india-call-btn:hover strong {text-decoration:underline;}
+.hotline-card .hotline-options {flex-direction:column; align-items:flex-start; gap:.9rem;}
+.channel-notes {gap:.4rem; margin-top:.65rem;}
+.channel-notes span {background:var(--pale);padding:.23rem .48rem;border-radius:.35rem;color:var(--green);font-size:.68rem; font-weight:650;}
+.public-site .hotline-card .hotline-options {flex-direction:row;gap:1.8rem;}
+.sidebar-logout {margin-top:1.3rem;}
+.ops-columns {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));align-items:start;gap:1rem;}
+.ops-card {margin:0 0 1rem; overflow-wrap:anywhere;}
+.ops-card h2 {margin:0 0 .8rem;}
+.ops-card p,.ops-dialog p {font-size:.89rem;line-height:1.55;color:var(--muted);margin:.5rem 0 .8rem;}
+.ops-card small,.ops-dialog small {font-size:.78rem;color:var(--muted);}
+.ops-card .button-line,.ops-dialog .button-line {flex-wrap:wrap;}
+.ops-form {display:grid;gap:1rem;}
+.ops-form > h2 {margin:0;}
+.ops-form > button {justify-self:start;}
+.ops-form label,.ops-inline label {display:grid;gap:.35rem;font-size:.81rem;font-weight:700;color:var(--green);min-width:0;}
+.ops-form input,.ops-form select,.ops-form textarea,.ops-inline select,.fields select {
+  width:100%;min-width:0;min-height:42px;padding:.5rem .65rem;border:1px solid #b9c9bd;
+  border-radius:7px;background:#fff;color:var(--ink);font:inherit;font-weight:500;font-size:.94rem;
+}
+.fields select {display:block;margin:6px 0 1px;}
+.ops-form textarea {resize:vertical;}
+.ops-form input:read-only {background:#f4f6f1;}
+.ops-field-row {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:.8rem;}
+.ops-list {list-style:none;padding:0;margin:.5rem 0;}
+.ops-list li {padding:.8rem 0;border-top:1px solid var(--border);}
+.ops-item-heading {justify-content:space-between;gap:.4rem;}
+.ops-item-heading h2 {margin:0;}
+.ops-item-heading > strong {font-size:.93rem;}
+.ops-inline {align-items:end;}
+.ops-inline label {flex:1 1 14rem;}
+.ops-tabs {margin-bottom:1rem;gap:.4rem;}
+.ops-tabs button {border:1px solid var(--border);border-radius:2rem;padding:.53rem .86rem;font-size:.82rem;}
+.ops-tabs button[aria-pressed="true"] {color:#fff;background:var(--green);}
+.visit-stages {padding:0;list-style:none;display:flex;flex-wrap:wrap;gap:.3rem .8rem;margin:1rem 0;}
+.visit-stages li {display:inline-flex;align-items:center;gap:.28rem;font-size:.72rem;color:var(--muted);}
+.visit-stages i {display:grid;place-items:center;border:1px solid var(--border);border-radius:50%;width:1.25rem;height:1.25rem;font-size:.68rem;font-style:normal;}
+.visit-stages [data-done="true"] i {background:var(--green);color:white;}
+.visit-stages [aria-current] {font-weight:800;}
+.ops-metrics {display:grid;margin:0;grid-template-columns:repeat(4,minmax(0,1fr));gap:.8rem;}
+.ops-metrics dt {font-size:.75rem;color:var(--muted);}
+.ops-metrics dd {font-size:clamp(.95rem,2vw,1.45rem);line-height:1.35;font-weight:740;margin:.32rem 0 0;}
+.ops-dialog {width:min(92vw,27rem);border:1px solid var(--border);border-radius:1.2rem;padding:clamp(1.3rem,5vw,2rem);color:var(--ink);}
+.ops-dialog::backdrop {background:rgba(20,42,35,.57);}
+.ops-dialog h2 {font-size:1.45rem;line-height:1.2;margin:.9rem 0 .6rem;}
+.ops-dialog .ops-form,.ops-dialog>.button-line {margin-top:1rem;}
+.ops-icon {display:grid;place-items:center;width:3.25rem;height:3.25rem;border-radius:50%;color:var(--green);background:var(--lime);}
+.otp-details,.conference-control {padding:.65rem .8rem;border-radius:.6rem;background:var(--pale);margin:.6rem 0;}
+.conference-control button {padding:.55rem .8rem;color:#fff;background:var(--green);border-radius:.5rem;font-weight:650;}
+.conference-control p {margin:.2rem 0 .5rem;}
+@media(max-width:960px) {
+  .ops-columns {grid-template-columns:minmax(0,1fr);}
+  .portal-header .hotline-options {gap:.5rem .8rem;}
+}
+@media(max-width:580px) {
+  .ops-metrics {grid-template-columns:repeat(2,minmax(0,1fr));}
+  .ops-field-row {grid-template-columns:1fr;}
+  .hotline-options {gap:.65rem .85rem;}
+  .hotline-options strong {font-size:.79rem;}
+  .hotline-options small,.hotline-options .hotline-label {font-size:.65rem;}
+  .public-site .hotline-card .hotline-options {gap:.8rem;}
+}

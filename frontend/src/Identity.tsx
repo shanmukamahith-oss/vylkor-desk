@@ -19,7 +19,7 @@ import {
 } from "lucide-react";
 import Hotline from "./Hotline";
 import { ApiError, errorMessage, request } from "./session";
-import type { Account } from "./session";
+import type { Account, PhoneChannels } from "./session";
 
 type IdentityApi = {
   initialize(options: {
@@ -195,6 +195,9 @@ function GoogleSignIn({
             }
           },
         });
+        // Signed-in pages can be restored before Google's script has been loaded.
+        // Apply the account-choice preference again when the public button initializes.
+        api.disableAutoSelect();
         let previousWidth = 0;
         const render = () => {
           const width = Math.min(
@@ -263,14 +266,16 @@ export function Welcome({
   onSignedIn,
 }: {
   account: Account;
-  hotline: string | null;
+  hotline: PhoneChannels;
   onSignedIn: () => Promise<void>;
 }) {
+  const signIn = useRef<HTMLDivElement>(null);
+  function focusSignIn() { signIn.current?.focus(); signIn.current?.scrollIntoView({ behavior: "smooth", block: "center" }); }
   return (
     <div className="public-site">
       <header className="public-header">
         <Brand />
-        <Hotline number={hotline} />
+        <Hotline channels={hotline} onBrowserCall={focusSignIn} />
         <a className="text-link" href="#services">
           Our services <ArrowDownRight size={16} />
         </a>
@@ -283,7 +288,7 @@ export function Welcome({
               Talk through an appliance problem, arrange a specialist visit, or
               check an existing repair.
             </p>
-            <GoogleSignIn account={account} onSignedIn={onSignedIn} />
+            <div ref={signIn} tabIndex={-1} aria-label="Sign in for a browser voice call"><GoogleSignIn account={account} onSignedIn={onSignedIn} /></div>
             <p className="signin-note">
               Sign in to access your service profile and bookings.
             </p>
@@ -328,7 +333,7 @@ export function Welcome({
             </div>
           ))}
         </section>
-        <Hotline number={hotline} card />
+        <Hotline channels={hotline} onBrowserCall={focusSignIn} card />
         <Categories />
       </main>
       <Footer />

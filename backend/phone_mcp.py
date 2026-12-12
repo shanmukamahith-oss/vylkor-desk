@@ -133,6 +133,11 @@ def phone_mcp(desk: Desk) -> tuple[FastMCP[Any], PhoneEndpoint]:
         )
 
     @server.tool()
+    async def schedule_callback(slot: str, appliance: str, issue: str, language: str) -> Doc:
+        """Schedule a verified caller's requested callback after they confirm the issue, local time and language."""
+        return await run("schedule_callback", lambda c: c.schedule_callback(slot, appliance, issue, language))
+
+    @server.tool()
     async def escalate_to_supervisor(
         reason: Literal["HIGH_VALUE_REFUND", "SAFETY_HAZARD", "CUSTOMER_ANGER", "MANUAL_REQUEST"]
     ) -> Doc:

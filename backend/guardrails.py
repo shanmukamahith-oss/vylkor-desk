@@ -43,7 +43,7 @@ def _amounts(phrase: str) -> list[Decimal]:
     return values
 
 
-def evaluate(turns: list[str]) -> list[tuple[str, str]]:
+def evaluate(turns: list[str], refund_threshold: int = 5000) -> list[tuple[str, str]]:
     if not turns:
         return []
     latest = "".join(str(unicodedata.decimal(c)) if c.isdecimal() else c for c in turns[-1])
@@ -53,8 +53,8 @@ def evaluate(turns: list[str]) -> list[tuple[str, str]]:
     previous = turns[-2] if len(turns) > 1 else ""
     if CLAIM.search(latest) or (CLAIM.search(previous) and re.search(r"₹|rupee|amount|it is|it.s|^\s*[\d०-९]", latest, re.I)):
         highest = max(_amounts(latest), default=Decimal(0))
-        if highest > 5000:
-            risks.append(("refund", f"Requested ₹{highest:,.2f} exceeds the ₹5,000 approval threshold."))
+        if highest > refund_threshold:
+            risks.append(("refund", f"Requested ₹{highest:,.2f} exceeds the ₹{refund_threshold:,} approval threshold."))
     if MANUAL.search(latest):
         risks.append(("manual", "Caller requested a supervisor."))
     if len(turns) >= 2 and all(ANGRY.search(t) for t in turns[-2:]):

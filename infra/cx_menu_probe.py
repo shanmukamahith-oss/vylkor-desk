@@ -41,7 +41,7 @@ def main():
     parser.add_argument("--expect-target", choices=["specialist", "supervisor"])
     parser.add_argument("--output", required=True, type=Path)
     group = parser.add_mutually_exclusive_group(required=True)
-    group.add_argument("--dtmf", choices=list("012345"))
+    group.add_argument("--dtmf", choices=list("1234567"))
     group.add_argument("--text")
     group.add_argument("--wav", type=Path)
     group.add_argument("--pair", action="store_true")

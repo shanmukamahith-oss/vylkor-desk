@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
+import httpx
 import os
 import re
 import secrets
@@ -13,15 +14,20 @@ import unicodedata
 from datetime import UTC, datetime
 from typing import Any, cast
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Request, Response
+from google.auth.exceptions import GoogleAuthError
 from google.cloud import firestore
 from google.cloud.firestore_v1.base_query import FieldFilter
 
 from vylkor_mcp.common import IST
 
+from .fcr_receipts import enqueue
+from .callbacks import create_for_voice, due_for_phone
+from .field_data import settings
+from vylkor_mcp.phone_numbers import canonical_phone, public_phones
 from .call_menu import TARGETS, forwarding_phone, selected_option
 from .text_intent import confirmed, visit_slot
-from .customer_auth import identity_from_connection, is_supervisor, mac, read
+from .customer_auth import identity_from_connection, is_supervisor, mac, opened, read
 from .service import Desk, DeskError, line, new_call_document
 from .storage import Doc, FirestoreStore, MemoryStore, Store, now
 
@@ -113,8 +119,7 @@ def private_transcript(text: str, prompt: str = "") -> str:
 
 
 def phone_ani(value: str) -> str:
-    value = value.removeprefix("tel:").strip()
-    return value if E164.fullmatch(value) else ""
+    return canonical_phone(value)
 
 
 async def find_profile(store: Store, phone: str) -> Doc:
@@ -137,10 +142,18 @@ async def find_profile(store: Store, phone: str) -> Doc:
 def phone_router(desk: Desk) -> APIRouter:
     router = APIRouter()
 
+    @router.post("/internal/phone-handoff/{phase}", include_in_schema=False)
+    async def resume_handoff(phase: str, request: Request) -> Response:
+        authorization = request.headers.get("Authorization", "")
+        sid = opened("phone-handoff-" + phase, authorization[7:]) if authorization.startswith("Bearer ") else ""
+        if phase not in {"route", "close"} or not re.fullmatch(r"[0-9a-f]{32}", sid):
+            raise HTTPException(403, "A signed telephone task is required.")
+        await desk.flush_phone_handoff(sid, closing=phase == "close")
+        return Response(status_code=204)
+
     @router.get("/api/phone")
     async def hotline() -> Doc:
-        number = os.getenv("VYLKOR_US_HOTLINE", "")
-        return {"hotline": number if re.fullmatch(r"\+1[2-9][0-9]{9}", number) else None}
+        return {**public_phones(), "indiaTransferAvailable": all(forwarding_phone(t).startswith("+91") for t in TARGETS.values())}
 
     @router.post("/api/me/phone-code")
     async def issue(request: Request) -> Doc:
@@ -225,7 +238,7 @@ class PhoneCall:
         except KeyError:
             pass
         doc = new_call_document(self.sid, "AUTO", {}, [], store.name, secrets.token_urlsafe(32))
-        doc.update(sourceChannel="google-cx", _phoneAni=self.ani_key, _phoneStarted=int(time.time()))
+        doc.update(_refundThreshold=(await settings(store))["refundThreshold"], sourceChannel="google-cx", _phoneAni=self.ani_key, _phoneStarted=int(time.time()))
         if isinstance(store, MemoryStore):
             if self.sid not in store.docs:
                 await store.create(doc)
@@ -256,7 +269,7 @@ class PhoneCall:
         doc = await self.start()
         if doc.get("customerUid"):
             await self.desk.reconcile_phone_pairing(self.sid)
-            return {"recognized": True, "verified": True, "firstName": str(doc["customerProfile"].get("name", "")).split(" ")[0]}
+            return await self.verified_profile_receipt(doc["customerProfile"])
         profile = await find_profile(self.desk.store, self.ani)
         owner = str(profile.get("uid", ""))
         if not owner or not CODE.fullmatch(verification_code):
@@ -302,7 +315,23 @@ class PhoneCall:
 
         await self.desk.store.update(self.sid, bind)
         await self.desk.reconcile_phone_pairing(self.sid)
-        return {"recognized": True, "verified": True, "firstName": str(profile.get("name", "")).split(" ")[0]}
+        return await self.verified_profile_receipt(profile)
+
+    async def verified_profile_receipt(self, profile: Doc) -> Doc:
+        receipt: Doc = {"recognized": True, "verified": True, "firstName": str(profile.get("name", "")).split(" ")[0]}
+        if slot := await due_for_phone(self.desk, profile["uid"], self.sid):
+            receipt["scheduledCallback"] = slot
+        return receipt
+
+    async def schedule_callback(self, slot: str, appliance: str, issue: str, language: str) -> Doc:
+        doc = await self.start()
+        if not self.turn or not any(t["id"] == "cx-" + self.turn and t["speaker"] == "caller" for t in doc["transcript"]):
+            raise DeskError("A recorded caller turn is required.", 409)
+        try:
+            return await create_for_voice(self.desk, self.sid, slot, appliance, issue, language, self.turn)
+        except HTTPException as exc:
+            raise DeskError(str(exc.detail), exc.status_code) from exc
+
 
     async def caller_turn(self, utterance: str, previous_agent_reply: str) -> Doc:
         if not self.turn:
@@ -336,24 +365,38 @@ class PhoneCall:
             await self.desk.store.update(self.sid, prior)
         # Google also wraps keypad sequences as text in model callbacks. Give only a single
         # complete digit menu semantics; the six-digit account challenge stays independent.
-        digit = re.fullmatch(r"(?:<dtmf>|DTMF[: ]+)?([0-5])#?(?:</dtmf>)?", utterance, re.I)
+        digit = re.fullmatch(r"(?:<dtmf>|DTMF[: ]+)?([1-7])#?(?:</dtmf>)?", utterance, re.I)
         selection = selected_option(digit[1] if digit else utterance,
                                     offered=bool((initial.get("handoffOffer") or {}).get("active")))
         if selection in TARGETS and self.ani:
             await self.desk.store.update(self.sid, lambda doc: doc.update(_phoneCallback=self.ani))
+        queue = os.getenv("VYLKOR_FCR_TASK_QUEUE", "") if isinstance(self.desk.store, FirestoreStore) else ""
         if digit:
-            state = await self.desk.select_menu(self.sid, digit[1], turn_id=turn_key)
+            state = await self.desk.select_menu(self.sid, digit[1], turn_id=turn_key, wait_dispatch=not queue)
         else:
-            state = await self.desk.input_text(self.sid, utterance, turn_key)
+            state = await self.desk.input_text(self.sid, utterance, turn_key, wait_dispatch=not queue)
         result = self.handoff_view(state)
         if pair_code:
             pairing = await self.lookup(pair_code)
             result.update(pairing=True, verifiedAccount=pairing.get("verified", False),
                           firstName=pairing.get("firstName", ""), pairingMessage=pairing.get("message", ""))
+            if pairing.get("scheduledCallback"):
+                result["scheduledCallback"] = pairing["scheduledCallback"]
         if selection and selection != "continue":
             result["selectedOption"] = selection
         result["offerHumanChoice"] = bool((state.get("handoffOffer") or {}).get("active"))
         target = TARGETS.get(selection, "")
+        risk = (state.get("escalation") or {}).get("reason")
+        if not target and risk in {"HIGH_VALUE_REFUND", "SAFETY_HAZARD"} and not initial.get("forwarding"):
+            state = await self.desk.request_forward(self.sid, "supervisor", turn_id=turn_key + "-risk-transfer", wait_dispatch=not queue)
+            result.update(self.handoff_view(state), offerHumanChoice=False)
+            target = "supervisor"
+        if queue and state.get("escalation") and not initial.get("_phoneDispatchQueued"):
+            try:
+                await enqueue(self.sid, queue, phone_phase="route")
+                await self.desk.store.update(self.sid, lambda row: row.update(_phoneDispatchQueued=True))
+            except (GoogleAuthError, httpx.HTTPError, ValueError):
+                await self.desk.flush_phone_handoff(self.sid)
         if target and (state.get("forwarding") or {}).get("target") == target:
             def authorize_transfer(doc: Doc) -> None:
                 doc["_phoneForwardConsent"] = {"turn": self.turn, "target": target}
@@ -408,14 +451,21 @@ class PhoneCall:
         reference = str(forwarding.get("ticketId") or (doc.get("escalation") or {}).get("reference") or "")
         ticket = " Your service reference is " + reference + "." if reference else ""
         callback = bool(self.ani or (doc.get("customerProfile") or {}).get("phone"))
+        queued_close = False
+        if doc.get("_phoneDispatchQueued") and number:
+            try:
+                await enqueue(self.sid, os.environ["VYLKOR_FCR_TASK_QUEUE"], phone_phase="close")
+                queued_close = True
+            except (GoogleAuthError, httpx.HTTPError, ValueError):
+                pass
         if callback:
-            await self.desk.note_transfer(self.sid, target, "callback_requested")
+            await self.desk.note_transfer(self.sid, target, "callback_requested", wait_dispatch=not queued_close)
         if not number:
             return {"transferStatus": "callback_requested" if callback else "console_handoff", "confirmation":
                     "The direct line is unavailable. Your handoff is in our service console." + ticket +
                     (" We have your callback number." if callback else " You can stay on the line while we follow up.")}
         await self.desk.note_transfer(self.sid, target, "transfer_requested")
-        await self.desk.end_voice(self.sid)
+        await self.desk.end_voice(self.sid, queued_phone_close=queued_close)
         # Use words for each digit so phone TTS cannot read it as an amount.
         digit_names = "zero one two three four five six seven eight nine".split()
         direct = "plus " + " ".join(digit_names[int(d)] for d in number[1:])

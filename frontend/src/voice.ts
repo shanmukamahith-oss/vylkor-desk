@@ -13,6 +13,9 @@ export type CallInput =
   | { type: 'handoff_select'; target: 'specialist' | 'supervisor' | 'continue' }
   | { type: 'customer_text'; text: string }
 export interface VoiceOptions {
+  humanOperator?: boolean
+  signal?: AbortSignal
+  onConference?: (active: boolean) => void
   onCallerTurn?: () => void
   sessionId: string
   token: string
@@ -45,6 +48,11 @@ export function unlockCallAudio() {
   return { context, resumed: context.resume() }
 }
 
+const activeAudio = new Set<() => void>()
+export function stopAllVoice() {
+  for (const stop of [...activeAudio]) stop()
+}
+
 type PlayingChunk = { start: number; end: number; samples: Float32Array }
 export async function connectVoice(options: VoiceOptions, unlocked: ReturnType<typeof unlockCallAudio>): Promise<VoiceConnection> {
   if (!navigator.mediaDevices?.getUserMedia || !window.AudioContext) {
@@ -52,7 +60,11 @@ export async function connectVoice(options: VoiceOptions, unlocked: ReturnType<t
   }
   options.onState?.('connecting')
   const { context } = unlocked
-  const playback = new Set<AudioBufferSourceNode>()
+  let playback: AudioWorkletNode | undefined
+  let playing = false
+  let flushId = 0
+  let pendingHumanAck = 0
+  let conference = false
   const output = context.createGain()
   let outputMeter: AudioWorkletNode | undefined
   let history: PlayingChunk[] = []
@@ -68,6 +80,9 @@ export async function connectVoice(options: VoiceOptions, unlocked: ReturnType<t
   let scheduledUntil = 0
   let blocked = false
   let muted = false
+  const clientId = Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2, '0')).join('')
+  let retryTimer: number | undefined
+  let firstHandshakeCancel: (() => void) | undefined
   let stopped = false
   let ready = false
   let providerReady = false
@@ -91,15 +106,12 @@ export async function connectVoice(options: VoiceOptions, unlocked: ReturnType<t
   }
   const clear = (onset?: number) => {
     const cut = context.currentTime + 0.003
-    if (onset !== undefined && playback.size) outputMeter?.port.postMessage({onset, cut})
+    if (onset !== undefined && playing) outputMeter?.port.postMessage({onset, cut})
     output.gain.cancelScheduledValues(context.currentTime)
     output.gain.setValueAtTime(output.gain.value, context.currentTime)
     output.gain.linearRampToValueAtTime(0, cut)
-    for (const source of playback) {
-      source.onended = () => source.disconnect()
-      source.stop(cut)
-    }
-    playback.clear()
+    playback?.port.postMessage({flush: ++flushId})
+    playing = false
     candidates.length = 0
     preRoll.length = 0
     echoTailUntil = context.currentTime + 0.09
@@ -108,6 +120,11 @@ export async function connectVoice(options: VoiceOptions, unlocked: ReturnType<t
   const stop = () => {
     if (stopped) return
     stopped = true
+    window.clearTimeout(retryTimer)
+    firstHandshakeCancel?.()
+    activeAudio.delete(stop)
+    options.signal?.removeEventListener('abort', stop)
+    options.onConference?.(false)
     window.clearInterval(heartbeat)
     window.clearTimeout(openingTimeout)
     clear()
@@ -117,6 +134,8 @@ export async function connectVoice(options: VoiceOptions, unlocked: ReturnType<t
       capture.port.close()
     }
     stream?.getTracks().forEach(track => track.stop())
+    playback?.disconnect()
+    playback?.port.close()
     output.disconnect()
     if (outputMeter) {
       outputMeter.port.onmessage = null
@@ -144,29 +163,20 @@ export async function connectVoice(options: VoiceOptions, unlocked: ReturnType<t
   const play = (bytes: ArrayBuffer) => {
     if (stopped || blocked || bytes.byteLength === 0 || bytes.byteLength % 2) return
     const pcm = new Int16Array(bytes)
-    const buffer = context.createBuffer(1, pcm.length, 24000)
-    const channel = buffer.getChannelData(0)
-    for (let i = 0; i < pcm.length; i++) channel[i] = pcm[i] / 32768
-    const source = context.createBufferSource()
-    source.buffer = buffer
-    source.connect(output)
-    playback.add(source)
-    source.onended = () => {
-      playback.delete(source)
-      source.disconnect()
-      if (!stopped && !playback.size) options.onState?.(standby ? 'standby' : 'listening')
+    const rate = conference ? 16000 : 24000
+    const channel = Float32Array.from(pcm, n => n / 32768)
+    const priming = playing ? 0 : Math.max(0, .070 - pcm.length / rate)
+    const start = Math.max(context.currentTime + priming, scheduledUntil)
+    const duration = pcm.length / rate
+    if (!playing) {
+      output.gain.cancelScheduledValues(context.currentTime)
+      output.gain.setValueAtTime(1, context.currentTime)
     }
-    // Initial playout headroom absorbs packet jitter. Consecutive frames share exact sample boundaries.
-    const fresh = scheduledUntil <= context.currentTime
-    const start = fresh ? context.currentTime + 0.025 : scheduledUntil
-    if (fresh) {
-      output.gain.setValueAtTime(0, start)
-      output.gain.linearRampToValueAtTime(1, start + 0.003)
-    }
-    history = history.filter(chunk => chunk.end > context.currentTime - 0.60)
-    history.push({start, end: start + buffer.duration, samples: channel})
-    source.start(start)
-    scheduledUntil = start + buffer.duration
+    history = history.filter(chunk => chunk.end > context.currentTime - .60)
+    history.push({start, end: start + duration, samples: channel})
+    scheduledUntil = start + duration
+    playing = true
+    playback?.port.postMessage({pcm: bytes, rate}, [bytes])
     options.onState?.(standby ? 'standby' : 'speaking')
   }
   // Compare residual microphone energy with recently scheduled speaker audio after browser AEC.
@@ -204,14 +214,34 @@ export async function connectVoice(options: VoiceOptions, unlocked: ReturnType<t
     return false
   }
   try {
+    activeAudio.add(stop)
+    options.signal?.addEventListener('abort', stop, {once: true})
+    if (options.signal?.aborted) { stop(); throw new DOMException('Call cancelled.', 'AbortError') }
     await unlocked.resumed
     // Request access before opening a metered connection.
     stream = await navigator.mediaDevices.getUserMedia({ audio: {
       channelCount: 1, noiseSuppression: true,
       echoCancellation: true, autoGainControl: true,
     } })
+    if (stopped) {
+      stream.getTracks().forEach(track => track.stop())
+      throw new DOMException('Call cancelled.', 'AbortError')
+    }
     options.onCaptureSettings?.(stream.getAudioTracks()[0]?.getSettings() ?? {})
     await context.audioWorklet.addModule('/vylkor-audio.js')
+    if (stopped) throw new DOMException('Call cancelled.', 'AbortError')
+    playback = new AudioWorkletNode(context, 'vylkor-pcm-playback', {numberOfInputs: 0, outputChannelCount: [1]})
+    playback.connect(output)
+    playback.port.onmessage = ({data}) => {
+      if (pendingHumanAck && data.flushed === pendingHumanAck && socket?.readyState === WebSocket.OPEN && !stopped) {
+        pendingHumanAck = 0
+        socket.send(JSON.stringify({type: 'human_ready'}))
+      }
+      if (data.idle) {
+        playing = false
+        if (!stopped) options.onState?.(standby ? 'standby' : 'listening')
+      }
+    }
     outputMeter = new AudioWorkletNode(context, 'vylkor-cutoff-meter')
     outputMeter.port.onmessage = ({data}) => {
       if (data.renderReady) {
@@ -226,11 +256,9 @@ export async function connectVoice(options: VoiceOptions, unlocked: ReturnType<t
     context.createMediaStreamSource(stream).connect(capture)
     // The capture worklet outputs silence while forwarding microphone frames.
     capture.connect(context.destination)
-    const address = new URL('/ws/voice', location.href)
+    const address = new URL(options.humanOperator ? '/ws/conference/' + encodeURIComponent(options.sessionId) : '/ws/voice', location.href)
     address.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:'
-    const ws = new WebSocket(address)
-    socket = ws
-    ws.binaryType = 'arraybuffer'
+    let ws: WebSocket
     let nextMeter = 0
     capture.port.onmessage = ({ data: frame }: MessageEvent<{pcm: ArrayBuffer; end: number}>) => {
       const data = frame.pcm
@@ -243,7 +271,7 @@ export async function connectVoice(options: VoiceOptions, unlocked: ReturnType<t
       let squares = 0
       for (const sample of pcm) squares += (sample / 32768) ** 2
       const rms = Math.sqrt(squares / Math.max(1, pcm.length))
-      const duringPlayback = playback.size > 0 || context.currentTime < echoTailUntil
+      const duringPlayback = playing || context.currentTime < echoTailUntil
       // Estimate ambient level using low-energy, non-echo windows. Once a caller
       // is active, freeze the floor so a sustained vowel does not become "noise".
       const frameTime = frame.end
@@ -264,8 +292,9 @@ export async function connectVoice(options: VoiceOptions, unlocked: ReturnType<t
       }
       // Record the floor during the setup handshake when the microphone is already open.
       // The microphone is calibrated while connecting. A caller can choose by voice immediately after setup.
-      if (!ready || ws.readyState !== WebSocket.OPEN) return
-      if (ws.bufferedAmount > 64000) { fail('Voice connection is too slow to stream in real time.'); return }
+      if (!ready || !ws || ws.readyState !== WebSocket.OPEN) return
+      if (ws.bufferedAmount > 64000) { ws.close(4000, 'Slow transport'); return }
+      if (conference) { ws.send(data); return }
       if (duringPlayback && !blocked) {
         const quiet = rms < Math.max(.016, 1.85 * noiseFloor)
         const echo = !quiet && speakerEcho(pcm, rms)
@@ -280,7 +309,7 @@ export async function connectVoice(options: VoiceOptions, unlocked: ReturnType<t
         }
         if (!candidates.length) candidateOnset = frameTime - .020
         candidates.push(data)
-        if (candidates.length < 3) return
+        if (candidates.length < (rms > Math.max(.045, 4 * noiseFloor) ? 2 : 3)) return
         // Recover weak opening consonants that preceded sustained foreground
         // frames. Replay at most 500 ms, and exclude identified speaker leakage.
         const onset = [...preRoll.splice(0), ...candidates.splice(0)]
@@ -298,76 +327,124 @@ export async function connectVoice(options: VoiceOptions, unlocked: ReturnType<t
       }
     }
     await new Promise<void>((resolve, reject) => {
-      const timeout = window.setTimeout(() => reject(new Error('Voice connection timed out.')), 15000)
-      ws.onopen = () => ws.send(JSON.stringify({ type: 'auth', sessionId: options.sessionId, token: options.token, audioHandshake: 1 }))
-      ws.onmessage = ({ data }: MessageEvent<string | ArrayBuffer>) => {
-        lastServerFrame = performance.now()
-        if (typeof data !== 'string') { play(data); return }
-        let event: Partial<Omit<VoiceToolEvent, 'type'>> & { type?: string; message?: string; ms?: number; turn?: number }
-        try { event = JSON.parse(data) } catch { return }
-        if (event.type === 'setup_complete') {
-          providerReady = true
-          acknowledgeAudio()
-        } else if (event.type === 'ready') {
-          ready = true
-          openingTimeout = window.setTimeout(() => fail('The opening audio did not arrive. Please reconnect from the voice panel.'), 35000)
-          heartbeat = window.setInterval(() => {
-            if (ws.readyState !== WebSocket.OPEN || stopped) return
-            if (performance.now() - lastServerFrame > 35000) {
-              fail('Voice connection lost. Reconnect from the voice panel. Your saved session is available.')
-              return
-            }
-            ws.send(JSON.stringify({ type: 'ping' }))
-          }, 12000)
+      let failures = 0
+      let settled = false
+      firstHandshakeCancel = () => reject(new DOMException('Call cancelled.', 'AbortError'))
+      function accept() {
+        settled = true
+        firstHandshakeCancel = undefined
+        failures = 0
+        resolve()
+      }
+      function attach() {
+        if (stopped) return
+        ws = new WebSocket(address)
+        socket = ws
+        ws.binaryType = 'arraybuffer'
+        acknowledged = false
+        providerReady = false
+        ready = false
+        const timeout = window.setTimeout(() => { if (ws.readyState < WebSocket.CLOSING) ws.close(4000) }, 35000)
+        ws.onopen = () => ws.send(JSON.stringify(options.humanOperator ? {type: 'operator_ready'} :
+          {type: 'auth', sessionId: options.sessionId, token: options.token, audioHandshake: 1, clientId}))
+        ws.onmessage = ({ data }: MessageEvent<string | ArrayBuffer>) => {
+          lastServerFrame = performance.now()
+          if (typeof data !== 'string') { play(data); return }
+          let event: Partial<Omit<VoiceToolEvent, 'type'>> & { type?: string; message?: string; resumed?: boolean; ms?: number; turn?: number }
+          try { event = JSON.parse(data) } catch { return }
+          if (event.type === 'conference_pending' || event.type === 'human_waiting') {
+            ready = false
+            conference = true
+            standby = true
+            clear()
+            blocked = true
+            window.clearTimeout(openingTimeout)
+            options.onState?.('standby')
+            options.onNotice?.(event.message || 'Connecting to your operator.')
+            if (!options.humanOperator && event.type === 'conference_pending') pendingHumanAck = flushId
+          } else if (event.type === 'conference_ready') {
+            ready = conference = standby = true
+            blocked = false
+            window.clearTimeout(timeout)
+            window.clearInterval(heartbeat)
+            heartbeat = window.setInterval(() => { if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({type: 'ping'})) }, 15000)
+            options.onConference?.(true)
+            options.onState?.('standby')
+            accept()
+          } else if (event.type === 'setup_complete') {
+            providerReady = true
+            acknowledgeAudio()
+          } else if (event.type === 'ready') {
+            ready = true
+            if (!event.resumed) openingTimeout = window.setTimeout(() => { if (ws.readyState === WebSocket.OPEN) ws.close(4000, 'Restarting audio') }, 35000)
+            heartbeat = window.setInterval(() => {
+              if (ws.readyState !== WebSocket.OPEN || stopped) return
+              if (performance.now() - lastServerFrame > 35000) {
+                ws.close(4000)
+                return
+              }
+              ws.send(JSON.stringify({ type: 'ping' }))
+            }, 15000)
+            window.clearTimeout(timeout)
+            options.onState?.('listening')
+            accept()
+          } else if (event.type === 'clear') {
+            clear()
+            blocked = true
+            options.onState?.(standby ? 'standby' : 'interrupted')
+          } else if (event.type === 'audio_start') {
+            window.clearTimeout(openingTimeout)
+            blocked = false
+          } else if (event.type === 'model_latency' && typeof event.ms === 'number') {
+            options.onModelLatency?.(event.ms)
+          } else if (event.type === 'model_audio_latency' && typeof event.ms === 'number' && (event.turn ?? 0) > 0) {
+            options.onFirstAudio?.(event.ms)
+          } else if (event.type === 'workspace_latency' && typeof event.ms === 'number') {
+            options.onToolLatency?.(event.ms)
+          } else if (event.type === 'latency' && typeof event.ms === 'number') {
+            options.onLatency?.(event.ms)
+          } else if (event.type === 'caller_turn') {
+            options.onCallerTurn?.()
+          } else if (event.type === 'handoff') {
+            // The server explicitly sends clear when a transition must interrupt playout.
+            standby = true
+            options.onState?.('standby')
+            options.onNotice?.(event.message ?? 'Waiting for a supervisor. Your microphone remains connected.')
+          } else if ((event.type === 'tool_started' || event.type === 'tool_completed') &&
+                     typeof event.name === 'string' && typeof event.callId === 'string') {
+            options.onToolEvent?.({ ...event, type: event.type, name: event.name, callId: event.callId })
+          } else if (event.type === 'notice') {
+            if (event.message) options.onNotice?.(event.message)
+          } else if (event.type === 'taken_over' || event.type === 'ended') {
+            options.onNotice?.(event.message ?? 'Call ended.')
+            stop()
+          } else if (event.type === 'error') {
+            const message = event.message ?? 'Voice session ended.'
+            if (!ready) reject(new Error(message))
+            fail(message)
+          }
+        }
+        ws.onerror = () => { /* onclose supplies the final transport status */ }
+        ws.onclose = ev => {
           window.clearTimeout(timeout)
-          resolve()
-        } else if (event.type === 'clear') {
-          clear()
-          blocked = true
-          options.onState?.(standby ? 'standby' : 'interrupted')
-        } else if (event.type === 'audio_start') {
           window.clearTimeout(openingTimeout)
-          blocked = false
-        } else if (event.type === 'model_latency' && typeof event.ms === 'number') {
-          options.onModelLatency?.(event.ms)
-        } else if (event.type === 'model_audio_latency' && typeof event.ms === 'number' && (event.turn ?? 0) > 0) {
-          options.onFirstAudio?.(event.ms)
-        } else if (event.type === 'workspace_latency' && typeof event.ms === 'number') {
-          options.onToolLatency?.(event.ms)
-        } else if (event.type === 'latency' && typeof event.ms === 'number') {
-          options.onLatency?.(event.ms)
-        } else if (event.type === 'caller_turn') {
-          options.onCallerTurn?.()
-        } else if (event.type === 'handoff') {
-          // The server explicitly sends clear when a transition must interrupt playout.
-          standby = true
-          options.onState?.('standby')
-          options.onNotice?.(event.message ?? 'Waiting for a supervisor. Your microphone remains connected.')
-        } else if ((event.type === 'tool_started' || event.type === 'tool_completed') &&
-                   typeof event.name === 'string' && typeof event.callId === 'string') {
-          options.onToolEvent?.({ ...event, type: event.type, name: event.name, callId: event.callId })
-        } else if (event.type === 'notice') {
-          if (event.message) options.onNotice?.(event.message)
-        } else if (event.type === 'taken_over' || event.type === 'ended') {
-          options.onNotice?.(event.message ?? 'Call ended.')
-          stop()
-        } else if (event.type === 'error') {
-          const message = event.message ?? 'Voice session ended.'
-          if (!ready) reject(new Error(message))
-          fail(message)
+          window.clearInterval(heartbeat)
+          ready = false
+          if (stopped) return
+          clear()
+          if (!options.humanOperator && ev.code !== 1008 && ev.code !== 1000 && failures < 6) {
+            failures++
+            options.onState?.('connecting')
+            options.onNotice?.('Reconnecting to your saved call…')
+            retryTimer = window.setTimeout(attach, Math.min(6000, 350 * 2 ** (failures - 1)))
+            return
+          }
+          if (!settled) reject(new Error(ev.reason || 'Voice session could not start.'))
+          if (ev.code !== 1000) fail(ev.reason || 'Voice connection ended. Your service record is saved.')
+          else stop()
         }
       }
-      ws.onerror = () => {
-        const message = 'The voice server could not be reached.'
-        if (!ready) reject(new Error(message))
-        fail(message)
-      }
-      ws.onclose = ev => {
-        window.clearTimeout(timeout)
-        if (!ready) reject(new Error(ev.reason || 'Voice session could not start.'))
-        if (ready && !stopped) fail(ev.reason || 'Voice connection closed. Reconnect from the voice panel. Your saved session is available.')
-        else stop()
-      }
+      attach()
     })
     return {
       stop, interrupt,

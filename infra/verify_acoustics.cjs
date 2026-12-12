@@ -11,7 +11,7 @@ const {chromium} = require('playwright')
 const [base, stateFile, fixtureDir, outDir, selected] = process.argv.slice(2)
 const origin = new URL(base).origin
 const host = new URL(origin).hostname
-assert(['localhost','127.0.0.1','vylkor-desk-491565698054.us-central1.run.app'].includes(host))
+assert(['localhost','127.0.0.1','vylkor-desk-491565698054.us-central1.run.app','vylkor-desk-491565698054.asia-south1.run.app'].includes(host))
 assert(host === 'localhost' || host === '127.0.0.1' || new URL(origin).protocol === 'https:')
 assert((fs.statSync(stateFile).mode & 0o077) === 0, 'Use a private (0600) signed-in state file')
 const identity = JSON.parse(fs.readFileSync(stateFile))
@@ -28,16 +28,6 @@ async function setup(page, language) {
       controls:[], callerPCM:0, ends:[], assistantStarts:0, measuredCutoffs:[], rendered:[], firstResponseOutput:null,
     }
     q.playout = []
-    const startSource = AudioBufferSourceNode.prototype.start
-    AudioBufferSourceNode.prototype.start = function(...args) {
-      // Application playback is native 24 kHz, unlike the context-rate fixture
-      // microphone. Associate the scheduled PCM with its WebSocket generation.
-      if (this.buffer?.sampleRate === 24000 && !this.loop) {
-        const at = Math.max(this.context.currentTime, args[0] || 0)
-        q.playout.push({at, end:at+this.buffer.duration, pcm:this.buffer, generation:q.assistantStarts})
-      }
-      return startSource.apply(this,args)
-    }
     q.insideOpening = () => {
       const now = q.context.currentTime
       const first = q.playout.find(f=>f.generation===1)
@@ -64,6 +54,22 @@ async function setup(page, language) {
     window.AudioWorkletNode = class extends WorkletNode {
       constructor(context, name, ...args) {
         super(context, name, ...args)
+        if (name === 'vylkor-pcm-playback') {
+          const post = this.port.postMessage.bind(this.port)
+          let until = 0
+          this.port.postMessage = (event, ...rest) => {
+            if (event.flush) until = context.currentTime
+            if (event.pcm && event.rate === 24000) {
+              const input = new Int16Array(event.pcm)
+              const sample = context.createBuffer(1, input.length, event.rate)
+              sample.getChannelData(0).set(Float32Array.from(input, x => x / 32768))
+              const at = Math.max(until, context.currentTime)
+              until = at + sample.duration
+              q.playout.push({at, end: until, pcm: sample, generation: q.assistantStarts})
+            }
+            return post(event, ...rest)
+          }
+        }
         if (name === 'vylkor-cutoff-meter') {
           this.port.addEventListener('message', e => {
             if (Number.isFinite(e.data?.cutoffMs)) { q.measuredCutoffs.push(e.data.cutoffMs); q.silencedAt = e.data.quietAt }
@@ -144,14 +150,14 @@ async function trial(browser, language) {
     await page.goto(origin)
     const start = page.getByRole('button',{name:'Start call', exact:true})
     await start.waitFor()
-    await page.getByRole('combobox',{name:'Call language'}).selectOption(language.toUpperCase())
+    await page.getByRole('combobox',{name:'Call language'}).selectOption(({hinglish:'HINDI',tanglish:'TAMIL'})[language])
     await setup(page,language)
     await page.bringToFront()
     await start.click()
     // Verify a real recently rendered opening and interrupt DURING its actual playout.
     await page.waitForFunction(() => {
       const q=window.acousticQA
-      return q.assistantStarts>=1 && q.insideOpening() && q.ends.some(t=>/welcome to Vylkor/i.test(t)) &&
+      return q.assistantStarts>=1 && q.insideOpening() && q.ends.some(t=>/Vylkor/i.test(t)) &&
         q.rendered.length && q.context.currentTime - q.rendered.at(-1).t < .035
     },undefined,{timeout:45000})
     await page.evaluate(c => {

@@ -49,7 +49,10 @@ export function ProfileForm({
   onSaved: () => Promise<void>;
 }) {
   const [name, setName] = useState(profile?.name || user.name);
-  const [phone, setPhone] = useState(profile?.phone || "");
+  const savedPhone = profile?.phone || "";
+  const initialCode = !savedPhone || savedPhone.startsWith("+91") ? "+91" : savedPhone.startsWith("+1") ? "+1" : "";
+  const [code, setCode] = useState(initialCode);
+  const [phone, setPhone] = useState(savedPhone.slice(initialCode.length));
   const [address, setAddress] = useState<Address>({
     ...emptyAddress,
     ...profile?.address,
@@ -143,10 +146,14 @@ export function ProfileForm({
   async function save(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
     if (busy) return;
-    const cleaned = phone.trim().replace(/[\s().-]/g, "");
-    if (!/^\+[1-9]\d{7,14}$/.test(cleaned)) {
+    const raw = phone.trim().replace(/[\s().-]/g, "");
+    const prefix = code.slice(1);
+    const national = raw.startsWith(code) ? raw.slice(code.length)
+      : raw.length === 10 + prefix.length && raw.startsWith(prefix) ? raw.slice(prefix.length) : raw;
+    const cleaned = code ? code + national : raw;
+    if (!/^\+[1-9]\d{7,14}$/.test(cleaned) || (code && !/^\d{10}$/.test(national))) {
       setError(
-        "Enter your mobile number with its country code, for example +91 followed by ten digits.",
+        code ? "Enter ten digits for the selected country." : "Include the country code using international E.164 format.",
       );
       return;
     }
@@ -212,20 +219,28 @@ export function ProfileForm({
             />
           </label>
           <label>
+            Country calling code
+            <select value={code} onChange={event => setCode(event.target.value)}>
+              <option value="+91">+91 India</option>
+              <option value="+1">+1 US</option>
+              <option value="">International E.164</option>
+            </select>
+          </label>
+          <label>
             Mobile phone number
             <input
               required
               type="tel"
               inputMode="tel"
-              autoComplete="tel"
-              placeholder="+91 98765 43210"
+              autoComplete={code ? "tel-national" : "tel"}
+              placeholder={code ? "10-digit number" : "+ country code and number"}
               maxLength={24}
               value={phone}
               onChange={(e) => setPhone(e.target.value)}
               aria-describedby="phone-help"
             />
             <small id="phone-help">
-              Include your country code so the specialist can call you directly.
+              {code ? "Your selected country code is added automatically." : "Enter a plus sign, country code and full phone number."}
             </small>
           </label>
         </div>

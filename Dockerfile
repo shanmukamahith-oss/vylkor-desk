@@ -13,5 +13,6 @@ RUN pip install --no-cache-dir --disable-pip-version-check -r requirements.txt -
 COPY backend ./backend
 COPY mcp-servers/vylkor_mcp ./mcp-servers/vylkor_mcp
 COPY --from=ui /build/dist ./frontend/dist
+RUN python -m compileall -q backend mcp-servers/vylkor_mcp
 USER 65532:65532
 CMD ["sh","-c","exec python -m uvicorn backend.main:app --host 0.0.0.0 --port \"${PORT:-8080}\" --no-access-log"]

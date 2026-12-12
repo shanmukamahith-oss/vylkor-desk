@@ -6,6 +6,7 @@ import copy
 import os
 from collections import Counter
 from collections.abc import AsyncGenerator, Callable
+from functools import cached_property
 from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol, cast
 import time
@@ -15,8 +16,8 @@ from google.cloud import firestore
 Doc = dict[str, Any]
 Change = Callable[[Doc], None]
 FIELDS = ("calls", "completed", "knownOutcomes", "fixed", "latencySum", "latencyCount")
-RESOURCE_COLLECTIONS = {"tickets", "bookings", "vylkor_dispatch_slots", "appliances", "appliance_diagnostics",
-                        "vylkor_phone_activity", "vylkor_phone_codes", "vylkor_geocode_limits"}
+RESOURCE_COLLECTIONS = {"vylkor_voice_lanes", "tickets", "bookings", "vylkor_dispatch_slots", "appliances", "appliance_diagnostics",
+                        "vylkor_admin", "vylkor_resolutions", "vylkor_staff", "scheduled_callbacks", "users", "vylkor_phone_activity", "vylkor_phone_codes", "vylkor_geocode_limits"}
 
 
 def now() -> str:
@@ -100,7 +101,7 @@ def provider_updates(old: Doc, new: Doc) -> dict[str, Doc]:
 def customer_history(uid: str, rows: list[tuple[str, Doc]], reference: str | None = None) -> list[Doc]:
     history: list[Doc] = []
     for collection, row in rows:
-        if not uid or row.get("customerUid") != uid:
+        if not uid or row.get("customerUid") != uid or row.get("_qaArchived"):
             continue
         zendesk_id = "ZD-" + str(row["zendeskTicketId"]) if row.get("zendeskTicketId") else None
         if reference and reference.upper().removeprefix("#") not in {row.get("ticketId"), row.get("reference"), zendesk_id}:
@@ -123,7 +124,7 @@ def verify_booking_owner(ticket: Doc, booking: Doc) -> None:
 
 
 def public_visit_fields(row: Doc, reference: str) -> Doc:
-    if not row.get("slot") or row.get("reference") != reference:
+    if not row.get("slot") or row.get("reference") != reference or row.get("_qaArchived"):
         raise KeyError(reference)
     return {"reference":reference, "slot":row["slot"], "status":row.get("status", "scheduled")}
 
@@ -197,6 +198,10 @@ class MemoryStore:
     async def record_booking(self, booking: Doc) -> None:
         ticket = self.resources[("tickets", booking["ticketId"])]
         verify_booking_owner(ticket, booking)
+        existing = self.resources.get(("bookings", booking["reference"]))
+        if existing:
+            verify_booking_owner(existing, booking)
+            return
         self.resources[("bookings",booking["reference"])] = copy.deepcopy(booking)
         ticket.update(state="scheduled",slot=booking["slot"],latestUpdate=booking["latestUpdate"],updatedAt=booking["updatedAt"])
 
@@ -248,14 +253,30 @@ class MemoryStore:
 class FirestoreStore:
     name = "firestore"
 
-    def __init__(self) -> None:
-        self.client = firestore.Client(project=os.getenv("GOOGLE_CLOUD_PROJECT") or None,
-                                       database=os.getenv("FIRESTORE_DATABASE", "(default)"))
-        self.sessions = self.client.collection("vylkor_sessions")
-        self.days = self.client.collection("vylkor_daily")
-        self.escalations = self.client.collection("escalations")
-        self.proofs = self.client.collection("vylkor_connector_proofs")
+    def __init__(self, client: firestore.Client | None = None) -> None:
+        self._client = client
         self._proof_cache: tuple[float, dict[str, Doc]] = (0.0, {})
+
+    @cached_property
+    def client(self) -> firestore.Client:
+        return self._client or firestore.Client(project=os.getenv("GOOGLE_CLOUD_PROJECT") or None,
+                                                 database=os.getenv("FIRESTORE_DATABASE", "(default)"))
+
+    @cached_property
+    def sessions(self) -> Any:
+        return self.client.collection("vylkor_sessions")
+
+    @cached_property
+    def days(self) -> Any:
+        return self.client.collection("vylkor_daily")
+
+    @cached_property
+    def escalations(self) -> Any:
+        return self.client.collection("escalations")
+
+    @cached_property
+    def proofs(self) -> Any:
+        return self.client.collection("vylkor_connector_proofs")
 
     async def create(self, doc: Doc) -> None:
         await asyncio.to_thread(self.sessions.document(doc["id"]).create, doc)
@@ -323,6 +344,7 @@ class FirestoreStore:
             existing = visit.get(transaction=transaction)
             if existing.exists:
                 verify_booking_owner(self.value(existing), booking)
+                return
             transaction.set(visit,booking)
             transaction.update(ticket,{"state":"scheduled","slot":booking["slot"],"latestUpdate":booking["latestUpdate"],"updatedAt":booking["updatedAt"]})
         await asyncio.to_thread(firestore.transactional(commit), self.client.transaction())
@@ -424,7 +446,11 @@ def configured_store() -> Store:
     if mode == "auto" and not (os.getenv("GOOGLE_CLOUD_PROJECT") or os.getenv("FIRESTORE_EMULATOR_HOST")):
         return MemoryStore()
     try:
-        return FirestoreStore()
+        store = FirestoreStore()
+        if mode == "auto":
+            # Preserve local development fallback if ADC is unavailable.
+            _ = store.client
+        return store
     except Exception:
         if mode == "auto" and not os.getenv("K_SERVICE"):
             return MemoryStore()

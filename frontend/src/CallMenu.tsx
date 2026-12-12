@@ -5,12 +5,13 @@ import type { CallInput } from "./voice";
 import "./call-menu.css";
 
 const choices = [
-  ["1", "Troubleshoot an appliance"],
-  ["2", "Book a technician"],
-  ["3", "Track a complaint"],
-  ["4", "Smart diagnostics & reset"],
-  ["5", "Talk to a specialist"],
-  ["0", "Speak to a supervisor"],
+  ["1", "Home Appliances Issue"],
+  ["2", "Track Already Registered Complaint"],
+  ["3", "Book a Technical Visit"],
+  ["4", "Smart Diagnosis & Soft Reset"],
+  ["5", "Connect with a Technical Specialist"],
+  ["6", "Connect with a Supervisor"],
+  ["7", "Repeat the Options Menu"],
 ] as const;
 const appliances = [
   ["AC", "AC"], ["refrigerator", "Fridge"], ["television", "TV"],

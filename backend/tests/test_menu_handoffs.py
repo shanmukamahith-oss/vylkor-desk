@@ -135,8 +135,8 @@ async def test_late_phone_pairing_keeps_existing_ticket_and_only_sends_one_new_c
     await desk.store.update(sid, lambda row: row.update(customerUid=PROFILE["uid"], customerProfile=PROFILE.copy()))
     await asyncio.gather(desk.reconcile_phone_pairing(sid), Desk(desk.store).reconcile_phone_pairing(sid))
     assert calls[(case["reason"], "customer_email")] == 0
-    await desk.select_menu(sid, 0)
-    assert (await desk.get(sid))["serviceMenu"]["option"] == "0"
+    await desk.select_menu(sid, 6)
+    assert (await desk.get(sid))["serviceMenu"]["option"] == "6"
     after = desk.store.resources["tickets", ticket]
     assert after["sessionId"] == sid and after["customerUid"] == PROFILE["uid"] and after["priority"] == "high"
     assert before["customerUid"] == "" and after["zendeskTicketId"] == before["zendeskTicketId"]

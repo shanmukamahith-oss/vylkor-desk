@@ -1,3 +1,4 @@
+import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 import os
@@ -8,23 +9,24 @@ from typing import Annotated
 
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.middleware.base import RequestResponseEndpoint
 
 from starlette.routing import Route
+from starlette.types import ASGIApp, Receive, Scope, Send
 
+from .field_ops import ops_router
 from .fcr_receipts import receipt_router
 from .devices import device_bearer_request, device_router
 from .phone import phone_router
-from .phone_mcp import phone_mcp
 from .service import Desk, DeskError
 from .storage import Doc, Store, configured_store
 from .connectivity import ConnectorStatus, reserve_customer_call
 from .customer_auth import auth_router, identity_from_connection, read, verify_csrf
 from .supervisor import event_stream, supervisor_router
-from .voice import make_voice_router, voice_configured
+from .voice_gateway import make_voice_router, voice_configured
 
 ROOT = Path(__file__).resolve().parents[1]
 load_dotenv(ROOT / ".env", override=False)
@@ -46,14 +48,47 @@ class Message(Body):
 
 def create_app(store: Store | None = None) -> FastAPI:
     desk = Desk(store if store is not None else configured_store())
-    mcp_server, mcp_endpoint = phone_mcp(desk)
+    # FastMCP discovery and its session manager are only needed on the telephone route.
+    # The owning task enters and exits its own cancellation scope, even during shutdown.
+    manager: asyncio.Task[None] | None = None
+    ready: asyncio.Future[ASGIApp] | None = None
+    closing = asyncio.Event()
+
+    async def run_mcp(result: asyncio.Future[ASGIApp]) -> None:
+        try:
+            from .phone_mcp import phone_mcp
+            server, endpoint = phone_mcp(desk)
+            async with server.session_manager.run():
+                result.set_result(endpoint)
+                await closing.wait()
+        except Exception as exc:
+            if not result.done():
+                result.set_exception(exc)
+            else:
+                raise
+
+    async def serve_mcp(scope: Scope, receive: Receive, send: Send) -> None:
+        nonlocal manager, ready
+        if ready is None or (manager is not None and manager.done()):
+            ready = asyncio.get_running_loop().create_future()
+            manager = asyncio.create_task(run_mcp(ready))
+        endpoint = await asyncio.shield(ready)
+        await endpoint(scope, receive, send)
+
+    class McpEndpoint:
+        # Starlette routes ASGI instances directly, while function endpoints receive Request.
+        __call__ = staticmethod(serve_mcp)
+
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
-        async with mcp_server.session_manager.run():
-            yield
+        yield
+        closing.set()
+        if manager is not None:
+            await manager
+
     api = FastAPI(title="Vylkor Desk", version="2.1.0", lifespan=lifespan)
     for path in ("/mcp", "/mcp/"):
-        api.router.routes.append(Route(path, endpoint=mcp_endpoint))
+        api.router.routes.append(Route(path, endpoint=McpEndpoint()))
     api.include_router(receipt_router(desk.store))
     api.state.desk = desk
     connector_status = ConnectorStatus(desk.store)
@@ -68,6 +103,13 @@ def create_app(store: Store | None = None) -> FastAPI:
 
     @api.middleware("http")
     async def privacy_headers(request: Request, call_next: RequestResponseEndpoint) -> Response:
+        canonical = os.getenv("VYLKOR_CANONICAL_ORIGIN", "").rstrip("/")
+        if (canonical and request.method in {"GET", "HEAD"} and
+                request.url.path in {"/", "/admin", "/technician", "/device-node", "/schedule", "/callbacks"} and
+                re.fullmatch(r"https://vylkor-desk-[0-9]+\.[a-z]+-[a-z]+[0-9]\.run\.app", canonical) and
+                str(request.base_url).rstrip("/") != canonical):
+            suffix = "?" + request.url.query if request.url.query else ""
+            return RedirectResponse(canonical + request.url.path + suffix, 307, headers={"Cache-Control": "no-store"})
         if request.method not in {"GET", "HEAD", "OPTIONS"} and request.url.path.startswith("/api/") and not device_bearer_request(request):
             try:
                 verify_csrf(request)
@@ -92,6 +134,7 @@ def create_app(store: Store | None = None) -> FastAPI:
             raise HTTPException(404, "Session unavailable.")
         return session_id
 
+    @api.get("/healthz", include_in_schema=False)
     @api.get("/api/health")
     async def health() -> Doc:
         return dict(ok=True, storage=desk.store.name, voice="configured" if voice_configured() else "unconfigured",
@@ -108,7 +151,7 @@ def create_app(store: Store | None = None) -> FastAPI:
             raise HTTPException(409, "Complete your service profile before starting a call.")
         if not voice_configured():
             raise HTTPException(503, "The voice service is temporarily unavailable.")
-        await reserve_customer_call(desk.store)
+        await reserve_customer_call(desk.store, check_only=True)
         return await desk.create(dialect, live=True, customer_profile={**profile, "uid": identity["uid"], "email": identity["email"]})
 
     @api.post("/api/me/escalations/{reference}/rejoin")
@@ -165,6 +208,7 @@ def create_app(store: Store | None = None) -> FastAPI:
                 f"<h1>Visit confirmation</h1><p>{escape(reference)}</p><p>{info}</p><a href='/'>Open Vylkor Desk</a></main></html>")
         return HTMLResponse(page, headers={"Cache-Control": "no-store", "X-Robots-Tag": "noindex"})
 
+    api.include_router(ops_router(desk))
     api.include_router(phone_router(desk))
     api.include_router(device_router(desk.store))
     api.include_router(auth_router(desk.store))
@@ -172,6 +216,10 @@ def create_app(store: Store | None = None) -> FastAPI:
     api.include_router(make_voice_router(desk))
     dist = ROOT / "frontend" / "dist"
     if dist.is_dir():
+        @api.get("/technician", include_in_schema=False)
+        @api.get("/admin", include_in_schema=False)
+        @api.get("/schedule", include_in_schema=False)
+        @api.get("/callbacks", include_in_schema=False)
         @api.get("/device-node", include_in_schema=False)
         async def device_node_page() -> FileResponse:
             return FileResponse(dist / "index.html")

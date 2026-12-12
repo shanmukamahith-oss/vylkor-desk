@@ -18,9 +18,11 @@ from google.api_core.exceptions import AlreadyExists
 from google.auth import exceptions as google_errors
 from google.auth.transport.requests import Request as GoogleRequest
 from google.oauth2 import id_token
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from starlette.requests import HTTPConnection
 
+from vylkor_mcp.phone_numbers import canonical_phone
+from .field_data import role_for
 from .geocoding import reverse_address
 from .storage import Doc, FirestoreStore, MemoryStore, Store, now
 
@@ -120,18 +122,19 @@ async def save(store: Store, collection: str, doc_id: str, data: Doc, *, create:
 
 def is_supervisor(identity: Doc) -> bool:
     configured = os.getenv("VYLKOR_SUPERVISOR_ACCOUNT", "").strip().casefold()
-    return bool(configured and identity.get("email", "").casefold() == configured)
+    return identity.get("role") in {"supervisor", "admin"} or bool(configured and identity.get("email", "").casefold() == configured)
 
 
-async def identity_from_connection(conn: HTTPConnection, store: Store) -> Doc:
+async def identity_from_connection(conn: HTTPConnection, store: Store, *, refresh: bool = False) -> Doc:
     current = getattr(conn.state, "customer_identity", None)
-    if isinstance(current, dict):
+    if isinstance(current, dict) and not refresh:
         return current
     sid = opened("session", conn.cookies.get(SESSION, ""))
     if sid:
         login = await read(store, "customer_sessions", hashlib.sha256(sid.encode()).hexdigest())
         if login and not login.get("revoked") and login.get("expires", 0) > time.time():
             identity = {k: login[k] for k in ("uid", "email", "name")}
+            identity["role"] = await role_for(store, identity["email"])
             conn.state.customer_identity = identity
             return identity
     raise HTTPException(401, "Sign in with Google to continue.")
@@ -175,6 +178,11 @@ class Location(Input):
 
 
 class Profile(Input):
+    @field_validator("phone", mode="before")
+    @classmethod
+    def normalize_phone(cls, value: object) -> str:
+        return canonical_phone(value) if isinstance(value, str) else ""
+
     name: str = Field(min_length=1, max_length=100)
     phone: str = Field(pattern=r"^\+[1-9][0-9]{7,14}$")
     address: Address
@@ -193,7 +201,7 @@ def auth_router(store: Store) -> APIRouter:
                 raise
             user = None
         if user:
-            profile = await read(store, "users", user["uid"])
+            profile = {k: v for k,v in (await read(store, "users", user["uid"])).items() if not k.startswith("_")}
             return {"user": {**user, "isSupervisor": is_supervisor(user)}, "isSupervisor": is_supervisor(user),
                     "profile": profile or None, "csrfToken": mac("csrf", opened("session", request.cookies[SESSION])),
                     "clientId": os.getenv("GOOGLE_IDENTITY_CLIENT_ID", ""), "nonce": ""}
@@ -213,6 +221,7 @@ def auth_router(store: Store) -> APIRouter:
         if not audience:
             raise HTTPException(503, "Customer sign-in is not configured.")
         user = await asyncio.to_thread(verify_credential, body.credential, audience, mac("google", challenge))
+        user["role"] = await role_for(store, user["email"])
         sid = mac("new-session", challenge)
         expires = int(time.time()) + WEEK
         await save(store, "customer_sessions", hashlib.sha256(sid.encode()).hexdigest(),

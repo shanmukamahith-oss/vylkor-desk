@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 : "${VYLKOR_PROJECT:?Set the confirmed GCP project ID}"
 : "${VYLKOR_ACCOUNT:?Set the confirmed GCP account}"
-region="${VYLKOR_REGION:-us-central1}"
+region="${VYLKOR_REGION:-asia-south1}"
 project="$VYLKOR_PROJECT"
 account="$VYLKOR_ACCOUNT"
 service=vylkor-desk
@@ -12,8 +12,9 @@ repo=vylkor-desk
 receipt_queue=vylkor-fcr-receipts
 runtime="vylkor-runtime@${project}.iam.gserviceaccount.com"
 builder="vylkor-builder@${project}.iam.gserviceaccount.com"
-apis=(ces.googleapis.com dialogflow.googleapis.com run.googleapis.com cloudbuild.googleapis.com artifactregistry.googleapis.com firestore.googleapis.com aiplatform.googleapis.com secretmanager.googleapis.com calendar-json.googleapis.com gmail.googleapis.com sheets.googleapis.com drive.googleapis.com docs.googleapis.com slides.googleapis.com bigquery.googleapis.com geocoding-backend.googleapis.com cloudtasks.googleapis.com)
+apis=(pubsub.googleapis.com ces.googleapis.com dialogflow.googleapis.com run.googleapis.com cloudbuild.googleapis.com artifactregistry.googleapis.com firestore.googleapis.com aiplatform.googleapis.com secretmanager.googleapis.com calendar-json.googleapis.com gmail.googleapis.com sheets.googleapis.com drive.googleapis.com docs.googleapis.com slides.googleapis.com bigquery.googleapis.com geocoding-backend.googleapis.com cloudtasks.googleapis.com)
 cloud() { gcloud --quiet --account="$account" --project="$project" "$@"; }
+source infra/conference_iam.sh
 ensure_receipt_queue() {
   local names action=create
   names="$(cloud tasks queues list --location="$region" --format='value(name.basename())')"
@@ -22,6 +23,13 @@ ensure_receipt_queue() {
     --max-concurrent-dispatches=1 --max-dispatches-per-second=0.2 \
     --max-attempts=12 --max-retry-duration=86400s --min-backoff=45s --max-backoff=3600s --max-doublings=7
   cloud tasks queues add-iam-policy-binding "$receipt_queue" --location="$region" \
+    --member="serviceAccount:$runtime" --role=roles/cloudtasks.enqueuer --format=none
+  local callbacks=vylkor-scheduled-callbacks
+  action=create
+  if grep -Fxq "$callbacks" <<< "$names"; then action=update; fi
+  cloud tasks queues "$action" "$callbacks" --location="$region" --max-concurrent-dispatches=2 \
+    --max-dispatches-per-second=2 --max-attempts=10 --max-retry-duration=86400s --min-backoff=10s --max-backoff=3600s
+  cloud tasks queues add-iam-policy-binding "$callbacks" --location="$region" \
     --member="serviceAccount:$runtime" --role=roles/cloudtasks.enqueuer --format=none
 }
 number="$(cloud projects describe "$project" --format='value(projectNumber)')"
@@ -32,7 +40,7 @@ APIs: ${apis[*]}
 Resources: Cloud Run $service (authenticated customer service, request billing, service/revision min 0 and max 2, 1 vCPU, 512Mi, concurrency 40, timeout 300s)
 Firestore Native Standard (default); sessions, registries, queue, device state, receipts and quota; Artifact Registry $repo with one-image retention
 One on-demand Cloud Build; temporary restricted source bucket $bucket and one source archive
-One on-demand Cloud Tasks queue ($receipt_queue) for first-contact receipt reconciliation, with one concurrent delivery
+On-demand Cloud Tasks queues for first-contact receipts and scheduled customer callbacks
 Runtime and build service accounts with scoped IAM; Cloud Logging build output
 Vertex uses the Cloud Run service identity. Customer calls share a daily allowance.
 Workspace uses dedicated resources and pinned Secret Manager versions. The team inbox requires an authorized Google account.
@@ -142,6 +150,7 @@ if [[ "$1" = build ]]; then
   exit 0
 fi
 ensure_receipt_queue
+ensure_conference
 if [[ -z "${VYLKOR_US_HOTLINE:-}" ]] && grep -Fxq "$service" <<< "$services"; then
   VYLKOR_US_HOTLINE="$(cloud run services describe "$service" --region="$region" --format=json | python3 -c 'import json,sys; e=json.load(sys.stdin)["spec"]["template"]["spec"]["containers"][0].get("env",[]); print(next((v.get("value","") for v in e if v["name"]=="VYLKOR_US_HOTLINE"),""))')"
   export VYLKOR_US_HOTLINE
@@ -159,14 +168,17 @@ allowed = {"GOOGLE_DRIVE_SOP_FOLDER_ID", "GOOGLE_SERVICE_DOC_FOLDER_ID", "GOOGLE
 if set(env) != allowed or not all(isinstance(v,str) and v for v in env.values()):
     raise SystemExit("Incomplete or unexpected workspace resource manifest.")
 env.update({"VYLKOR_STORAGE":"firestore","VYLKOR_SUPERVISOR_ACCOUNT":sys.argv[5],"GOOGLE_CLOUD_PROJECT":sys.argv[2],"GOOGLE_CLOUD_LOCATION":sys.argv[3],
-            "GOOGLE_GENAI_USE_VERTEXAI":"true","VYLKOR_CONNECTORS":"live",
-            "VYLKOR_CALLS_PER_DAY":"24","VYLKOR_FCR_TASK_QUEUE":sys.argv[6],
+            "VYLKOR_VERTEX_LOCATION":os.getenv("VYLKOR_VERTEX_LOCATION",sys.argv[3]),"GOOGLE_GENAI_USE_VERTEXAI":"true","VYLKOR_CONNECTORS":"live",
+            "VYLKOR_CALLS_PER_DAY":"24","VYLKOR_CALLBACK_TASK_QUEUE":"vylkor-scheduled-callbacks","VYLKOR_FCR_TASK_QUEUE":sys.argv[6],
             "PUBLIC_BASE_URL":f"https://vylkor-desk-{sys.argv[4]}.{sys.argv[3]}.run.app",
             "GEMINI_LIVE_MODEL":os.getenv("GEMINI_LIVE_MODEL") or "gemini-3.8-live"})
-if hotline := os.environ.get("VYLKOR_US_HOTLINE"):
+if hotline := os.environ.get("US_HOTLINE_NUMBER") or os.environ.get("VYLKOR_US_HOTLINE"):
     if not re.fullmatch(r"\+1[2-9][0-9]{9}", hotline):
         raise SystemExit("A US hotline must be a claimed Google PSTN number in E.164 format.")
+    env["US_HOTLINE_NUMBER"] = hotline
     env["VYLKOR_US_HOTLINE"] = hotline
+if sip := os.getenv("INDIA_SIP_URI"):
+    env["INDIA_SIP_URI"] = sip
 Path(sys.argv[1]).write_text(json.dumps(env))
 PYENV
 bindings=""
@@ -205,8 +217,9 @@ optional_group() {
 }
 optional_group ZENDESK_SUBDOMAIN ZENDESK_OAUTH_CLIENT_ID ZENDESK_OAUTH_CLIENT_SECRET
 optional_group TECHNICAL_SPECIALIST_FORWARD_NUMBER SUPERVISOR_FORWARD_NUMBER
+optional_group INDIA_HOTLINE_NUMBER
 optional_group SDM_PROJECT_ID SDM_CLIENT_ID SDM_CLIENT_SECRET SDM_REFRESH_TOKEN SDM_DEVICE_MAP
 cloud run deploy "$service" --image="$image" --region="$region" --service-account="$runtime" \
   --allow-unauthenticated --min=0 --max=2 --min-instances=0 --max-instances=2 --cpu=1 --memory=512Mi \
-  --concurrency=40 --timeout=300 --cpu-throttling --no-cpu-boost --env-vars-file="$tmpdir/env.json" --remove-secrets="$remove_bindings" --update-secrets="$bindings" --labels=app=vylkor-desk
+  --concurrency=40 --timeout=300 --cpu-throttling --cpu-boost --startup-probe=httpGet.path=/healthz,periodSeconds=1,timeoutSeconds=1,failureThreshold=120 --env-vars-file="$tmpdir/env.json" --remove-secrets="$remove_bindings" --update-secrets="$bindings" --labels=app=vylkor-desk
 cloud run services describe "$service" --region="$region" --format='value(status.url)'

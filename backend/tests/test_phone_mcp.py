@@ -17,6 +17,7 @@ TOOLS = {
     "get_phone_handoff",
     "diagnose_or_reset_appliance",
     "book_technician_visit",
+    "schedule_callback",
     "escalate_to_supervisor",
     "end_phone_call",
     "prepare_phone_transfer",
@@ -225,7 +226,7 @@ async def test_phone_uses_requested_relative_date_and_confirmed_offer(monkeypatc
     assert invocations[-1][0] == "create_ticket"
 
 
-@pytest.mark.parametrize("option", ["1", "2", "3", "4", "5", "0"])
+@pytest.mark.parametrize("option", list("1234567"))
 async def test_real_ces_keypad_envelope_selects_service_and_scopes_transfer(option, monkeypatch):
     from backend.phone import PhoneCall
     from backend.service import Desk, DeskError
@@ -238,7 +239,7 @@ async def test_real_ces_keypad_envelope_selects_service_and_scopes_transfer(opti
     assert response["selectedOption"] == option
     doc = await desk.store.get(call.sid)
     assert doc["serviceMenu"]["option"] == option and len([t for t in doc["transcript"] if t["speaker"] == "caller"]) == 1
-    if option in {"5", "0"}:
+    if option in {"5", "6"}:
         target = "specialist" if option == "5" else "supervisor"
         assert response["prepareTransfer"] == target
         relay = await call.prepare_transfer()

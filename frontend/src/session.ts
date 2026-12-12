@@ -1,4 +1,7 @@
+export type Role = "customer" | "technician" | "supervisor" | "admin";
+export type PhoneChannels = { hotline: string | null; indiaHotline?: string | null; indiaSipUri?: string | null; indiaTransferAvailable?: boolean };
 export type User = {
+  role?: Role;
   uid: string;
   email: string;
   name: string;
@@ -103,6 +106,8 @@ export type Session = {
   > & { ref?: string };
   modelFirstByteMs?: number | null;
   workspaceToolMs?: number | null;
+  agent_state?: string;
+  sourceChannel?: string;
   serviceMenu?: { option: string; label: string; appliance?: string };
   handoffOffer?: { active: boolean; reason?: string };
   forwarding?: { target: string; status: string; phone?: string; telUrl?: string;
@@ -110,6 +115,8 @@ export type Session = {
 };
 export type Access = { id: string; token: string };
 export type HandoffItem = {
+  reason?: string;
+  callerConnected?: boolean;
   ref: string;
   callbackPhone?: string;
   sessionId: string;

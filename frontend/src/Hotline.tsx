@@ -1,16 +1,20 @@
 import { useEffect, useRef, useState } from "react";
-import { Phone } from "lucide-react";
+import { Phone, AudioLines } from "lucide-react";
 import { errorMessage, request } from "./session";
 
+import type { PhoneChannels } from "./session";
+
 type Code = { code: string; expiresInSeconds: number; phoneEnding: string };
-const label = "24/7 Google-Hosted US Voice Hotline";
+const label = "US Hotline · Google Telephony Platform";
 
 export default function Hotline({
-  number,
+  channels,
+  onBrowserCall,
   card = false,
   canVerify = false,
 }: {
-  number: string | null;
+  channels: PhoneChannels;
+  onBrowserCall?: () => void;
   card?: boolean;
   canVerify?: boolean;
 }) {
@@ -40,8 +44,9 @@ export default function Hotline({
     }
   }
 
-  if (!number) return null;
-  const dialLink = (
+  const number = channels.hotline && /^\+1[2-9][0-9]{9}$/.test(channels.hotline) ? channels.hotline : null;
+  const india = channels.indiaHotline && /^\+91[1-9][0-9]{9}$/.test(channels.indiaHotline) ? channels.indiaHotline : null;
+  const dialLink = number && (
     <a className="hotline-link" href={"tel:" + number}>
       <Phone size={17} aria-hidden="true" />
       <span>
@@ -51,18 +56,26 @@ export default function Hotline({
     </a>
   );
 
-  if (card) {
-    return (
-      <section className="card hotline-card" aria-label="Phone support">
-        {dialLink}
-        <p>Call from the number on your service profile to check a ticket or arrange a visit.</p>
-      </section>
-    );
-  }
+  const browserButton = <button type="button" className="india-call-btn" onClick={onBrowserCall}>
+    <AudioLines size={17}/><span><small>India calling · Zero ISD charges</small>
+    <strong>Start Instant Browser Voice Call</strong>
+    {!card && <small className="header-routing">{channels.indiaTransferAvailable && "+91 specialist/supervisor transfer · "}
+      {channels.indiaSipUri ? "Virtual SIP configured" : "Virtual SIP-ready"}</small>}</span></button>;
+  const options = <div className="hotline-options">{dialLink}{india && <a className="hotline-link" href={"tel:" + india}>
+    <Phone size={17}/><span><small>India Hotline</small><strong>{india}</strong></span></a>}{browserButton}</div>;
+
+  if (card) return <section className="card hotline-card" aria-label="Phone support">
+    {options}
+    <p>The US hotline is open 24/7 to callers in the US and India. Your telephone carrier’s rates apply. Browser calls use your internet connection.</p>
+    <div className="channel-notes">
+      {channels.indiaTransferAvailable && <span>+91 specialist and supervisor transfer</span>}
+      <span>{channels.indiaSipUri ? "India Virtual SIP configured" : "India Virtual SIP-ready"}</span>
+    </div>
+  </section>;
 
   return (
     <div className="hotline">
-      {dialLink}
+      {options}
       {canVerify && (
         <>
           <button className="text-link" onClick={() => dialog.current?.showModal()}>Verify phone call</button>

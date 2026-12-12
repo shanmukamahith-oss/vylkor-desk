@@ -102,3 +102,73 @@ class CutoffMeter extends AudioWorkletProcessor {
   }
 }
 registerProcessor('vylkor-cutoff-meter', CutoffMeter)
+
+// A single playout clock for all provider packets. The ring holds source-rate PCM;
+// interpolation advances it at the physical speaker's sample rate.
+class PcmPlayback extends AudioWorkletProcessor {
+  constructor() {
+    super()
+    this.ring = new Int16Array(24000 * 32)
+    this.rate = 24000
+    this.reset()
+    this.port.onmessage = ({data}) => {
+      if (data.flush) {
+        this.reset()
+        this.flushed = data.flush
+        return
+      }
+      if (!(data.pcm instanceof ArrayBuffer)) return
+      const incoming = new Int16Array(data.pcm)
+      const rate = data.rate === 16000 ? 16000 : 24000
+      if (rate !== this.rate) this.reset()
+      this.rate = rate
+      if (!incoming.length) return
+      if (this.available + incoming.length > this.ring.length) this.reset()
+      const packet = incoming.subarray(Math.max(0, incoming.length - this.ring.length))
+      const tail = (this.head + this.available) % this.ring.length
+      const first = Math.min(packet.length, this.ring.length - tail)
+      this.ring.set(packet.subarray(0, first), tail)
+      this.ring.set(packet.subarray(first), 0)
+      if (!this.available) this.firstFrame = currentFrame
+      this.available += packet.length
+    }
+  }
+  reset() {
+    this.head = 0
+    this.available = 0
+    this.fraction = 0
+    this.playing = false
+    this.firstFrame = 0
+  }
+  process(_inputs, outputs) {
+    const out = outputs[0][0]
+    if (!out) return true
+    if (this.flushed) {
+      this.port.postMessage({flushed: this.flushed})
+      this.flushed = 0
+      return true
+    }
+    if (!this.playing && this.available &&
+        (this.available >= this.rate * .070 || currentFrame - this.firstFrame >= sampleRate * .080)) {
+      this.playing = true
+    }
+    if (!this.playing) return true
+    for (let i = 0; i < out.length; i++) {
+      if (!this.available) {
+        this.playing = false
+        this.port.postMessage({idle: true})
+        break
+      }
+      const a = this.ring[this.head]
+      const b = this.available > 1 ? this.ring[(this.head + 1) % this.ring.length] : a
+      out[i] = (a + (b - a) * this.fraction) / 32768
+      this.fraction += this.rate / sampleRate
+      const step = Math.min(this.available, Math.floor(this.fraction))
+      this.fraction -= step
+      this.head = (this.head + step) % this.ring.length
+      this.available -= step
+    }
+    return true
+  }
+}
+registerProcessor('vylkor-pcm-playback', PcmPlayback)

@@ -29,6 +29,23 @@ class _Grant:
     refresh_at: float = 0.0
     failed_attempts: int = 0
     last_error: str = ""
+    denied: bool = False
+
+
+class ZendeskAccessUnavailable(ToolError):
+    """The tenant explicitly refused access. Firestore remains the ticket system."""
+
+
+def access_denied(response: httpx.Response) -> bool:
+    if response.status_code in (401, 402, 403):
+        return True
+    return response.status_code in (400, 404, 410) and bool(re.search(
+        r"trial.{0,35}(?:expired|ended)|(?:expired|ended).{0,35}trial", response.text[:2048], re.I))
+
+
+def firestore_ticket(ticket_id: str) -> JSON:
+    return {"ticketId": ticket_id, "provider": "Firestore", "ticketingMode": "FIRESTORE NATIVE",
+            "confirmation": f"Firestore is managing service ticket {ticket_id}."}
 
 
 class _RevisionConflict(ToolError):
@@ -82,6 +99,8 @@ class Zendesk:
             }, follow_redirects=False)
         except httpx.RequestError:
             raise ToolError("Zendesk OAuth could not be reached.") from None
+        if access_denied(response):
+            raise ZendeskAccessUnavailable(f"Zendesk OAuth returned HTTP {response.status_code}. Firestore ticketing is active.")
         if not response.is_success:
             raise ToolError(f"Zendesk OAuth returned HTTP {response.status_code}. Check the client and allowed scopes.")
         try:
@@ -109,13 +128,14 @@ class Zendesk:
                 return grant.token
             if previous_failures != grant.failed_attempts:
                 # Waiters share the current attempt's failure. A later request may retry.
-                raise ToolError(grant.last_error)
+                raise (ZendeskAccessUnavailable if grant.denied else ToolError)(grant.last_error)
             requested_at = _monotonic()
             try:
                 token, lifetime = await self._exchange(scope)
             except ToolError as exc:
                 grant.failed_attempts += 1
                 grant.last_error = str(exc)
+                grant.denied = isinstance(exc, ZendeskAccessUnavailable)
                 raise
             grant.token = token
             grant.refresh_at = requested_at + lifetime - min(60, lifetime / 2)
@@ -139,6 +159,8 @@ class Zendesk:
             # A late rejection for the old token cannot invalidate a newer grant.
             if grant.token == token:
                 grant.token = ""
+        if access_denied(r):
+            raise ZendeskAccessUnavailable(f"Zendesk returned HTTP {r.status_code}. Firestore ticketing is active.")
         if r.status_code == 409 and method == "PUT":
             raise _RevisionConflict("Zendesk returned HTTP 409. The ticket changed during this update.")
         if not r.is_success:
@@ -350,7 +372,11 @@ class Zendesk:
 
     async def reconcile_first_contact(self, binding: JSON, customer_email: str, reference: str,
                                       expected_proof: JSON, *, dry_run: bool = False) -> JSON:
-        """Restore only a service receipt's native reopening of our verified first-contact solve."""
+        return await self.reconcile_customer_receipt(binding, customer_email, reference, expected_proof, dry_run=dry_run)
+
+    async def reconcile_customer_receipt(self, binding: JSON, customer_email: str, reference: str, expected_proof: JSON,
+                                         *, field_visit: bool = False, dry_run: bool = False) -> JSON:
+        """Restore only a verified service email's own reopening of its matching solve."""
         protected = {"state": "protected_external_edit"}
         waiting = {"state": "waiting_for_support_copy"}
         if (not customer_email or binding.get("zendeskTenant") != self.tenant or
@@ -364,7 +390,7 @@ class Zendesk:
         requester = numeric_id(row.get("requester_id"))
         user = (await self._request("GET", "users/" + requester + ".json")).get("user") or {}
         if (str(user.get("id")) != requester or str(user.get("email", "")).casefold() != customer_email.casefold() or
-                not {"first-contact-fix", "vylkor-desk", "service-call-completed"} <= set(row.get("tags") or [])):
+                not ({"vylkor-desk","vylkor-field-completed"} if field_visit else {"first-contact-fix", "vylkor-desk", "service-call-completed"}) <= set(row.get("tags") or [])):
             return protected
         actor = (await self._request("GET", "users/me.json")).get("user") or {}
         if actor.get("role") not in {"agent", "admin"}:
@@ -379,7 +405,7 @@ class Zendesk:
             return waiting
         if any(str(a.get("ticket_id")) != number for a in audits):
             return protected
-        solve = next((i for i, a in enumerate(audits) if service_solve(a, reference, integration_id)), None)
+        solve = next((i for i, a in enumerate(audits) if service_solve(a, reference, integration_id, field_visit=field_visit)), None)
         if solve is None:
             return protected
         if solve == 0:

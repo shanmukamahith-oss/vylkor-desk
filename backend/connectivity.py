@@ -12,7 +12,7 @@ from google.cloud import firestore
 
 from vylkor_mcp.http import Gateway
 from vylkor_mcp.common import ToolError
-from vylkor_mcp.zendesk import Zendesk, enabled as zendesk_enabled
+from vylkor_mcp.zendesk import Zendesk, ZendeskAccessUnavailable, enabled as zendesk_enabled
 from .storage import Doc, FirestoreStore, Store, now
 
 LABELS = {"calendar": "Calendar", "sheets": "Sheets", "gmail": "Gmail", "drive": "Drive",
@@ -21,20 +21,43 @@ LABELS = {"calendar": "Calendar", "sheets": "Sheets", "gmail": "Gmail", "drive":
 WORKSPACE_SECRETS = ("GOOGLE_WORKSPACE_CLIENT_ID", "GOOGLE_WORKSPACE_CLIENT_SECRET", "GOOGLE_WORKSPACE_REFRESH_TOKEN")
 
 
-async def reserve_customer_call(store: Store) -> None:
+async def reserve_customer_call(store: Store, session_id: str = "", *, check_only: bool = False, lease: str = "", deadline: float = 0) -> None:
     if not isinstance(store, FirestoreStore):
         if os.getenv("K_SERVICE"):
             raise HTTPException(503, "Customer call storage is temporarily unavailable.")
+        if session_id:
+            doc = await store.get(session_id)
+            from .callbacks import connected_for_session
+            await connected_for_session(store, doc)
+            await store.update(session_id, lambda row: row.update(_voiceConnected=True, _voiceDeadline=deadline))
         return
     limit = max(0, min(24, int(os.getenv("VYLKOR_CALLS_PER_DAY", "24"))))
     day = datetime.now(UTC).date().isoformat()
     ref = store.client.collection("vylkor_customer_usage").document(day)
     def reserve(transaction: Any) -> None:
-        snap = ref.get(transaction=transaction)
-        used = int((snap.to_dict() or {}).get("started", 0))
-        if used >= limit:
-            raise HTTPException(429, "The service call allowance for today has been used. It renews at 00:00 UTC.")
-        transaction.set(ref, {"day": day, "started": used + 1})
+        session = store.sessions.document(session_id) if session_id else None
+        state = (session.get(transaction=transaction).to_dict() or {}) if session is not None else {}
+        if session is not None and lease and state.get("_voiceClaim") != lease:
+            raise HTTPException(409, "The voice connection changed during admission.")
+        callback = None
+        if appointment_id := (state.get("_scheduledCallback") or {}).get("id"):
+            from .callbacks import mark_web_connected
+            from .field_data import CALLBACKS
+            callback = store.client.collection(CALLBACKS).document(appointment_id)
+            appointment = callback.get(transaction=transaction).to_dict() or {}
+            mark_web_connected(appointment, state)
+        if not state.get("_voiceAdmittedOn"):
+            snap = ref.get(transaction=transaction)
+            used = int((snap.to_dict() or {}).get("started", 0))
+            if used >= limit:
+                raise HTTPException(429, "The service call allowance for today has been used. It renews at 00:00 UTC.")
+            if not check_only:
+                transaction.set(ref, {"day": day, "started": used + 1}, merge=True)
+        if session is not None and not check_only:
+            transaction.update(session, {"_voiceAdmittedOn": state.get("_voiceAdmittedOn") or day,
+                                         "_voiceConnected": True, "_voiceDeadline": state.get("_voiceDeadline") or deadline})
+            if callback is not None:
+                transaction.update(callback, {"status": "answered", "updatedAt": appointment["updatedAt"]})
     await asyncio.to_thread(firestore.transactional(reserve), store.client.transaction())
 
 
@@ -121,6 +144,8 @@ class ConnectorStatus:
                 async with httpx.AsyncClient(timeout=5) as client:
                     await Zendesk(client).verify_connection()
                 set_status("zendesk", "verified", "Authenticated Zendesk agent and ticket access verified.", now())
+            except ZendeskAccessUnavailable:
+                set_status("zendesk", "fallback", "FIRESTORE NATIVE", now())
             except ToolError as exc:
                 set_status("zendesk", "unavailable", str(exc))
         return {"connectors": list(rows.values()), "proofLinks": links}

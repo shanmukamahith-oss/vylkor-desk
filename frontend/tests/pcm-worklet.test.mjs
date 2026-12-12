@@ -1,0 +1,56 @@
+// Exercise the actual processor at physical speaker rates with uneven packet boundaries.
+import assert from 'node:assert/strict'
+import {test} from 'node:test'
+import {URL} from 'node:url'
+import {readFileSync} from 'node:fs'
+import {runInNewContext} from 'node:vm'
+const source = readFileSync(new URL('../public/vylkor-audio.js', import.meta.url), 'utf8')
+
+function renderer(inputRate, rate = 48000) {
+  const classes = {}, messages = []
+  const realm = {
+    ArrayBuffer, Int16Array, Float32Array, sampleRate: rate, currentFrame: 0, currentTime: 0,
+    AudioWorkletProcessor: class { port = {postMessage: x => messages.push(x)} },
+    registerProcessor: (name, implementation) => { classes[name] = implementation },
+  }
+  runInNewContext(source, realm)
+  const processor = new classes['vylkor-pcm-playback']()
+  function render() {
+    const samples = new Float32Array(128)
+    processor.process([], [[samples]])
+    realm.currentFrame += 128
+    realm.currentTime = realm.currentFrame / rate
+    return samples
+  }
+  function push(ms, amplitude = 8192) {
+    const pcm = new Int16Array(Math.round(inputRate * ms / 1000)).fill(amplitude)
+    processor.port.onmessage({data: {pcm: pcm.buffer, rate: inputRate}})
+  }
+  return {processor, render, push, messages}
+}
+for (const rate of [24000, 16000]) {
+  test('70ms priming and immediate rendered mute at ' + rate + ' Hz', () => {
+    const r = renderer(rate)
+    r.push(19)
+    r.push(28)
+    assert.ok(r.render().every(x => x === 0))
+    r.push(25)
+    assert.ok(r.render().every(x => x === .25))
+    r.push(500)
+    r.processor.port.onmessage({data: {flush: 73}})
+    assert.ok(r.render().every(x => x === 0))
+    assert.deepEqual(r.messages.map(x => x.flushed), [73])
+    for (let n = 0; n < 55; n++) assert.ok(r.render().every(x => x === 0))
+  })
+}
+test('a short last packet plays without waiting forever for 70ms', () => {
+  const r = renderer(24000, 44100)
+  r.push(23)
+  let first = -1, audible = 0
+  for (let n = 0; n < 50; n++) {
+    const block = r.render()
+    if (block.some(x => x)) { if (first < 0) first = n * 128 / 44100; audible += block.filter(x => x).length }
+  }
+  assert.ok(first >= .08 && first < .084)
+  assert.ok(Math.abs(audible / 44100 - .023) < .0001)
+})

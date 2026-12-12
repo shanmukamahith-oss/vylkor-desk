@@ -34,12 +34,12 @@ def receipt_html_proof(html: str) -> str:
     return sha256(json.dumps(tree.parts, ensure_ascii=False).encode()).hexdigest()
 
 
-def service_solve(audit: JSON, reference: str, integration_id: str) -> bool:
+def service_solve(audit: JSON, reference: str, integration_id: str, *, field_visit: bool = False) -> bool:
     events = audit.get("events", [])
     return bool(str(audit.get("author_id")) == integration_id and
                 (audit.get("via") or {}).get("channel") == "api" and
                 any(e.get("type") == "Comment" and e.get("public") is False and
-                    e.get("body") == "First-contact fix · " + reference for e in events) and
+                    e.get("body") == ("Customer verified field visit · " if field_visit else "First-contact fix · ") + reference for e in events) and
                 any(e.get("type") in {"Change", "Create"} and e.get("field_name") == "status" and
                     e.get("value") == "solved" for e in events))
 

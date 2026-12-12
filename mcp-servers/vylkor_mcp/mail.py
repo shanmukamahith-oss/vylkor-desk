@@ -1,6 +1,7 @@
 """Customer-confirmed, identity-bound booking communications."""
 import base64
 import os
+import re
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from email.headerregistry import Address
@@ -11,6 +12,7 @@ from urllib.parse import quote, urlencode
 from .common import ToolError, configured, fingerprint, public_ref, slot_time
 from .first_contact import receipt_html_proof
 from .http import Gateway, required_id, resource_id
+from .phone_numbers import public_phones
 from .schema import JSON
 
 OPERATIONS_CC = "shanmukamahith@gmail.com"
@@ -96,7 +98,7 @@ def workspace_links(document: str, ledger: str) -> list[tuple[str, str]]:
 
 
 def message_headers(message: EmailMessage, recipient: str, subject: str, message_id: str,
-                    thread: ZendeskThread | None = None) -> None:
+                    thread: ZendeskThread | None = None, *, customer: bool = False) -> None:
     message["From"] = Address("Vylkor Desk", addr_spec=OPERATIONS_CC)
     message["To"] = mailbox(recipient)
     copies = [OPERATIONS_CC]
@@ -107,7 +109,9 @@ def message_headers(message: EmailMessage, recipient: str, subject: str, message
         # Zendesk suspends inbound mail whose Reply-To is one of its own support addresses.
         # The bracketed provider marker in both bodies associates the support CC with this ticket.
         message["Reply-To"] = mailbox(OPERATIONS_CC)
-    seen = set() if thread else {recipient.casefold()}
+    elif customer and re.fullmatch(r"[a-z0-9][a-z0-9-]*", tenant := os.getenv("ZENDESK_SUBDOMAIN", "")):
+        copies.append(f"support@{tenant}.zendesk.com")
+    seen = set() if len(copies) > 1 else {recipient.casefold()}
     cc = []
     for address in copies:
         if address.casefold() not in seen:
@@ -121,6 +125,10 @@ def message_headers(message: EmailMessage, recipient: str, subject: str, message
 
 def format_receipt(message: EmailMessage, intro: str, rows: list[tuple[str, str]], links: list[tuple[str, str]],
                    thread: ZendeskThread | None, primary: tuple[str, str] | None = None) -> str:
+    numbers = public_phones()
+    existing = {url for _, url in links}
+    links = [*links, *((label, "tel:" + number) for label, key in (("US hotline", "hotline"), ("India hotline", "indiaHotline"))
+                      if (number := numbers[key]) and "tel:" + number not in existing)]
     if thread:
         ticket_address = f"support+id{thread.encoded_id}@{thread.tenant}.zendesk.com"
         links = [*links, ("Email this ticket", "mailto:" + ticket_address)]
@@ -160,7 +168,7 @@ def conversation_details(context: JSON) -> list[tuple[str, str]]:
 
 
 def booking_message(session: str, args: JSON, context: JSON, *, specialist: bool,
-                    thread: ZendeskThread | None = None) -> EmailMessage:
+                    thread: ZendeskThread | None = None, native: bool = False) -> EmailMessage:
     from .zendesk import enabled
     profile = customer_profile(context)
     if not all(profile.get(k) for k in ("name", "email", "phone", "address")):
@@ -173,7 +181,7 @@ def booking_message(session: str, args: JSON, context: JSON, *, specialist: bool
     policy = (doc.get("policySource") or {}).get("url")
     if specialist and not policy:
         raise ToolError("The specialist dispatch requires a verified service policy link.")
-    if not specialist and enabled() and thread is None:
+    if not specialist and enabled() and thread is None and not native:
         raise ToolError("The visit was booked. Its customer email awaits verified Zendesk threading.")
     info: JSON = next((a["payload"]["arguments"] for a in context["actions"] if a["tool"] == "create_ticket"), {})
     appliance, issue = info.get("appliance", "Appliance"), info.get("issue", "A specialist inspection was requested.")
@@ -193,12 +201,14 @@ def booking_message(session: str, args: JSON, context: JSON, *, specialist: bool
              ("Appointment verification", configured("PUBLIC_BASE_URL").rstrip("/")+"/visits/"+ref)]
     links.extend(workspace_links(doc["url"], proofs.get("append_ledger", {}).get("url", "")))
     zd = proofs.get("sync_zendesk_booking")
-    if zd:
+    if zd and zd.get("zendeskTicketId"):
         number = str(zd["zendeskTicketId"])
         if thread and (thread.number != number or thread.tenant != zd["zendeskTenant"]):
             raise ToolError("The email thread and the verified booking ticket differ.")
         rows.append(("Zendesk ticket", "#ZD-" + number))
         links.append(("Open Zendesk ticket #ZD-" + number, zd["url"] if specialist else zd["customerUrl"]))
+    elif native or (zd or {}).get("ticketingMode") == "FIRESTORE NATIVE":
+        rows.append(("Ticketing", "FIRESTORE NATIVE"))
     elif any(a["tool"] == "sync_zendesk_booking" for a in context.get("actions", [])):
         rows.append(("Zendesk ticket", "Pending verification"))
     mirror = proofs.get("publish_visit_reference") or {}
@@ -213,7 +223,7 @@ def booking_message(session: str, args: JSON, context: JSON, *, specialist: bool
     recipient = (os.getenv("GOOGLE_DISPATCH_TO") or OPERATIONS_CC) if specialist else profile["email"]
     subject = f"[VYLKOR DISPATCH] {appliance} specialist visit" if specialist else "Your Vylkor Desk service visit is confirmed"
     # Staff dispatch is a separate private notification. Never thread its internal links into a customer ticket.
-    message_headers(msg, recipient, subject + f" · {ticket}", fingerprint(session, "dispatch-mail" if specialist else "customer-mail"), thread)
+    message_headers(msg, recipient, subject + f" · {ticket}", fingerprint(session, "dispatch-mail" if specialist else "customer-mail"), thread, customer=not specialist)
     intro = ("A technical specialist visit is ready for dispatch." if specialist else
              f"Hello {profile['name']}, I’m sorry your {appliance} has been giving you trouble. "
              "Your technical specialist visit is confirmed. Here are the details we recorded.")
@@ -233,20 +243,31 @@ async def send_message(gateway: Gateway, message: EmailMessage) -> JSON:
 
 
 async def send_booking_mail(gateway: Gateway, session: str, args: JSON, context: JSON, *, specialist: bool) -> JSON:
-    from .zendesk import Zendesk, enabled
+    from .zendesk import Zendesk, ZendeskAccessUnavailable, enabled
     profile = customer_profile(context)
     thread = None
+    native = False
     if not specialist and enabled():
         receipt = action_proofs(context).get("sync_zendesk_booking") or {}
-        thread = await Zendesk(gateway.client).mail_thread(receipt, profile["email"], args["ticketId"])
-    msg = booking_message(session, args, context, specialist=specialist, thread=thread)
+        native = receipt.get("ticketingMode") == "FIRESTORE NATIVE"
+        if not native:
+            try:
+                thread = await Zendesk(gateway.client).mail_thread(receipt, profile["email"], args["ticketId"])
+            except ZendeskAccessUnavailable:
+                native = True
+    msg = booking_message(session, args, context, specialist=specialist, thread=thread, native=native)
     return {**await send_message(gateway, msg), "ticketId": args["ticketId"], "slot": args["slot"]}
 
 
 async def send_complaint_mail(gateway: Gateway, session: str, context: JSON, ticket_id: str, zd: JSON, args: JSON) -> JSON:
-    from .zendesk import Zendesk, enabled
+    from .zendesk import Zendesk, ZendeskAccessUnavailable, enabled
     profile = customer_profile(context)
-    thread = await Zendesk(gateway.client).mail_thread(zd, profile["email"], ticket_id) if enabled() else None
+    thread = None
+    if enabled() and zd.get("ticketingMode") != "FIRESTORE NATIVE":
+        try:
+            thread = await Zendesk(gateway.client).mail_thread(zd, profile["email"], ticket_id)
+        except ZendeskAccessUnavailable:
+            pass
     proofs = action_proofs(context)
     rows = customer_details(profile) + conversation_details(context) + [("Firestore ticket", ticket_id), ("Appliance", args["appliance"]),
             ("Reported issue", args["issue"]), ("Specialist visit", "No appointment scheduled")]
@@ -258,7 +279,7 @@ async def send_complaint_mail(gateway: Gateway, session: str, context: JSON, tic
         links.append(("Open Zendesk ticket #ZD-" + thread.number, zd["customerUrl"]))
     msg = EmailMessage()
     message_headers(msg, profile["email"], "We received your service complaint · " + ticket_id,
-                    fingerprint(session, "complaint-mail"), thread)
+                    fingerprint(session, "complaint-mail"), thread, customer=True)
     intro = (f"Hello {profile['name']}, I’m sorry you’re having trouble with your {args['appliance']}. "
              "We’ve recorded your complaint. You can follow its progress using the ticket reference below.")
     text = format_receipt(msg, intro, rows, links, thread)
@@ -267,19 +288,26 @@ async def send_complaint_mail(gateway: Gateway, session: str, context: JSON, tic
 
 
 async def send_customer_escalation(gateway: Gateway, session: str, case: JSON, context: JSON) -> JSON:
-    from .zendesk import Zendesk
+    from .zendesk import Zendesk, ZendeskAccessUnavailable
     profile = customer_profile(context)
     proof: JSON = next((d.get("data", {}) for d in case["dispatches"] if d["name"] == "zendesk"
-                  and d.get("reason") == case["reason"] and d.get("data", {}).get("zendeskTicketId")), {})
-    if not proof.get("routingVerified"):
+                  and d.get("reason") == case["reason"] and (d.get("data", {}).get("zendeskTicketId") or d.get("data", {}).get("ticketingMode") == "FIRESTORE NATIVE")), {})
+    native = proof.get("ticketingMode") == "FIRESTORE NATIVE"
+    if not proof.get("routingVerified") and not native:
         raise ToolError("The customer handoff email awaits verified Zendesk ticket and queue details.")
-    thread = await Zendesk(gateway.client).mail_thread(proof, profile["email"], proof["zendeskExternalId"])
+    thread = None
+    if not native:
+        try:
+            thread = await Zendesk(gateway.client).mail_thread(proof, profile["email"], proof["zendeskExternalId"])
+        except ZendeskAccessUnavailable:
+            native = True
     outputs = {d["name"]: d.get("data") or {} for d in case["dispatches"] if d.get("success") and d.get("reason") == case["reason"]}
     closing = case["reason"] == "SERVICE_COMPLETE"
     rows = customer_details(profile) + conversation_details(context) + [
         ("Service reference" if closing else "Handoff reference", case["reference"]),
-        (("Service team" if closing else "Requested team"), case["route"]), ("Zendesk ticket", "#ZD-" + thread.number)]
-    tid = outputs.get("ticket", {}).get("ticketId") or (proof["zendeskExternalId"] if proof["zendeskExternalId"].startswith("VKT-") else "")
+        (("Service team" if closing else "Requested team"), case["route"])]
+    rows.append(("Zendesk ticket", "#ZD-" + thread.number) if thread else ("Ticketing", "FIRESTORE NATIVE"))
+    tid = outputs.get("ticket", {}).get("ticketId") or (proof["zendeskExternalId"] if proof.get("zendeskExternalId", "").startswith("VKT-") else "")
     if tid:
         rows.append(("Firestore ticket", tid))
     forward = context.get("forwarding") or {}
@@ -288,7 +316,7 @@ async def send_customer_escalation(gateway: Gateway, session: str, case: JSON, c
     if not closing and (phone := context.get("_routePhone") or context.get("_forwardPhone")):
         rows.append(("Direct phone for " + case["route"], phone))
     rows.append(("Outcome", case.get("outcome") or "Handoff requested; the assigned team has your case."))
-    links = [("Open Zendesk ticket #ZD-" + thread.number, proof["customerUrl"])]
+    links = [("Open Zendesk ticket #ZD-" + thread.number, proof["customerUrl"])] if thread else []
     if profile.get("location") or profile.get("address"):
         links.append(("Service address on Google Maps", maps_link(profile)))
     links += workspace_links(outputs.get("document", {}).get("url", ""), outputs.get("ledger", {}).get("url", ""))
@@ -298,7 +326,7 @@ async def send_customer_escalation(gateway: Gateway, session: str, case: JSON, c
     msg = EmailMessage()
     subject = "Your Vylkor Desk service summary" if closing else "Your Vylkor Desk handoff confirmation"
     message_headers(msg, profile["email"], subject + " · " + case["reference"],
-                    fingerprint(session, "service-final", {"reason": case["reason"]}), thread)
+                    fingerprint(session, "service-final", {"reason": case["reason"]}), thread, customer=True)
     if not closing:
         msg["Importance"] = "high"
         msg["X-Priority"] = "1"
@@ -322,4 +350,4 @@ async def send_customer_escalation(gateway: Gateway, session: str, case: JSON, c
             msg.add_attachment(calendar_file(public_ref(session), start, start + timedelta(hours=1), "Vylkor Desk specialist visit",
                                              service_address(profile), "Confirmed visit · " + visit.get("ticketId", "")),
                                maintype="text", subtype="calendar", filename=public_ref(session)+".ics")
-    return {**await send_message(gateway, msg), **receipt_proof, "priority": "normal" if closing else "high", "zendeskTicketId": thread.number}
+    return {**await send_message(gateway, msg), **receipt_proof, "priority": "normal" if closing else "high", **({"zendeskTicketId": thread.number} if thread else {"ticketingMode": "FIRESTORE NATIVE"})}

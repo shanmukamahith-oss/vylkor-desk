@@ -101,7 +101,7 @@ def test_session_start_and_unrelated_tools_never_create_fictitious_caller_lines(
     c = Context(Part(text="<event>session start</event>"))
     welcome = run(monkeypatch, c)[0]
     assert welcome[0] == "customize_response" and welcome[1]["enable_dtmf"] and not welcome[1]["disable_barge_in"]
-    assert all(word in welcome[1]["content"].lower() for word in ("one", "two", "three", "four", "five", "zero"))
+    assert all(word in welcome[1]["content"].lower() for word in ("one", "two", "three", "four", "five", "six", "seven"))
     r = SimpleNamespace(name="get_ticket_status", response={"status": "found"})
     assert run(monkeypatch, c, [Part(function_response=r)]) is None
 

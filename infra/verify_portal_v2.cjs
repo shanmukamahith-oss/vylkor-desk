@@ -1,0 +1,266 @@
+#!/usr/bin/env node
+/* Offline portal acceptance. Build frontend/dist, then run with Playwright and Chromium installed.
+ * This fixture serves only ephemeral loopback HTTP; every WebSocket terminates in the test.
+ */
+'use strict'
+const http = require('node:http')
+const fs = require('node:fs')
+const path = require('node:path')
+const assert = require('node:assert/strict')
+const {chromium} = require('playwright')
+
+const dist = path.resolve(__dirname, '../frontend/dist')
+assert(fs.existsSync(path.join(dist, 'index.html')), 'Build the frontend first')
+const roles = ['customer','technician','supervisor','admin']
+const fixture = {
+  profile: {name: 'Local customer', phone: '+12025550104', address: {line1:'Unit A', street:'Test street',
+    landmark:'', city:'Chennai', state:'Tamil Nadu', pincode:'600001'}, location:null},
+  chat: [], callbacks: [], sessions: 0, answers: 0, menu: [], reads: [], writes: [], closedSocket: false,
+  staff: [{email:'technician@example.test',role:'technician'}],
+  settings:{refundThreshold:5000, workingStart:'09:00',workingEnd:'18:00'},
+  job:{reference:'VISIT-FIXTURE',ticketId:'VKT-FIXTURE',customerName:'Local customer',appliance:'AC',
+    mapsUrl:'https://www.google.com/maps/search/?api=1&query=12%2C80',phone:'+12025550104',issue:'Local thermostat check',
+    status:'Assigned', technicianEmail:'technician@example.test', completionOtp:'1234'},
+  escalation:{ref:'ESC-FIXTURE',sessionId:'session-fixture',route:'Technical Specialist',reason:'TECHNICAL_SPECIALIST',status:'waiting',summary:'Thermostat check', updatedAt:'2026-01-01T01:00:00Z'},
+  fallback: true, qa: [{kind:'booking',reference:'QA-FIXTURE'}],
+}
+const listeners = new Set()
+const snapshot = () => ({id:'session-fixture',updatedAt:new Date().toISOString(),status:'active',transcript:fixture.chat,actions:[],accessToken:'fixture-token'})
+const projections = (endpoint,role) => {
+  if (endpoint === '/api/callbacks') return {items:fixture.callbacks.filter(c=>c.owner===role)}
+  if (endpoint === '/api/me/jobs') return {items:[fixture.job]}
+  if (endpoint === '/api/supervisor/inbox') return {items:[fixture.escalation]}
+  if (endpoint.startsWith('/api/supervisor/escalations/')) return {item:fixture.escalation,session:snapshot()}
+  return snapshot()
+}
+function broadcast() {
+  for (const {res,endpoint,role} of listeners) res.write('data: '+ JSON.stringify(projections(endpoint,role)) +'\n\n')
+}
+function serverHandler(req, res) {
+  const url = new URL(req.url,'http://127.0.0.1'), p = url.pathname
+  const role = /(?:^|;\s*)fixture-role=(\w+)/.exec(req.headers.cookie || '')?.[1] || 'anonymous'
+  const json = (data,status=200) => {
+    res.writeHead(status,{'content-type':'application/json','cache-control':'no-store'});res.end(JSON.stringify(data))
+  }
+  if (!p.startsWith('/api/')) {
+    const file = path.join(dist, p.includes('.') ? p : 'index.html')
+    if (!file.startsWith(dist+path.sep) || !fs.existsSync(file)) return json({},404)
+    const ext = path.extname(file)
+    res.setHeader('content-type',({'.html':'text/html','.js':'application/javascript','.css':'text/css','.svg':'image/svg+xml','.woff2':'font/woff2','.jpg':'image/jpeg'})[ext] || 'application/octet-stream')
+    return fs.createReadStream(file).pipe(res)
+  }
+  if (p === '/api/phone') return json({hotline:'+12182709087',indiaHotline:null,indiaTransferAvailable:true,indiaSipUri:null})
+  if (p === '/api/me') return json({user:roles.includes(role) ? {uid:role,email:role+'@example.test',
+    name:'Local '+role,role} : null, profile:roles.includes(role)?fixture.profile:null,csrfToken:'fixture-csrf',clientId:'offline',nonce:'test'})
+  if (!roles.includes(role)) return json({detail:'Sign in'},401)
+  fixture.reads.push([role,p])
+  if (p.endsWith('/events')) {
+    const sub = {res,role,endpoint:p.slice(0,-7)}
+    res.writeHead(200, {'content-type':'text/event-stream','cache-control':'no-store'})
+    res.write('data: '+ JSON.stringify(projections(sub.endpoint,role)) +'\n\n')
+    listeners.add(sub);res.on('close',()=>listeners.delete(sub));return
+  }
+  if (req.method === 'GET') {
+    if (['/api/callbacks','/api/me/jobs','/api/supervisor/inbox'].includes(p)) return json(projections(p,role))
+    if (p === '/api/admin/callbacks') return json({items:fixture.callbacks})
+    if (p === '/api/me/tickets') return json({tickets:[],bookings:[],escalations:[]})
+    if (p === '/api/admin/jobs' || p === '/api/technician/jobs') return json({items:[fixture.job]})
+    if (p === '/api/admin/settings') return json({...fixture.settings,staff:fixture.staff,metrics:{calls:8,completed:6,knownOutcomes:4,fixed:3,firstContactFixPct:75,meanLatencyMs:630}})
+    if (p === '/api/admin/qa') return json({items:fixture.qa})
+    if (p === '/api/connectors') return json({connectors:[{id:'zendesk',label:'Zendesk',status:fixture.fallback?'fallback':'verified',detail:fixture.fallback?'FIRESTORE NATIVE':'verified'}]})
+    if (p.includes('/api/supervisor/escalations/')) return json({item:fixture.escalation,session:snapshot()})
+    if (p.startsWith('/api/supervisor/phone')) return json({items:[],nextCursor:null})
+    if (p.startsWith('/api/sessions/')) return json(snapshot())
+    return json({detail:'Unknown fixture read'},404)
+  }
+  if (req.headers['x-csrf-token'] !== 'fixture-csrf') return json({detail:'CSRF token missing'},403)
+  let raw='';req.on('data',s=>{raw+=s})
+  req.on('end',()=>{
+    const body = JSON.parse(raw||'{}');fixture.writes.push([role,p,body])
+    if (p === '/api/auth/logout') {
+      res.setHeader('set-cookie','fixture-role=; Max-Age=0; Path=/; SameSite=Lax');return json({signedOut:true})
+    }
+    if (p === '/api/profile') {fixture.profile=body;return json(fixture.profile)}
+    if (p === '/api/callbacks') {const c={...body,owner:role,id:'callback-fixture',status:'scheduled'};fixture.callbacks=[c];broadcast();return json(c)}
+    const cb=fixture.callbacks[0]
+    if (p.endsWith('/reschedule')) {cb.slot=body.slot;cb.status='scheduled';broadcast();return json(cb)}
+    if (p.endsWith('/ring')) {cb.status='ringing';broadcast();return json(cb)}
+    if (p.endsWith('/answer')) {cb.status='answered';fixture.answers++;broadcast();return json(snapshot())}
+    if (p === '/api/sessions') {fixture.sessions++;return json(snapshot())}
+    if (p === '/api/sessions/session-fixture/message') {
+      fixture.chat.push({id:'chat-fixture',speaker:'caller',text:body.text,time:new Date().toISOString()})
+      broadcast();return json(snapshot())
+    }
+    if (p.endsWith('/status')) {
+      if (body.status==='Resolved' && body.otp!==fixture.job.completionOtp) return json({detail:'Invalid completion code'},409)
+      fixture.job.status=body.status;broadcast();return json(fixture.job)
+    }
+    if (p === '/api/admin/settings') {fixture.settings=body;return json(body)}
+    if (p === '/api/admin/staff') {fixture.staff.push(body);return json(body)}
+    if (p === '/api/admin/qa/cleanup') {fixture.qa=[];return json({removed:1})}
+    return json({detail:'Unknown fixture mutation'},404)
+  })
+}
+async function main() {
+  const server=http.createServer(serverHandler)
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve))
+  const origin='http://127.0.0.1:'+server.address().port
+  const browser=await chromium.launch({executablePath:process.env.CHROMIUM_PATH||undefined,
+    headless:true,args:['--use-fake-device-for-media-stream','--use-fake-ui-for-media-stream']})
+  const errors=[],external=[]
+  async function capture(page,name) {
+    if (!process.env.PORTAL_SCREENSHOTS) return
+    fs.mkdirSync(process.env.PORTAL_SCREENSHOTS,{recursive:true})
+    await page.screenshot({path:path.join(process.env.PORTAL_SCREENSHOTS,name+'.png')})
+  }
+  async function open(role,initial='/',mobile=false) {
+    const context=await browser.newContext({viewport:mobile?{width:390,height:844}:{width:1440,height:950},permissions:['microphone']})
+    await context.addCookies([{name:'fixture-role',value:role,url:origin}])
+    await context.addInitScript(()=>{
+      window.google={accounts:{id:{initialize(){},disableAutoSelect(){},renderButton(node){
+        const el=document.createElement('button');el.textContent='Sign in with Google';node.append(el)
+      }}}}
+    })
+    await context.route('**/*',route=>{
+      if (new URL(route.request().url()).origin!==origin) {external.push(route.request().url());return route.abort()}
+      return route.continue()
+    })
+    await context.routeWebSocket('**/ws/**',ws=>{
+      assert.equal(new URL(ws.url()).host,new URL(origin).host)
+      ws.onMessage(raw=>{
+        if(typeof raw!=='string')return
+        const message=JSON.parse(raw)
+        const respond=m=>ws.send(JSON.stringify(m))
+        if(message.type==='auth') {fixture.customerSocket=ws;respond({type:'setup_complete'})}
+        if(message.type==='human_ready') respond({type:'conference_ready'})
+        if(message.type==='audio_ready') respond({type:'ready',resumed:true})
+        if(message.type==='menu_select') fixture.menu.push(message.option)
+        if(message.type==='operator_ready') respond({type:'conference_ready'})
+        if(message.type==='stop') fixture.closedSocket=true
+      })
+    })
+    const page=await context.newPage()
+    page.setDefaultTimeout(8000)
+    page.on('pageerror',e=>errors.push(String(e)))
+    await page.goto(origin+initial,{waitUntil:'domcontentloaded'})
+    return {context,page}
+  }
+  const heading=(p,text)=>p.getByRole('heading',{name:text,exact:true})
+  const button=(p,text)=>p.getByRole('button',{name:text,exact:true})
+  async function nav(p,text) {
+    if(!await p.getByRole('navigation',{name:'Account navigation'}).isVisible())
+      await button(p,'Open account navigation').click()
+    await p.getByRole('navigation',{name:'Account navigation'}).getByRole('button',{name:text,exact:true}).click()
+  }
+  async function eventually(predicate,label) {
+    for(let i=0;i<100;i++){if(predicate()) return;await new Promise(r=>setTimeout(r,40))}
+    assert.ok(predicate(),label)
+  }
+  try {
+    const customer=await open('customer','/admin',true), p=customer.page
+    await heading(p,'Service desk').waitFor()
+    assert.equal(await heading(p,'Admin Control Center').count(),0)
+    await nav(p,'My profile')
+    await p.getByLabel('Country calling code').selectOption('+91')
+    await p.getByRole('textbox',{name:'Mobile phone number'}).fill('8'.repeat(10))
+    await button(p,'Save profile').click();await heading(p,'Service desk').waitFor()
+    assert.equal(fixture.profile.phone,'+91'+'8'.repeat(10))
+    await nav(p,'My profile')
+    await p.getByLabel('Country calling code').selectOption('+1')
+    await p.getByRole('textbox',{name:'Mobile phone number'}).fill('2025550104')
+    await button(p,'Save profile').click();await heading(p,'Service desk').waitFor()
+    assert.equal(fixture.profile.phone,'+12025550104')
+    await nav(p,'Schedule a call')
+    const future = new Date(Date.now()+86400000+330*60000).toISOString().slice(0,16)
+    await p.getByLabel('Preferred date and time (IST)').fill(future)
+    await p.getByLabel('Appliance',{exact:true}).selectOption('Refrigerators')
+    await p.getByLabel('Preferred language').selectOption('Telugu')
+    await p.getByLabel('Issue summary').fill('Thermostat fixture')
+    await capture(p,'mobile-schedule')
+    await button(p,'Schedule callback').click()
+    await p.getByText('Callback scheduled for',{exact:false}).waitFor()
+    assert.equal(fixture.callbacks[0].slot,future+':00+05:30')
+    await nav(p,'My tickets & bookings')
+    await button(p,'Reschedule').click()
+    const later=new Date(Date.now()+2*86400000+330*60000).toISOString().slice(0,16)
+    await p.getByLabel('Preferred date and time (IST)').fill(later);await button(p,'Save new time').click()
+    await eventually(()=>fixture.callbacks[0].slot===later+':00+05:30','reschedule')
+    await p.getByText('Show my completion OTP').click();await p.getByText('1234',{exact:true}).waitFor()
+    const admin=await open('admin','/admin'), a=admin.page
+    await heading(a,'Admin Control Center').waitFor();await a.getByText('75%',{exact:true}).waitFor()
+    await capture(a,'desktop-admin')
+    await a.getByLabel('Escalate refunds above (₹)').fill('5100');await button(a,'Save service policies').click()
+    await eventually(()=>fixture.settings.refundThreshold===5100,'refund threshold')
+    await a.getByLabel('Staff Google email').fill('other@example.test')
+    await button(a,'Update role').click();await eventually(()=>fixture.staff.length===2,'staff update')
+    await button(a,'Review cleanup').click();await button(a,'Confirm removal of matching QA records').click()
+    await eventually(()=>!fixture.qa.length,'qa confirmation')
+    await button(a,'Test Ring Now').click()
+    await p.getByRole('dialog').getByRole('button',{name:'Answer',exact:true}).waitFor()
+    await p.reload({waitUntil:'domcontentloaded'})
+    await p.goto(origin+'/?callback=callback-fixture',{waitUntil:'domcontentloaded'})
+    await p.getByRole('dialog').waitFor()
+    assert.equal(fixture.answers,0,'passive email navigation must not start a session')
+    await capture(p,'mobile-incoming')
+    await button(p,'Answer').click()
+    await p.getByText('Connected · Listening',{exact:true}).waitFor()
+    assert.equal(fixture.answers,1);assert.equal(fixture.sessions,0)
+    const labels=['Home Appliances Issue','Track Already Registered Complaint','Book a Technical Visit',
+      'Smart Diagnosis & Soft Reset','Connect with a Technical Specialist','Connect with a Supervisor','Repeat the Options Menu']
+    for (const [index,label] of labels.entries()) {
+      const choose=p.getByRole('button',{name:new RegExp(label+'$')})
+      if(!await choose.isVisible()) await button(p,'Menu').click()
+      assert.equal(await p.locator('.menu-choices button').count(),7)
+      await choose.click()
+      await eventually(()=>fixture.menu.at(-1)===String(index+1),'menu option '+(index+1))
+    }
+    assert.deepEqual(fixture.menu,['1','2','3','4','5','6','7'])
+    fixture.customerSocket.send(JSON.stringify({type:'conference_pending'}))
+    await p.getByText('Live with Supervisor / Technical Specialist · AI Muted',{exact:true}).waitFor()
+    assert.equal(await button(p,'Menu').count(),0)
+    await p.getByRole('textbox',{name:'Message the service desk'}).fill('Local human chat check')
+    await button(p,'Send message').click()
+    await p.getByRole('log').getByText('Local human chat check').waitFor()
+    await p.evaluate(()=>{localStorage.setItem('fixture-auth','cached');sessionStorage.setItem('fixture-token','cached')})
+    await p.getByRole('banner').getByRole('button',{name:'Sign out'}).click()
+    await heading(p,'Home appliance support.').waitFor()
+    assert.equal(new URL(p.url()).pathname,'/');assert.equal(new URL(p.url()).search,'')
+    await p.reload({waitUntil:'domcontentloaded'});await button(p,'Sign in with Google').waitFor()
+    await capture(p,'mobile-home')
+    assert.equal(await p.evaluate(()=>localStorage.length+sessionStorage.length),0)
+    assert.ok(fixture.closedSocket,'voice socket was stopped on logout')
+    const tech=await open('technician','/technician',true), t=tech.page
+    await heading(t,'Technician portal').waitFor();assert.equal(await t.getByRole('link',{name:'Call customer',exact:true}).getAttribute('href'),'tel:+12025550104')
+    assert.match(await t.getByRole('link',{name:'Navigate in Google Maps'}).getAttribute('href'),/^https:\/\/www.google.com\/maps/)
+    for (const status of ['En Route','Arrived','Diagnosing']) {
+      await button(t,'Mark '+status).click();await eventually(()=>fixture.job.status===status,status)
+    }
+    await t.getByLabel('Customer completion OTP').fill('4321')
+    await button(t,'Resolve visit & issue invoice').click();await t.getByText('Invalid completion code').waitFor()
+    await t.getByLabel('Parts cost (₹)').fill('400');await t.getByLabel('Service cost (₹)').fill('100')
+    await t.getByLabel('Customer completion OTP').fill('1234');await button(t,'Resolve visit & issue invoice').click()
+    await eventually(()=>fixture.job.status==='Resolved','OTP closure')
+    await button(t,'Technical specialist queue').click();await button(t,'Review').click()
+    await button(t,'Join Live Voice Call').waitFor()
+    assert.ok(!fixture.reads.some(([who,endpoint])=>who==='technician' && (endpoint.startsWith('/api/admin') || endpoint==='/api/connectors')))
+    assert.ok(!fixture.reads.some(([who,endpoint])=>who==='customer' && (endpoint.startsWith('/api/admin') || endpoint.startsWith('/api/supervisor'))))
+    assert.equal(await t.evaluate(()=>document.documentElement.scrollWidth <= window.innerWidth),true,'mobile layout')
+    const superview=await open('supervisor','/#inbox'), s=superview.page
+    await s.getByText('FIRESTORE NATIVE',{exact:true}).first().waitFor()
+    await button(s,'Review').click();await button(s,'Join Live Voice Call').click()
+    await button(s,'Leave voice call').waitFor()
+    await button(s,'Leave voice call').click()
+    assert.deepEqual(errors,[]);assert.deepEqual(external,[])
+    console.log(JSON.stringify({result:'PASS',browser:browser.version(),origin:'loopback fixture',productionRequests:0,
+      coverage:['customer-role navigation','US and India profile normalization','mobile width','IST scheduling','reschedule',
+        'Firestore-event projection into ring dialog','email deep link and user-initiated answer','seven menu frames',
+        'human bridge mute banner and authenticated chat','active-call logout and anonymous refresh','ticket OTP display','four technician stages','OTP failure and cost closure',
+        'restricted technician inbox','operator join controls','admin settings, staff, QA and ring','Zendesk failover badge']},null,2))
+  } catch (e) {
+    for(const ctx of browser.contexts()) for(const page of ctx.pages()) {
+      console.error('Fixture page:',page.url(),await page.locator('h1,dialog[open] h2,[role="alert"]').allTextContents().catch(()=>[]))
+    }
+    throw e
+  } finally {await browser.close();server.closeAllConnections();server.close()}
+}
+main().catch(err=>{console.error(err);process.exitCode=1})

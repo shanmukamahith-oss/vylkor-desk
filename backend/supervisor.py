@@ -5,7 +5,7 @@ import os
 import re
 import time
 from collections.abc import AsyncIterator, Callable
-from contextlib import suppress
+from contextlib import aclosing, suppress
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
@@ -52,6 +52,10 @@ def visible_case(row: Doc) -> bool:
     return bool(row.get("customerUid") or row.get("sourceChannel") == "google-cx")
 
 
+def can_handle(identity: Doc, case: Doc) -> bool:
+    return is_supervisor(identity) or (identity.get("role") == "technician" and case.get("reason") == "TECHNICAL_SPECIALIST")
+
+
 def inbox_item(row: Doc) -> Doc:
     return {**row, "ref": row["reference"], "status": "taken" if row["status"] == "accepted" else row["status"],
             "summary": row.get("summary") or row["route"],
@@ -65,9 +69,11 @@ class Reply(BaseModel):
 def supervisor_router(desk: Desk) -> APIRouter:
     router = APIRouter(prefix="/api/supervisor")
 
-    async def require_supervisor(request: Request) -> None:
-        if not is_supervisor(await identity_from_connection(request,desk.store)):
-            raise HTTPException(403,"Supervisor role required.")
+    async def require_staff(request: Request, supervisor_only: bool = False) -> Doc:
+        user = await identity_from_connection(request, desk.store)
+        if not is_supervisor(user) and (supervisor_only or user.get("role") != "technician"):
+            raise HTTPException(403,"Staff access required.")
+        return user
 
     def own_rows(session: Doc) -> list[Doc]:
         record = session.get("escalation")
@@ -75,12 +81,12 @@ def supervisor_router(desk: Desk) -> APIRouter:
 
     @router.get("/inbox")
     async def inbox(request: Request) -> Doc:
-        await require_supervisor(request)
-        return {"items": [inbox_item(row) for row in await desk.inbox() if visible_case(row)]}
+        user = await require_staff(request)
+        return {"items": [inbox_item(row) for row in await desk.inbox() if visible_case(row) and can_handle(user,row)]}
 
     @router.get("/zendesk-tickets")
     async def booking_tickets(request: Request, after: str = Query("", pattern=r"^(?:VKT-[0-9A-F]{14})?$")) -> Doc:
-        await require_supervisor(request)
+        await require_staff(request, supervisor_only=True)
         tenant = os.getenv("ZENDESK_SUBDOMAIN", "").strip()
         if not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", tenant):
             return {"tickets": [], "nextCursor": None}
@@ -96,19 +102,29 @@ def supervisor_router(desk: Desk) -> APIRouter:
 
     @router.get("/inbox/events")
     async def events(request: Request) -> StreamingResponse:
-        await require_supervisor(request)
+        await require_staff(request)
         async def changes() -> AsyncIterator[Doc]:
             async for rows in desk.watch_inbox():
-                yield {"items": [inbox_item(row) for row in rows if visible_case(row)]}
+                try:
+                    user = await identity_from_connection(request,desk.store,refresh=True)
+                except HTTPException:
+                    return
+                if not is_supervisor(user) and user.get("role") != "technician":
+                    return
+                yield {"items": [inbox_item(row) for row in rows if visible_case(row) and can_handle(user,row)]}
         return event_stream(changes(),request)
 
     async def lookup(ref: str, request: Request) -> Doc:
-        await require_supervisor(request)
+        user = await require_staff(request)
         try:
             row = await desk.escalation_by_reference(ref)
-            if not visible_case(row):
+            if not visible_case(row) or not can_handle(user,row):
                 raise KeyError(ref)
-            return await desk.get(row["sessionId"])
+            session = await desk.get(row["sessionId"])
+            current = session.get("escalation") or {}
+            if current.get("reference") != ref or not can_handle(user,current):
+                raise KeyError(ref)
+            return session
         except KeyError:
             raise HTTPException(404,"Escalation unavailable.") from None
 
@@ -119,18 +135,34 @@ def supervisor_router(desk: Desk) -> APIRouter:
     async def inspect(ref: str, request: Request) -> Doc:
         return detail(await lookup(ref, request))
 
+    @router.get("/escalations/{ref}/events")
+    async def case_events(ref: str, request: Request) -> StreamingResponse:
+        first = await lookup(ref, request)
+        async def updates() -> AsyncIterator[Doc]:
+            async with aclosing(desk.listen(first["id"])) as stream:
+                async for current in stream:
+                    case = current.get("escalation") or {}
+                    try:
+                        staff = await identity_from_connection(request,desk.store,refresh=True)
+                    except HTTPException:
+                        break
+                    if case.get("reference") != ref or not can_handle(staff,case):
+                        break
+                    yield detail(current)
+        return event_stream(updates(),request,lambda event: event["item"]["status"] == "resolved")
+
     @router.post("/escalations/{ref}/takeover")
     async def accept(ref: str, request: Request) -> Doc:
         session = await lookup(ref, request)
-        return detail(await desk.takeover(session["id"]))
+        return detail(await desk.takeover(session["id"],case_reason=session["escalation"]["reason"]))
 
     @router.post("/escalations/{ref}/message")
     async def reply(ref: str, body: Reply, request: Request) -> Doc:
         session = await lookup(ref, request)
-        return detail(await desk.supervisor_text(session["id"], body.text))
+        return detail(await desk.supervisor_text(session["id"], body.text, case_reason=session["escalation"]["reason"]))
 
     @router.post("/escalations/{ref}/resolve")
     async def resolve(ref: str, request: Request) -> Doc:
         session = await lookup(ref, request)
-        return detail(await desk.resolve(session["id"]))
+        return detail(await desk.resolve(session["id"],case_reason=session["escalation"]["reason"]))
     return router

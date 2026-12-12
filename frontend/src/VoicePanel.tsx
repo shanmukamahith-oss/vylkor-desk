@@ -4,6 +4,7 @@ import {
   AudioLines,
   ChevronDown,
   CircleHelp,
+  CalendarClock,
   MapPin,
   Mic,
   MicOff,
@@ -26,12 +27,14 @@ import {
   sessionUrl,
   waitingCallReference,
 } from "./session";
-import type { Access, Profile, Session } from "./session";
+import type { Access, Profile, Session, PhoneChannels } from "./session";
 
 type Created = Session & { accessToken: string };
 import Hotline from "./Hotline";
 
-export type VoicePanelControls = { rejoin: (reference: string) => void };
+export type VoicePanelControls = {
+  rejoin: (reference: string) => void; start: () => void; answer: (id: string) => void; stop: () => void;
+};
 const states: Record<VoiceState, string> = {
   closed: "Ready to call",
   connecting: "Connecting…",
@@ -66,12 +69,14 @@ export function VoicePanel({
   supervisor = false,
   hotline,
   onProfile,
+  onSchedule,
 }: {
   ref: Ref<VoicePanelControls>;
   uid: string;
   profile: Profile;
   supervisor?: boolean;
-  hotline: string | null;
+  hotline: PhoneChannels;
+  onSchedule: () => void;
   onProfile: () => void;
 }) {
   const [access, setAccess] = useState<Access | null>(() => restore(uid));
@@ -84,6 +89,8 @@ export function VoicePanel({
     [voice, setVoice] = useState<VoiceState>("closed"),
     [level, setLevel] = useState(0),
     [muted, setMuted] = useState(false);
+  const [conference, setConference] = useState(false);
+  const mediaAbort = useRef<AbortController | null>(null);
   const connection = useRef<VoiceConnection | null>(null),
     starting = useRef(false),
     sending = useRef(false);
@@ -116,6 +123,7 @@ export function VoicePanel({
     mounted.current = true;
     return () => {
       mounted.current = false;
+      mediaAbort.current?.abort();
       connection.current?.stop();
     };
   }, []);
@@ -179,9 +187,9 @@ export function VoicePanel({
     void connect();
     return stop;
   }, [access, uid]);
-  async function getCall(rejoin?: string): Promise<Access> {
+  async function getCall(rejoin?: string, callbackId?: string, signal?: AbortSignal): Promise<Access> {
     if (creating.current) return creating.current;
-    if (!rejoin && credentials.current && !current.current) {
+    if (!rejoin && !callbackId && credentials.current && !current.current) {
       const c = credentials.current;
       try {
         accept(await request<Session>(sessionUrl(c.id), { token: c.token }));
@@ -191,19 +199,19 @@ export function VoicePanel({
       }
     }
     if (
-      !rejoin &&
+      !rejoin && !callbackId &&
       credentials.current &&
       current.current &&
       !terminal(current.current.status)
     )
       return credentials.current;
-    const endpoint = rejoin
+    const endpoint = callbackId ? "/api/callbacks/" + encodeURIComponent(callbackId) + "/answer" : rejoin
       ? `/api/me/escalations/${encodeURIComponent(rejoin)}/rejoin`
       : "/api/sessions";
     creating.current = request<Created>(endpoint, {
-      data: rejoin ? {} : { dialect },
+      data: rejoin || callbackId ? {} : { dialect }, signal,
     }).then((next) => {
-      if (!mounted.current) throw new Error("The call panel has closed.");
+      if (!mounted.current || signal?.aborted) throw new Error("The call panel has closed.");
       const c = { id: next.id, token: next.accessToken };
       credentials.current = c;
       setAccess(c);
@@ -224,20 +232,22 @@ export function VoicePanel({
       creating.current = null;
     }
   }
-  async function startCall(rejoin?: string) {
+  async function startCall(rejoin?: string, callbackId?: string) {
     if (starting.current || connection.current || sending.current) {
-      if (rejoin)
-        setError("Finish the current interaction before rejoining this call.");
+      if (rejoin || callbackId) setError("Finish the current interaction before joining another call.");
       return;
     }
     starting.current = true;
     const run = ++generation.current;
+    const ctl = new AbortController();
+    mediaAbort.current = ctl;
+    setConference(false);
     const still = () => mounted.current && generation.current === run;
     setError("");
     setNotice("");
     setMuted(false);
     setVoice("connecting");
-    setMenuOpen(!rejoin);
+    setMenuOpen(!rejoin && !callbackId);
     pendingInput.current = null;
     setFirstAudio(null);
     setCutoff(null);
@@ -247,7 +257,8 @@ export function VoicePanel({
     try {
       unlocked = unlockCallAudio(); // The browser gesture is still active here, before any network request.
       await unlocked.resumed;
-      const c = await getCall(rejoin);
+      if (!still()) { await unlocked.context.close(); return; }
+      const c = await getCall(rejoin, callbackId, ctl.signal);
       if (!still()) {
         await unlocked.context.close();
         return;
@@ -257,6 +268,8 @@ export function VoicePanel({
           sessionId: c.id,
           token: c.token,
           dialect,
+          signal: ctl.signal,
+          onConference: (joined) => { if (still()) { setConference(joined); if (joined) setMenuOpen(false); } },
           stressNoise: supervisor && stressNoise,
           onCallerTurn: () => { if (still()) setMenuOpen(false); },
           onAcoustics: (dbfs) => { if (still()) setFloor(dbfs); },
@@ -268,6 +281,7 @@ export function VoicePanel({
               setVoice(s);
               if (s === "closed") {
                 connection.current = null;
+                setConference(false);
                 setMuted(false);
                 setLevel(0);
               }
@@ -324,15 +338,20 @@ export function VoicePanel({
   }
   useImperativeHandle(ref, () => ({
     rejoin: (reference) => void startCall(reference),
+    start: () => void startCall(),
+    answer: id => void startCall(undefined, id),
+    stop: stopCall,
   }));
   function choose(input: CallInput) {
-    setMenuOpen(false);
+    setMenuOpen(input.type === "menu_select" && input.option === "7");
     if (connection.current?.select(input)) return;
     if (starting.current) pendingInput.current = input;
   }
   function stopCall() {
     pendingInput.current = null;
     ++generation.current;
+    mediaAbort.current?.abort();
+    setConference(false);
     connection.current?.stop();
     connection.current = null;
     setMuted(false);
@@ -341,7 +360,7 @@ export function VoicePanel({
     setNotice("Call ended.");
   }
   async function send(message: string) {
-    if (connection.current) {
+    if (connection.current && !conference && current.current?.agent_state !== "INACTIVE_HUMAN_CONFERENCE") {
       setMenuOpen(false);
       return connection.current.select({type: "customer_text", text: message});
     }
@@ -367,6 +386,7 @@ export function VoicePanel({
   }
   const live = voice !== "closed" && voice !== "connecting",
     active = voice !== "closed";
+  const humanLive = active && (conference || session?.agent_state === "INACTIVE_HUMAN_CONFERENCE");
   const latest = session?.escalation;
   const rejoin = waitingCallReference(latest);
   return (
@@ -408,7 +428,7 @@ export function VoicePanel({
             role="status"
           >
             <i />
-            {voice === "standby" && session?.forwarding?.target === "specialist"
+            {humanLive ? "Live with Supervisor / Technical Specialist · AI Muted" : voice === "standby" && session?.forwarding?.target === "specialist"
               ? "Specialist handoff · Connected" : states[voice]}
           </div>
           <Signal level={level} live={live && !muted} />
@@ -450,10 +470,8 @@ export function VoicePanel({
               >
                 <option value="AUTO">Auto language</option>
                 <option value="ENGLISH">English</option>
-                <option value="HINGLISH">Hinglish</option>
-                <option value="TANGLISH">Tanglish</option>
-                <option value="TELUGU">Telugu / Tenglish</option>
-                <option value="KANNADA">Kannada / Kanglish</option>
+                <option value="TELUGU">Telugu</option>
+                <option value="KANNADA">Kannada</option>
                 <option value="HINDI">Hindi</option>
                 <option value="TAMIL">Tamil</option>
                 <option value="MALAYALAM">Malayalam</option>
@@ -463,10 +481,13 @@ export function VoicePanel({
               <ChevronDown size={14} />
             </label>
           </div>
-          {active && <CallMenu open={menuOpen} setOpen={setMenuOpen} onSelect={choose} />}
+          {active && !humanLive && <CallMenu open={menuOpen} setOpen={setMenuOpen} onSelect={choose} />}
         </section>
         <aside className="aside-cards">
-          <Hotline number={hotline} card />
+          <Hotline channels={hotline} card onBrowserCall={() => void startCall()} />
+          <section className="card ops-card schedule-quick"><h2><CalendarClock size={19}/> Schedule a call</h2>
+            <p>Have Vylkor call you back at a time you choose.</p>
+            <button className="text-btn" onClick={onSchedule}>Choose a callback time</button></section>
           <section className="card address-card">
             <MapPin size={20} />
             <h2>Service address</h2>

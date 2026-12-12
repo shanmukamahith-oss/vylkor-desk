@@ -481,3 +481,17 @@ async def test_only_exact_phone_requester_audit_can_restore_prior_queue(desk, te
             assert writes==[]
     finally:
         await provider.client.aclose()
+
+
+@pytest.mark.parametrize("code", (401, 402, 403))
+async def test_booked_visit_completes_workspace_and_email_during_tenant_denial(desk, monkeypatch, code):
+    original = httpx.AsyncClient
+    denied = httpx.MockTransport(lambda _: httpx.Response(code, json={"error":"access denied"}))
+    monkeypatch.setattr(service.httpx, "AsyncClient", lambda **kw: original(transport=denied, **kw))
+    sid, receipt, mails = await book(desk, monkeypatch)
+    assert receipt["success"] and receipt["bookingVerified"] and receipt["messageId"] and receipt["dispatchMessageId"]
+    assert not receipt.get("zendeskTicketId")
+    stored = await desk.store.get(sid)
+    fallback = next(a["payload"]["result"] for a in stored["actions"] if a["tool"] == "sync_zendesk_booking")
+    assert fallback["ticketingMode"] == "FIRESTORE NATIVE" and fallback["ticketId"] == receipt["ticketId"]
+    assert len(mails) == 2

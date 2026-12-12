@@ -17,7 +17,7 @@ from backend.storage import MemoryStore
 
 
 PCM = b"\x19\x03" * 480
-PROFILE = {"uid": "customer-1", "name": "Asha Rao", "phone": "+919000000001", "address": {"city": "Chennai"}}
+PROFILE = {"uid": "customer-1", "name": "Asha Rao", "phone": "+12025550160", "address": {"city": "Chennai"}}
 
 
 def content(**fields):
@@ -575,7 +575,7 @@ async def test_authenticated_channel_decodes_only_known_caller_controls(event, k
 
 
 @pytest.mark.parametrize("event", [
-    {"type": "menu_select", "option": "6"},
+    {"type": "menu_select", "option": "8"},
     {"type": "menu_select", "option": "1", "appliance": "arbitrary phone number"},
     {"type": "handoff_select", "target": "supplied unverified number"},
     {"type": "customer_text", "text": " "},

@@ -68,7 +68,11 @@ class CutoffMeter extends AudioWorkletProcessor {
     this.lastAudible = -Infinity
     this.probe = null
     this.renderReady = false
+    this.reportLevel = false
+    this.peak = 0
+    this.nextLevel = 0
     this.port.onmessage = ({data}) => {
+      if (typeof data?.reportLevel === 'boolean') this.reportLevel = data.reportLevel
       if (Number.isFinite(data?.onset) && Number.isFinite(data?.cut)) {
         this.probe = {...data, recent: this.lastAudible >= data.onset - .12}
       }
@@ -83,10 +87,17 @@ class CutoffMeter extends AudioWorkletProcessor {
     }
     if (input) output.set(input)
     for (let i = 0; i < output.length; i++) {
-      if (Math.abs(output[i]) > .0005) {
+      const amplitude = Math.abs(output[i])
+      if (this.reportLevel && amplitude > this.peak) this.peak = amplitude
+      if (amplitude > .0005) {
         this.lastAudible = (currentFrame + i) / sampleRate
         if (this.probe) this.probe.recent = true
       }
+    }
+    if (this.reportLevel && currentTime >= this.nextLevel) {
+      this.port.postMessage({renderPeak: this.peak})
+      this.nextLevel = currentTime + .125
+      this.peak = 0
     }
     const p = this.probe
     if (p && currentTime >= p.cut + .008 && currentTime - this.lastAudible >= .008) {

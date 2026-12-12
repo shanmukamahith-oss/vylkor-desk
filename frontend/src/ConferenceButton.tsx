@@ -7,6 +7,7 @@ export function ConferenceButton({sessionId, onError}: {sessionId: string; onErr
   const [status, setStatus] = useState<'idle' | 'joining' | 'live'>('idle')
   const [error, setError] = useState('')
   const [muted, setMuted] = useState(false)
+  const [received, setReceived] = useState({current: -96, peak: -96})
   useEffect(() => {
     setError('')
     setStatus('idle')
@@ -24,9 +25,15 @@ export function ConferenceButton({sessionId, onError}: {sessionId: string; onErr
     setError('')
     setStatus('joining')
     setMuted(false)
+    setReceived({current: -96, peak: -96})
     try {
       const voice = await connectVoice({
         sessionId, token: '', humanOperator: true, signal: current.signal,
+        onReceivedAudio: amplitude => {
+          if (current.signal.aborted) return
+          const level = Math.max(-96, Math.round(20 * Math.log10(Math.max(amplitude, .000015))))
+          setReceived(previous => previous.current === level ? previous : {current: level, peak: Math.max(previous.peak, level)})
+        },
         onConference: active => { if (!current.signal.aborted && active) setStatus('live') },
         onState: state => {
           if (!current.signal.aborted && state === 'closed') {
@@ -56,6 +63,10 @@ export function ConferenceButton({sessionId, onError}: {sessionId: string; onErr
   }
   return <div className="conference-control">
     {status === 'live' && <p role="status"><strong>Live with Supervisor / Technical Specialist · AI Muted</strong></p>}
+    {status === 'live' && <div className="operator-receive-level">
+      <label>Caller audio <meter min={-96} max={0} low={-55} high={-12} optimum={-20} value={received.current} /></label>
+      <small>{received.peak <= -96 ? 'Waiting for caller audio' : `Peak ${received.peak} dBFS`}</small>
+    </div>}
     {status === 'live' && <button type="button" aria-pressed={muted} onClick={() => {
       connection.current?.setMuted(!muted)
       setMuted(!muted)

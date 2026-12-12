@@ -54,3 +54,20 @@ test('a short last packet plays without waiting forever for 70ms', () => {
   assert.ok(first >= .08 && first < .084)
   assert.ok(Math.abs(audible / 44100 - .023) < .0001)
 })
+
+test('operator level reflects the actual post-mute speaker samples', () => {
+  let meter
+  const messages = []
+  const realm = {sampleRate: 48000, currentFrame: 0, currentTime: 0,
+    AudioWorkletProcessor: class { port = {postMessage: x => messages.push(x)} },
+    registerProcessor(name, Type) { if (name === 'vylkor-cutoff-meter') meter = new Type() }}
+  runInNewContext(source, realm)
+  meter.port.onmessage({data: {reportLevel: true}})
+  const out = new Float32Array(128), tone = new Float32Array(128).fill(.25)
+  meter.process([[tone]], [[out]])
+  assert.ok(out.every(s => s === .25))
+  assert.equal(messages.at(-1).renderPeak, .25)
+  realm.currentTime = .15
+  meter.process([[new Float32Array(128)]], [[out]])
+  assert.equal(messages.at(-1).renderPeak, 0)
+})

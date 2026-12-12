@@ -23,6 +23,7 @@ export interface VoiceOptions {
   stressNoise?: boolean
   onAcoustics?: (ambientDbfs: number) => void
   onCaptureSettings?: (settings: MediaTrackSettings) => void
+  onReceivedAudio?: (peak: number) => void
   onCutoff?: (ms: number) => void
   onFirstAudio?: (ms: number) => void
   onState?: (state: VoiceState) => void
@@ -243,7 +244,9 @@ export async function connectVoice(options: VoiceOptions, unlocked: ReturnType<t
       }
     }
     outputMeter = new AudioWorkletNode(context, 'vylkor-cutoff-meter')
+    if (options.onReceivedAudio) outputMeter.port.postMessage({reportLevel: true})
     outputMeter.port.onmessage = ({data}) => {
+      if (conference && Number.isFinite(data.renderPeak)) options.onReceivedAudio?.(data.renderPeak)
       if (data.renderReady) {
         outputReady = true
         acknowledgeAudio()

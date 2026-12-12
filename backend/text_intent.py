@@ -181,11 +181,21 @@ def requested_callback_slot(text: str, observed_at: datetime) -> datetime | None
         return anchor.replace(microsecond=0) + timedelta(minutes=n * (60 if relative[2].startswith("h") else 1))
     if slot := visit_slot(text, anchor.date()):
         return datetime.fromisoformat(slot)
-    match = re.search(r"(?<![\d:-])(\d{1,2})(?::([0-5]\d)\s*(a\.?m\.?|p\.?m\.?)?|\s*(a\.?m\.?|p\.?m\.?))(?![\d:-])", clean)
-    if not match:
+    if re.search(r"\b(?:either|between|or)\b", clean):
         return None
+    clocks = list(re.finditer(r"(?<![\d:-])(\d{1,2})(?::([0-5]\d)\s*(a\.?m\.?|p\.?m\.?)?|\s*(a\.?m\.?|p\.?m\.?))(?![\d:-])", clean))
+    if not clocks:
+        return None
+    # Speech often repeats the same time, adding AM/PM in the second phrase.
+    explicit = [clock for clock in clocks if clock[3] or clock[4]]
+    match = (explicit or clocks)[-1]
     hour, minute = int(match[1]), int(match[2] or "0")
     mark = (match[3] or match[4] or "").replace(".", "")
+    if not mark and 1 <= hour <= 12:
+        if re.search(r"\b(?:tonight|at night|evening|afternoon|shaam|raat)\b|शाम|रात|மாலை|இரவு|సాయంత్రం|రాత్రి", clean):
+            mark = "am" if hour == 12 and re.search(r"night|raat|रात|இரவு|రాత్రి", clean) else "pm"
+        elif re.search(r"\b(?:morning|subah|kaalai)\b|सुबह|காலை|ఉదయం", clean):
+            mark = "am"
     if hour > 23 or (mark and not 1 <= hour <= 12):
         return None
     if mark:
@@ -199,6 +209,8 @@ def requested_callback_slot(text: str, observed_at: datetime) -> datetime | None
     except ValueError:
         return None
     day = dated[0] if dated else anchor.date()
+    if not dated and re.search(r"\btonight\b", clean):
+        dated = (day, clean)
     dates = [day] if dated else [day, day + timedelta(days=1)]
     candidates = sorted(datetime.combine(d, time(h, minute), IST) for d in dates for h in hours)
     return next((dt for dt in candidates if dt > anchor), candidates[0] if dated else None)

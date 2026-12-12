@@ -331,15 +331,19 @@ class FirestoreStore:
             raise ValueError("Unknown resource collection.")
         from google.cloud import firestore
         ref = self.client.collection(collection).document(key)
-        def commit(transaction: Any) -> None:
+        def commit(transaction: Any) -> Doc:
             snapshot = ref.get(transaction=transaction)
             current = (snapshot.to_dict() or {}) if snapshot.exists else {}
-            result = copy.deepcopy(current)
+            result: Doc = copy.deepcopy(current)
             change(result)
             if current != result:
                 transaction.set(ref, result)
-        await asyncio.to_thread(firestore.transactional(commit), self.client.transaction())
-        return self.value(await asyncio.to_thread(ref.get))
+            elif not snapshot.exists:
+                raise KeyError(key)
+            # transactional() returns only the winning attempt after Firestore commits.
+            return result
+
+        return cast(Doc, await asyncio.to_thread(firestore.transactional(commit), self.client.transaction()))
 
     async def record_booking(self, booking: Doc) -> None:
         from google.cloud import firestore

@@ -426,7 +426,7 @@ class PhoneCall:
                     and requested_callback_slot(utterance, datetime.fromisoformat(callers[-1]["time"]))):
                 try:
                     receipt = await execute_voice_callback(self.desk, self.sid, {}, utterance, turn_key, preferred)
-                    result["callbackReceipt"] = {k: receipt[k] for k in ("id", "status", "slot", "emailSent", "emailStatus", "delivery")}
+                    result["callbackReceipt"] = {k: receipt[k] for k in ("id", "status", "slot", "localDate", "localTime", "localDay", "emailSent", "emailStatus", "delivery")}
                 except HTTPException as exc:
                     result["callbackError"] = str(exc.detail)
         if finished_caller(utterance):

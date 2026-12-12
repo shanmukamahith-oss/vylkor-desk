@@ -374,3 +374,36 @@ async def test_phone_records_and_schedules_first_request_with_verified_backgroun
     assert (await doc_read(desk.store, CALLBACKS, receipt["id"]))["_effects"]["confirmation-1"]["state"] == "done"
     repeated = await call.schedule_callback("bad model time", "", "", "ENGLISH")
     assert repeated["id"] == receipt["id"] and repeated["emailSent"]
+
+
+def test_spoken_absolute_restatement_uses_explicit_pm_and_india_date():
+    from backend.text_intent import requested_callback_slot
+    at = datetime.fromisoformat("2026-12-13T00:32:00+05:30")
+    for words in ("Now. Please change my callback to 11:52 at night. 11:52 PM tonight.",
+                  "Yes, schedule at 11:52 tonight.", "11:52 PM. I said 11:52."):
+        assert requested_callback_slot(words, at).isoformat() == "2026-12-13T23:52:00+05:30"
+    assert requested_callback_slot("11:52 in the morning.", at).isoformat() == "2026-12-13T11:52:00+05:30"
+    assert requested_callback_slot("11:52 AM or 11:52 PM?", at) is None
+
+
+async def test_named_provision_retries_only_missing_idempotent_provider_receipts(desk, providers, monkeypatch):
+    monkeypatch.setenv("VYLKOR_FCR_TASK_QUEUE", "live-queue")
+    attempted = Counter()
+    async def queue(row, *, confirmation=False):
+        kind = "mail" if confirmation else "ring"
+        attempted[kind] += 1
+        if confirmation and attempted[kind] == 1:
+            raise ValueError("temporary delivery failure")
+        return {"task":kind}
+    monkeypatch.setattr(callbacks, "enqueue", queue)
+    body = callbacks.Appointment(slot=future(), appliance="fridge", issue="Door alarm", language="ENGLISH", requestId="retry")
+    with pytest.raises(HTTPException, match="still pending"):
+        await callbacks.schedule(desk.store, "customer", body, defer_notice=True)
+    row = desk.store.resources[CALLBACKS, callbacks.fingerprint("customer/retry")[:32]]
+    assert row.get("calendarUrl") and not row["_effects"].get("mail-task-1")
+    with pytest.raises(HTTPException, match="still being verified"):
+        await callbacks.confirm_email(desk.store, row["id"], 1)
+    result = await callbacks.schedule(desk.store, "customer", body, defer_notice=True)
+    assert result["emailStatus"] == "pending" and attempted == {"mail":2, "ring":1} and providers == {"calendar":1}
+    await callbacks.confirm_email(desk.store, result["id"], 1)
+    assert providers == {"calendar":1, "invite":1}

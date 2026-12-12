@@ -132,12 +132,14 @@ async def test_direct_callback_executes_on_the_original_request_without_a_propos
     spoken = "My refrigerator stopped cooling. Please call me after two minutes."
     turn = bridge.next_turn()
     turn.text = spoken
-    hook = AsyncMock(side_effect=lambda *a: {"id":"callback-id", "slot":a[2], "calendarUrl":"https://calendar.google.com/example"})
-    monkeypatch.setattr(callbacks, "create_for_voice", hook)
+    await desk.store.resource("users", OWNER["uid"], lambda row: row.update(**OWNER, phone="+12025550101"))
+    hook = AsyncMock(side_effect=lambda store, customer, body, **kw:
+                     {"id":"callback-id", "slot":body.slot, "calendarUrl":"https://calendar.google.com/example", "emailSent":False})
+    monkeypatch.setattr(callbacks, "schedule", hook)
     result = await bridge.operation(turn, "schedule_callback", {}, "request-one")
     stored = await desk.store.get(sid)
     requested_at = datetime.fromisoformat(stored["transcript"][-1]["time"])
-    slot = datetime.fromisoformat(hook.await_args.args[2])
+    slot = datetime.fromisoformat(hook.await_args.args[2].slot)
     assert abs((slot - requested_at - timedelta(minutes=2)).total_seconds()) < 1.1
     assert result["externalId"] == "callback-id" and result["success"]
     assert not any(r["speaker"] == "agent" for r in stored["transcript"])

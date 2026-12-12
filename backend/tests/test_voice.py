@@ -291,3 +291,20 @@ def test_native_ticket_result_does_not_pass_staff_messages_to_the_voice():
     result = voice.Bridge.model_result({"records":[{"status":"open","latestUpdate":"private staff reply"}],
                                         "confirmation":"Latest update: private staff reply.", "externalId":"VD-123"})
     assert result == {"records":[{"status":"open"}], "externalId":"VD-123"}
+
+
+async def test_booking_function_accounts_for_late_caller_clock_suffix(monkeypatch, bridge):
+    from backend import callbacks
+    callback = AsyncMock(return_value={"success":True,"slot":"2026-12-13T23:52:00+05:30",
+            "localDate":"2026-12-13","localTime":"11:52 PM IST","localDay":"today"})
+    monkeypatch.setattr(callbacks,"execute_voice_callback", callback)
+    await heard(bridge, "Schedule my callback at 11", finished=False)
+    await bridge.handle(invoke("schedule_callback"))
+    await asyncio.sleep(.02)
+    callback.assert_not_awaited()
+    await bridge.handle(content(turn_complete=True))
+    await heard(bridge, ":52 PM tonight.", finished=True)
+    await settle(bridge)
+    callback.assert_awaited_once_with(bridge.service, "session", {}, "Schedule my callback at 11:52 PM tonight.", "voice-1", "en")
+    reply = bridge.live.send_tool_response.await_args.kwargs["function_responses"][0].response
+    assert reply["localDay"] == "today" and reply["localTime"] == "11:52 PM IST"

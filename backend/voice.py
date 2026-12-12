@@ -46,6 +46,8 @@ VOICE_POLICY = (
     "Ask only for a genuinely missing fact. Use the provided signed-in profile; never ask it all over again. "
     "Never claim success, a ticket, a transfer, mail delivery, or a scheduled time before a matching successful result. "
     "A scheduled callback rings the signed-in portal and sends email. Distinguish saved appointments, sent mail and pending updates. "
+    "When confirming an appointment, use only the verified localTime and localDate in India time, and localDay for today or tomorrow. "
+    "If the verified clock differs from the caller’s requested clock, describe the discrepancy instead of claiming it was booked as requested. "
     "For a callback give schedule_callback the original spoken time if relative; the server computes IST. "
     "A customer's direct visit request uses book_service_visit, not a second confirmation. Explicit consent is required for soft reset. "
     "Use safe external appliance checks only. Do not advise opening an appliance, internal electrical work, gas or refrigerant handling. "
@@ -190,6 +192,7 @@ class CallerTurn:
         self.fallback_sent = False
         self.closed = False
         self.asr_finished = False
+        self.asr_update = asyncio.Event()
         self.response_ended = False
 
 
@@ -328,6 +331,8 @@ class Bridge:
             else:
                 self.turn.text = (self.turn.text + fragment)[:2400]
             self.new_input.set()
+        if fragment or value.finished:
+            self.turn.asr_update.set()
         if value.finished:
             self.turn.asr_finished = True
             self.commit_input()
@@ -378,7 +383,7 @@ class Bridge:
         keys = ("success", "status", "state", "found", "operation", "sourceMode", "liveReadingAvailable",
                 "sensorReadings", "resetVerified", "answer", "delivery", "scheduledAt", "alertAccepted", "route",
                 "provider", "error", "reason", "externalId", "ticketId", "reference", "id", "slot", "calendarUrl",
-                "proofUrl", "emailSent", "emailStatus", "deliveryStatus", "bookingVerified", "zendeskTicketId",
+                "proofUrl", "localDate", "localTime", "localDay", "localWeekday", "emailSent", "emailStatus", "deliveryStatus", "bookingVerified", "zendeskTicketId",
                 "zendeskStatus", "appliance", "source", "pending", "nextQuestion")
         payload = {k: result[k] for k in keys if k in result}
         if isinstance(result.get("records"), list):
@@ -466,6 +471,17 @@ class Bridge:
                 with contextlib.suppress(TimeoutError):
                     await asyncio.wait_for(self.new_input.wait(), 2)
         turn = self.turn
+        if any(c.name in {"schedule_callback", "book_service_visit"} for c in calls) and turn.text and not turn.asr_finished:
+            # A native function request and the final ASR suffix can arrive as separate
+            # messages. Let a pending suffix settle before binding a clock to the journal.
+            # Only this tool coroutine waits; the bidirectional PCM relay stays live.
+            limit = time.monotonic() + .45
+            while self.turn is turn and not turn.asr_finished and time.monotonic() < limit:
+                turn.asr_update.clear()
+                try:
+                    await asyncio.wait_for(turn.asr_update.wait(), min(.18, limit - time.monotonic()))
+                except TimeoutError:
+                    break
         self.commit_input()
         for call in calls:
             if call.name:
@@ -540,7 +556,8 @@ class Bridge:
             if c.turn_complete:
                 if self.playing:
                     await self.channel.control("audio_end", source="gemini-native", voice=VOICE_NAME, turn=self.turn.number)
-                self.turn.response_ended = True
+                if self.playing or self.agent:
+                    self.turn.response_ended = True
                 self.commit_input()
                 self.flush_agent()
                 self.playing = False

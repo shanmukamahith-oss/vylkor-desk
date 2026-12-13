@@ -93,6 +93,7 @@ export function VoicePanel({
   onProfile: () => void;
 }) {
   const [access, setAccess] = useState<Access | null>(() => restore(uid));
+  const endedCall = useRef<string | null>(null);
   const credentials = useRef<Access | null>(access),
     current = useRef<Session | null>(null),
     creating = useRef<Promise<Access> | null>(null);
@@ -214,6 +215,8 @@ export function VoicePanel({
       !callbackId &&
       credentials.current &&
       current.current &&
+      current.current.id !== endedCall.current &&
+      !current.current.customerCallEnded &&
       !terminal(current.current.status)
     )
       return credentials.current;
@@ -360,6 +363,7 @@ export function VoicePanel({
     if (starting.current) pendingInput.current = input;
   }
   function stopCall() {
+    endedCall.current = credentials.current?.id ?? null;
     pendingInput.current = null;
     ++generation.current;
     mediaAbort.current?.abort();

@@ -89,6 +89,7 @@ export type ToolAction = Receipt & {
 };
 export type Session = {
   id: string;
+  customerCallEnded?: boolean;
   revision?: number;
   updatedAt: string;
   status: string;

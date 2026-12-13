@@ -170,6 +170,7 @@ class Desk:
         specialist = doc.get("_specialistCase")
         return {**{k: v for k, v in doc.items() if not k.startswith("_") and k != "forwarding"},
                 **({"specialistCase": specialist} if specialist else {}),
+                "customerCallEnded": bool(doc.get("_customerWorkflowEnded")),
                 "priorityContact": self.priority_receipt(doc), "revision": doc["_rev"], "metrics": await self.metrics(doc["mode"])}
 
     @staticmethod
@@ -441,7 +442,7 @@ class Desk:
         claim = transport or uid()
         def begin(doc: Doc) -> None:
             same_browser = bool(client_key and doc.get("_voiceClient") == client_key)
-            if doc["mode"] != "live" or (doc.get("_voiceClaim") and not same_browser
+            if doc.get("_customerWorkflowEnded") or doc["mode"] != "live" or (doc.get("_voiceClaim") and not same_browser
                     and doc.get("_voiceLeaseUntil", float("inf")) > time.time()):
                 return
             if token and not hmac.compare_digest(doc["_token"], hashlib.sha256(token.encode()).hexdigest()):

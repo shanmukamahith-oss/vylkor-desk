@@ -262,3 +262,15 @@ async def test_same_reference_announces_each_new_priority_route_once():
     assert bridge.send_context.await_count == 2
     assert "Technical Specialist Priority Desk" in bridge.send_context.await_args_list[0].args[0]
     assert "Frontline Escalation Supervisor" in bridge.send_context.await_args_list[1].args[0]
+
+
+async def test_ended_customer_leg_stays_closed_while_staff_case_is_open():
+    desk = Desk(MemoryStore())
+    created = await desk.create(customer_profile=OWNER)
+    sid = created["id"]
+    doc = await desk.store.update(sid, lambda current: current.update(
+        status="escalated", _customerWorkflowEnded=True,
+        escalation={"status":"waiting", "callerConnected":True, "reference":"ESC-OPEN"}))
+    state = await desk.snapshot(doc)
+    assert state["status"] == "escalated" and state["customerCallEnded"]
+    assert not await desk.start_voice(sid, created["accessToken"], transport="new-leg", client_key="same-browser")

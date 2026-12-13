@@ -118,8 +118,16 @@ async def reconcile(store: Store, sid: str) -> str:
             proof["rfcMessageIdSha256"] = digest
         async with httpx.AsyncClient(timeout=12, follow_redirects=False) as client:
             try:
-                outcome = await Zendesk(client).reconcile_first_contact(
+                provider = Zendesk(client)
+                outcome = await provider.reconcile_first_contact(
                     binding, doc["customerProfile"]["email"], case["reference"], proof)
+                if doc.get("sourceChannel") == "google-cx" and outcome.get("state") == "solved":
+                    # Email ingestion may reopen the ticket between the first GET and
+                    # the audit read. Only a post-audit observation can finish a phone job.
+                    ticket = await provider._ticket(str(binding["zendeskTicketId"]), case["reference"])
+                    await provider._verify_requester(ticket, doc["customerProfile"]["email"])
+                    if ticket.get("status") != "solved":
+                        outcome = {"state": "waiting_for_support_copy"}
             except ZendeskAccessUnavailable:
                 outcome = {"state": "firestore_native"}
         state = str(outcome["state"])

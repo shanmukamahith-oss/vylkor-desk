@@ -112,3 +112,21 @@ async def test_status_lookup_recovers_enqueue_after_outage(fixed, monkeypatch):
     assert resolved["found"] and resolved["records"][0]["status"] == "resolved"
     assert sender.await_args.args == (sid, "test-receipts")
     assert (await store.get(sid))["_fcrReceipt"]["state"] == "queued"
+
+
+async def test_phone_resolution_rechecks_provider_after_support_audit_before_marking_solved(fixed, monkeypatch):
+    store, sid = fixed
+    def phone_fixture(row):
+        row["sourceChannel"] = "google-cx"
+        next(item for item in row["_closingCase"]["dispatches"] if item["name"]=="zendesk")["data"]["zendeskTicketId"] = "42"
+    await store.update(sid, phone_fixture)
+    check = AsyncMock(return_value={"state":"solved"})
+    readback = AsyncMock(side_effect=[{"id":"42", "status":"open"}, {"id":"42", "status":"solved"}])
+    requester = AsyncMock()
+    adapter = type("TelephoneReceiptAdapter", (), {"reconcile_first_contact":check, "_ticket":readback, "_verify_requester":requester})()
+    monkeypatch.setattr(jobs,"Zendesk",lambda _:adapter)
+    assert await jobs.reconcile(store,sid) == "waiting_for_support_copy"
+    assert (await store.get(sid))["_fcrReceipt"]["state"] != "solved"
+    assert await jobs.reconcile(store,sid) == "solved"
+    assert await jobs.reconcile(store,sid) == "solved"
+    assert check.await_count == readback.await_count == requester.await_count == 2

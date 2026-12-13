@@ -279,3 +279,44 @@ async def test_afternoon_slots_filter_before_limiting_or_reserving_and_distingui
     none=await call.action("get_available_visit_slots", {"date":day.isoformat()})
     assert not none["slots"] and none["status"]=="no_slots" and none["requestedPeriod"]=="night"
     assert none["reasonCode"]=="no_slots_in_requested_period"
+
+
+@pytest.mark.parametrize(("operation","words"), [
+    ("diagnose","Please read the live sensor readings from my fan."),
+    ("soft_reset","Please soft reset my connected fan."),
+])
+async def test_followup_caller_can_authorize_their_device_without_changing_web_or_takeover_policy(monkeypatch, operation, words):
+    from backend.service import DeskError
+    monkeypatch.setenv("VYLKOR_CONNECTORS","live")
+    store=MemoryStore()
+    desk=PhoneDesk(store)
+    phone=PhoneCall(desk,"continuing-phone-device-"+operation,"","1")
+    await phone.start()
+    await store.update(phone.sid,lambda d:d.update(customerUid="owner",customerProfile={"uid":"owner","email":"owner@example.invalid"}))
+    await phone.caller_turn("5","")
+    phone.turn="2"
+    await phone.caller_turn(words,"")
+    state=await store.get(phone.sid)
+    request={"appliance":"air cooler and fans","operation":operation}
+    caller_id="cx-2-diagnose_or_reset_appliance"
+    shared=Desk(store)
+    with pytest.raises(DeskError,match="paused"):
+        shared._authorize_agent_tool(state,"diagnose_or_reset_appliance",request,caller_id)
+    for patch in ({"agent_state":"MUTING_FOR_HUMAN"},{"agent_state":"INACTIVE_HUMAN_CONFERENCE"},
+                  {"_phoneEnded":True},{"status":"supervisor"},{"risks":[{"kind":"safety"}]},
+                  {"escalation":{**state["escalation"],"reason":"HIGH_VALUE_REFUND"}},
+                  {"escalation":{**state["escalation"],"status":"accepted"}},
+                  {"escalation":{**state["escalation"],"callerConnected":False}},{"sourceChannel":"web"}):
+        with pytest.raises(DeskError):
+            desk._authorize_agent_tool({**state,**patch},"diagnose_or_reset_appliance",request,caller_id)
+    with pytest.raises(DeskError):
+        desk._authorize_agent_tool(state,"diagnose_or_reset_appliance",{**request,"appliance":"television"},caller_id)
+    with pytest.raises(DeskError):
+        desk._authorize_agent_tool(state,"diagnose_or_reset_appliance",request,"cx-1-diagnose_or_reset_appliance")
+    async def provider(_,sid,name,args,doc):
+        assert doc["sourceChannel"]=="google-cx" and doc["customerUid"]=="owner" and args==request
+        return {"name":name,"provider":"test telemetry","success":True,"status":"success","externalId":"ack",
+                "timestamp":doc["updatedAt"],"operation":operation,"resetVerified":operation=="soft_reset"}
+    monkeypatch.setattr(PhoneDesk, "_run_provider",provider)
+    response=await phone.action("diagnose_or_reset_appliance",request)
+    assert response["success"] and response["operation"]==operation

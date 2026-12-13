@@ -1352,6 +1352,9 @@ class Desk:
             result.update(success=False, status="partial", confirmation=f"I’ve recorded your complaint as {ticket['ticketId']}. Some confirmation details are still pending.")
         return result
 
+    def _authorize_agent_tool(self, doc: Doc, name: str, args: Doc, call_id: str | None) -> None:
+        allow_agent(doc, name)
+
     async def invoke(self, sid: str, name: str, args: Doc, call_id: str | None = None, *, _within_booking: bool = False, _policy: Doc | None = None,
                      _receipt_work: bool = False, _standalone_complaint: bool = False) -> Doc:
         if name not in TOOLS:
@@ -1398,7 +1401,7 @@ class Desk:
                 any(a["tool"] == "book_service_visit" and a["status"] == "Running" for a in current["actions"]))
         def authorize(current: Doc) -> None:
             if not _receipt_work:
-                allow_agent(current, "book_service_visit" if visit_workflow(current) else name)
+                self._authorize_agent_tool(current, "book_service_visit" if visit_workflow(current) else name, args, call_id)
                 return
             work = current.get("_visitWork") or {}
             if (not _within_booking or work.get("owner") != current.get("customerUid") or not verified_profile(current)

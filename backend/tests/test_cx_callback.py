@@ -136,13 +136,16 @@ def test_published_callback_records_before_execution_and_uses_model_for_receipts
     assert before(ctx, SimpleNamespace(config=None, contents=[])) is None
 
 
-def test_explicit_finished_caller_ends_native_session_without_synthetic_speech(monkeypatch):
+def test_finished_caller_hears_one_farewell_before_native_session_closes(monkeypatch):
     c = Context(Part(text="Thanks so much for your help. Goodbye."))
     run(monkeypatch, c)
     record = SimpleNamespace(name="record_call_turn", response={"queue": "Billing", "confirmation": "already filed",
                              "endRequested": True, "farewell": "Thank you for calling. Goodbye!"})
     assert run(monkeypatch, c, [Part(function_response=record)]) == [
-        ("end_phone_call", {}), ("end_session", {"reason": "Caller said goodbye"})]
+        ("text", "Thank you for calling Vylkor Desk. Goodbye!"), ("end_session", {"reason": "Caller said goodbye"})]
+    c.event_id = "disconnected"
+    c.part = Part(text="<event>sys.remote-call-disconnected</event>")
+    assert run(monkeypatch, c) == []
 
 
 def test_recorded_india_clock_reaches_the_model_on_a_real_user_turn(monkeypatch):
@@ -161,7 +164,8 @@ def test_recorded_india_clock_reaches_the_model_on_a_real_user_turn(monkeypatch)
 def test_native_telugu_turn_overrides_previous_english_lock(monkeypatch):
     ctx = Context(Part(text="రేపు అందుబాటులో ఉన్న సమయాలు చెప్పండి"))
     ctx.state["vylkor_voice_locale"] = "en"
-    assert run(monkeypatch, ctx)[0][0] == "record_call_turn"
+    ack, record = run(monkeypatch, ctx)
+    assert record[0] == "record_call_turn" and "పరిశీలిస్తాను" in ack[1]
     config = SimpleNamespace(system_instruction=SimpleNamespace(parts=[]), hide_tool=lambda _: None)
     response = {"verifiedAccount": True, "languageCode": "te", "status": "active"}
     part = Part(function_response=SimpleNamespace(name="record_call_turn", response=response))
@@ -170,7 +174,7 @@ def test_native_telugu_turn_overrides_previous_english_lock(monkeypatch):
     assert "(te)" in config.system_instruction.parts[0][1]
 
 
-def test_phone_release_updates_only_the_existing_number_bound_version(monkeypatch):
+def test_phone_release_guards_number_and_preserves_channel_controls(monkeypatch):
     from pathlib import Path
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "infra"))
     from cx_agent import phone_channel
@@ -201,12 +205,14 @@ def test_phone_release_updates_only_the_existing_number_bound_version(monkeypatc
     assert not patches
     for _ in range(2):
         assert phone_channel(ces, app, {"name": "new"}, "existing", "+12025550144")["appVersion"] == "new"
-    assert patches == [("app_version", {"appVersion": "new"})]
+    assert patches == [("app_version,channel_profile", {"appVersion": "new", "channelProfile": {
+        "channelType": "GOOGLE_TELEPHONY_PLATFORM", "disableDtmf": False, "noiseSuppressionLevel": "moderate"}})]
 
 
 def test_priority_selection_reports_service_facts_and_accepts_another_turn(monkeypatch):
     ctx = Context(Part(text="<context>user pressed 5 on keypad.</context>"))
-    assert run(monkeypatch, ctx)[0][0] == "record_call_turn"
+    ack, record = run(monkeypatch, ctx)
+    assert ack == ("text", "Let me check that for you.") and record[0] == "record_call_turn"
     receipt = Part(function_response=SimpleNamespace(name="record_call_turn", response={
         "verifiedAccount":True, "announcePriority":True, "queue":"Technical Specialist Priority Desk",
         "reference":"ESC-123456ABCDEF", "priority":"urgent", "routing":"verified",
@@ -221,3 +227,52 @@ def test_priority_selection_reports_service_facts_and_accepts_another_turn(monke
     ctx.event_id = "2"
     ctx.part = Part(text="What is my reference?")
     assert run(monkeypatch, ctx)[0][0] == "record_call_turn"
+
+
+def test_only_safe_social_turns_skip_remote_tools_after_admission(monkeypatch):
+    c = Context(Part(text="Hello!"))
+    assert run(monkeypatch, c)[0][0] == "record_call_turn"
+    receipt = Part(function_response=SimpleNamespace(name="record_call_turn", response={"status": "active", "verifiedAccount": False}))
+    assert run(monkeypatch, c, [receipt]) == [("text", "How can I help?")]
+    c.event_id = "2"
+    assert run(monkeypatch, c) == [("text", "How can I help?")]
+    for idx, words in enumerate(("hello, can you open my ticket?", "I need to book a visit", "refund of 7200 rupees"), 3):
+        c.event_id = str(idx)
+        c.part = Part(text=words)
+        assert run(monkeypatch, c)[-1][0] == "record_call_turn"
+    c.event_id = "6"
+    c.part = Part(text="Uh...")
+    assert run(monkeypatch, c) == []
+    c.event_id = "7"
+    c.part = Part(text="<context>user pressed 7 on keypad.</context>")
+    assert run(monkeypatch, c)[0][0] == "customize_response"
+
+
+def test_anonymous_and_verified_tracking_use_separate_action_paths(monkeypatch):
+    for verified in (False, True):
+        c = Context(Part(text="Option two"))
+        assert run(monkeypatch, c)[-1][0] == "record_call_turn"
+        receipt = Part(function_response=SimpleNamespace(name="record_call_turn", response={
+            "selectedOption": "2", "verifiedAccount": verified, "languageCode": "en"}))
+        reply = run(monkeypatch, c, [receipt])
+        assert reply == ([("get_ticket_status", {})] if verified else [
+            ("text", "For private service, may I send a code to your saved email, or would you like to give me an email address?")])
+
+
+def test_correct_foreign_script_without_reexecuting_a_confirmed_booking(monkeypatch):
+    import json
+    from infra import cx_after_model as guard, cx_after_tool as receipts
+
+    c = Context(Part(text="టెక్నీషియన్ ఎప్పుడు వస్తారు?"))
+    c.state["vylkor_voice_locale"] = "te"
+    receipts.after_tool_callback(SimpleNamespace(name="book_technician_visit"), {}, c, {
+        "content": [{"text": json.dumps({"bookingVerified": True, "slot": "2026-12-14T16:00:00+05:30"})}]})
+    monkeypatch.setattr(guard, "LlmResponse", SimpleNamespace(from_parts=lambda p: p), raising=False)
+    monkeypatch.setattr(guard, "Part", Part, raising=False)
+    response = lambda t: SimpleNamespace(content=SimpleNamespace(parts=[Part(t)]))
+    assert guard.after_model_callback(c, response("మీ సందర్శన ఖరారైంది.")) is None
+    out = guard.after_model_callback(c, response("మీ సందర్శన खरा confirmed."))
+    assert out == [("text", "మీ సందర్శన ఖరారైంది. 14/12/2026 16:00")]
+    tool_part = Part(function_response=SimpleNamespace(name="get_ticket_status", response={}))
+    r = SimpleNamespace(content=SimpleNamespace(parts=[tool_part]))
+    assert guard.after_model_callback(c, r) is None

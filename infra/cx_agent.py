@@ -14,12 +14,6 @@ import httpx
 
 from workspace_auth import Vault
 
-# This script also runs directly under infra/, outside the application package.
-import sys
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from backend.call_menu import SERVICE_PERSONA
-
-
 HOST = "https://ces.googleapis.com/v1/"
 SECRET = "vylkor-cx-mcp-token"
 TITLE = "Vylkor Desk Telephony Agent"
@@ -27,40 +21,50 @@ TOOLSET_TITLE = "Vylkor Desk tools"
 LANGUAGES = ["en-US", "en-IN", "hi-IN", "ta-IN", "te-IN", "mr-IN", "kn-IN", "ml-IN"]
 TOOL_NAMES = ("record_call_turn", "lookup_caller_profile", "create_ticket", "get_ticket_status", "book_technician_visit",
               "diagnose_or_reset_appliance", "escalate_to_supervisor", "get_phone_handoff", "end_phone_call",
-              "record_first_contact_fix", "schedule_callback", "get_available_visit_slots")
-INSTRUCTIONS = SERVICE_PERSONA + """
-On this telephone channel the platform records each completed caller turn and supplies current IST, menu and account
-state. Private account actions require the six-digit code from the caller's own signed-in Vylkor profile. Never speak
-that code. Paired profiles already provide the actual name and contacts. Help unpaired callers with general issues.
-For future callback requests invoke schedule_callback immediately with the requested time, issue and language.
-A symptom report starts a conversation. Ask what happens, then offer quick troubleshooting or a technician visit.
-Open a complaint only on a clear request or acceptance. When asked for times call get_available_visit_slots and
-read only the returned local times, respecting their hold expiry. Let the caller choose. A declined escalation
-leaves visit booking available. Frustration alone never requests a supervisor.
-For a requested field visit invoke book_technician_visit with confirm=true once the time and appliance are known.
-Look up complaints with get_ticket_status; use diagnose_or_reset_appliance for devices. Explicitly requested resets
-may execute; a request for diagnosis alone does not authorize a reset. Confirm a first-contact fix only when the
-caller confirms service was restored. Respect the verified refund and safety escalation policies.
-The platform records caller turns and ends a telephone session only on goodbye or actual disconnection.
-A final statement such as “I have no further questions. Goodbye.” closes through the platform. If the caller
-continues with a request in the same utterance, answer it and keep the call open.
-Option 5 requests urgent technical specialist contact. Option 6 requests urgent supervisor contact. Confirm
-the saved priority and service reference, offer direct follow-up by phone or email, and continue helping.
-Use only the recorded delivery results. For an unpaired caller, explain how to verify the portal profile when
-a customer email is needed. Never give a caller staff contact details or claim anyone has joined the line.
-Use your own words for dialogue, including partial failures. Avoid filler or repeating the menu after welcome.
-"""
+              "record_first_contact_fix", "schedule_callback", "get_available_visit_slots", "verify_phone_contact")
+INSTRUCTIONS = """You are Vylkor Desk’s telephone representative. Be warm, brief, and ask one question at a time.
+Use only the caller’s current language and its script. Say names clearly and group reference characters. Never read
+labels, tool output or codes aloud. Listen to follow-ups. Repeat the menu only on request. All service times use IST.
+For appliance issues, ask about the symptom and offer safe checks or a visit. Open a ticket only with consent.
+Tracking uses get_ticket_status. Diagnose a linked device before offering a reset; reset only on explicit request.
+For availability always use get_available_visit_slots. Offer only returned times. After the caller picks the time
+and appliance, book with book_technician_visit. A confirmed appointment stands if paperwork is pending.
+Use schedule_callback for a future portal ring with an email and join link. A phone-only guest must sign in, save
+the same number, and pair a portal code for callbacks. Confirm only verified bookings and email delivery.
+Private service requires identity proof. A recognized number alone proves nothing. Accept the portal code or
+verify_phone_contact. Ask a registered caller to authorize a code to their saved mailbox. For a guest collect their
+actual email and name, then verify the emailed code by keypad. Collect service address only for dispatch; ask for
+missing fields once. Never reveal another profile or repeat a code. General troubleshooting needs no identity.
+Five and six request urgent specialist or supervisor follow-up. State the saved reference once; keep helping.
+No blind transfer. Respect declined escalation except genuine danger or refunds over 5000 rupees.
+For a confirmed fix use record_first_contact_fix. The platform closes only on goodbye or disconnect."""
 AFTER = Path(__file__).with_name("cx_after_tool.py").read_text()
 BEFORE = Path(__file__).with_name("cx_before_model.py").read_text()
+SPEECH_GUARD = [{"pythonCode": Path(__file__).with_name("cx_after_model.py").read_text(),
+                 "description": "Prevent foreign-script and internal-status speech in the caller's chosen language."}]
+FALLBACK_MESSAGES = {
+    "en-US": "The line is busy for a moment. Please say that again.",
+    "en-IN": "The line is busy for a moment. Please say that again.",
+    "hi-IN": "अभी थोड़ी दिक्कत हुई है। कृपया फिर से कहें।",
+    "te-IN": "చిన్న అంతరాయం వచ్చింది. దయచేసి మళ్లీ చెప్పండి.",
+    "ta-IN": "சிறிய தடங்கல் ஏற்பட்டது. மீண்டும் சொல்ல முடியுமா?",
+    "mr-IN": "थोडा अडथळा आला. कृपया पुन्हा सांगाल का?",
+    "kn-IN": "ಸ್ವಲ್ಪ ಅಡಚಣೆಯಾಯಿತು. ದಯವಿಟ್ಟು ಮತ್ತೊಮ್ಮೆ ಹೇಳಿ.",
+    "ml-IN": "ചെറിയൊരു തടസ്സം ഉണ്ടായി. ദയവായി വീണ്ടും പറയാമോ?",
+}
+FALLBACK = {"errorHandlingStrategy": "FALLBACK_RESPONSE",
+            "fallbackResponseConfig": {"maxFallbackAttempts": 2, "customFallbackMessages": FALLBACK_MESSAGES}}
 LANGUAGE_CONFIG = {"defaultLanguageCode": LANGUAGES[0], "enableMultilingualSupport": True, "supportedLanguageCodes": LANGUAGES[1:]}
 AUDIO_CONFIG = {"bargeInConfig": {"bargeInAwareness": True, "disableBargeIn": False}, "inactivityTimeout": "20s",
                 "synthesizeSpeechConfigs": {lang: {"voice": lang + "-Chirp3-HD-Kore"} for lang in LANGUAGES}}
 VARIABLES = {"telephony-caller-id": "STRING", "vylkor_last_turn": "STRING", "vylkor_waiting": "BOOLEAN", "vylkor_last_handoff": "STRING", "vylkor_last_message": "STRING", "vylkor_tool_receipt": "STRING"}
-VARIABLES.update(vylkor_menu_announced="BOOLEAN", vylkor_voice_locale="STRING")
+VARIABLES.update(vylkor_menu_announced="BOOLEAN", vylkor_voice_locale="STRING", vylkor_admitted="BOOLEAN",
+                 vylkor_speech_hint="STRING", vylkor_closing="BOOLEAN")
 VARIABLE_CONFIG = [{"name": k, "schema": {"type": v}} for k, v in VARIABLES.items()]
 DEFAULTS = {"languageSettings": LANGUAGE_CONFIG, "audioProcessingConfig": AUDIO_CONFIG,
             "loggingSettings": {"conversationLoggingSettings": {"disableConversationLogging": True}},
-            "variableDeclarations": VARIABLE_CONFIG}
+            "variableDeclarations": VARIABLE_CONFIG, "timeZoneSettings": {"timeZone": "Asia/Kolkata"},
+            "errorHandlingSettings": FALLBACK}
 
 
 class Ces:
@@ -116,8 +120,15 @@ def app_resources(ces: Ces, project: str, phase: str) -> tuple[dict, dict]:
         audio = {**app.get("audioProcessingConfig", {}), **AUDIO_CONFIG}
         updates = {"languageSettings": LANGUAGE_CONFIG, "audioProcessingConfig": audio,
                    "variableDeclarations": list(merged_variables.values())}
-        if any(app.get(key) != val for key, val in updates.items()):
-            app = ces.patch(app, updates, "language_settings,audio_processing_config,variable_declarations")
+        updates.update(timeZoneSettings=DEFAULTS["timeZoneSettings"], errorHandlingSettings=FALLBACK)
+        if app.get("modelSettings", {}).get("model") == "gemini-3.8-flash":
+            updates["modelSettings"] = {**app["modelSettings"], "thinkingLevel": "LOW"}
+        mask = {"languageSettings": "language_settings", "audioProcessingConfig": "audio_processing_config",
+                "variableDeclarations": "variable_declarations", "timeZoneSettings": "time_zone_settings",
+                "errorHandlingSettings": "error_handling_settings", "modelSettings": "model_settings"}
+        changed = {k: value for k, value in updates.items() if app.get(k) != value}
+        if changed:
+            app = ces.patch(app, changed, ",".join(mask[k] for k in changed))
         if not app.get("loggingSettings", {}).get("conversationLoggingSettings", {}).get("disableConversationLogging"):
             app = ces.patch(app, {"loggingSettings": DEFAULTS["loggingSettings"]},
                             "logging_settings.conversation_logging_settings.disable_conversation_logging")
@@ -187,11 +198,12 @@ def attach_tools(ces: Ces, app: dict, root: dict, number: str, secret_version: s
     # Bind the named toolset only after Google itself has discovered every required schema.
     binding = [{"toolset": toolset["name"], "toolIds": list(TOOL_NAMES)}]
     instruction, callbacks, after_callbacks = runtime_behavior(catalog)
-    updates = {"instruction": instruction, "beforeModelCallbacks": callbacks, "afterToolCallbacks": after_callbacks, "toolsets": binding}
+    updates = {"instruction": instruction, "beforeModelCallbacks": callbacks, "afterToolCallbacks": after_callbacks, "afterModelCallbacks": SPEECH_GUARD, "toolsets": binding}
     if any(root.get(k) != v for k, v in updates.items()):
-        ces.patch(root, updates, "instruction,before_model_callbacks,after_tool_callbacks,toolsets")
+        ces.patch(root, updates, "instruction,before_model_callbacks,after_tool_callbacks,after_model_callbacks,toolsets")
     actual = ces.get(root["name"])
     if (actual.get("beforeModelCallbacks") != callbacks or actual.get("afterToolCallbacks") != after_callbacks
+            or actual.get("afterModelCallbacks") != SPEECH_GUARD
             or set(actual["toolsets"][0].get("toolIds", [])) != set(TOOL_NAMES)):
         raise RuntimeError("Google's root agent readback did not match the configured callback and tools.")
     return toolset, catalog
@@ -200,7 +212,7 @@ def attach_tools(ces: Ces, app: dict, root: dict, number: str, secret_version: s
 def publish_version(ces: Ces, app: dict, toolset: dict, catalog: list) -> dict:
     contract = [(tool["mcpTool"]["name"], tool["mcpTool"].get("inputSchema", {})) for tool in catalog]
     instruction, callbacks, after_callbacks = runtime_behavior(catalog)
-    payload = [instruction, callbacks, after_callbacks, DEFAULTS, toolset["mcpToolset"], sorted(contract, key=lambda x: x[0])]
+    payload = [instruction, callbacks, after_callbacks, SPEECH_GUARD, DEFAULTS, app.get("modelSettings"), toolset["mcpToolset"], sorted(contract, key=lambda x: x[0])]
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()[:10]
     label = "Vylkor telephone service " + digest
     coll = app["name"] + "/versions"
@@ -212,7 +224,8 @@ def publish_version(ces: Ces, app: dict, toolset: dict, catalog: list) -> dict:
     result = ces.get(version["name"])
     snapshot = result.get("snapshot", {})
     agents = snapshot.get("agents", [])
-    if not any(agent.get("beforeModelCallbacks") == callbacks and agent.get("afterToolCallbacks") == after_callbacks for agent in agents):
+    if not any(agent.get("beforeModelCallbacks") == callbacks and agent.get("afterToolCallbacks") == after_callbacks
+               and agent.get("afterModelCallbacks") == SPEECH_GUARD for agent in agents):
         raise RuntimeError("Version readback did not contain the Vylkor caller guard.")
     return result
 
@@ -257,10 +270,17 @@ def phone_channel(ces: Ces, app: dict, version: dict, deployment_id: str, expect
             or channel.get("disableDtmf") or channel.get("disableBargeInControl")):
         raise RuntimeError("The existing Vylkor telephone channel or its controls did not match.")
     profile = bound_profile()
+    adjusted = {**channel, "noiseSuppressionLevel": channel.get("noiseSuppressionLevel") or "moderate"}
+    changes = {}
     if original.get("appVersion") != version["name"]:
-        ces.patch(original, {"appVersion": version["name"]}, "app_version")
+        changes["appVersion"] = version["name"]
+    if adjusted != channel:
+        changes["channelProfile"] = adjusted
+    if changes:
+        mask = ",".join("app_version" if key == "appVersion" else "channel_profile" for key in changes)
+        ces.patch(original, changes, mask)
     actual = ces.get(name)
-    if actual.get("appVersion") != version["name"] or actual.get("channelProfile") != channel or bound_profile() != profile:
+    if actual.get("appVersion") != version["name"] or actual.get("channelProfile") != adjusted or bound_profile() != profile:
         raise RuntimeError("The phone deployment, controls or number association failed readback.")
     return actual
 

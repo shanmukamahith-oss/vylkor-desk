@@ -69,6 +69,7 @@ class CutoffMeter extends AudioWorkletProcessor {
     this.probe = null
     this.renderReady = false
     this.port.onmessage = ({data}) => {
+      if (data?.nextGeneration) this.measureOnset = true
       if (Number.isFinite(data?.onset) && Number.isFinite(data?.cut)) {
         this.probe = {...data, recent: this.lastAudible >= data.onset - .12}
       }
@@ -86,6 +87,10 @@ class CutoffMeter extends AudioWorkletProcessor {
       const amplitude = Math.abs(output[i])
       if (amplitude > .0005) {
         this.lastAudible = (currentFrame + i) / sampleRate
+        if (this.measureOnset && amplitude > .003) {
+          this.measureOnset = false
+          this.port.postMessage({firstRenderedAt: this.lastAudible})
+        }
         if (this.probe) this.probe.recent = true
       }
     }
@@ -111,11 +116,25 @@ class PcmPlayback extends AudioWorkletProcessor {
     super()
     this.ring = new Int16Array(24000 * 32)
     this.rate = 24000
+    this.targetMs = 70
+    this.generation = 0
     this.reset()
     this.port.onmessage = ({data}) => {
       if (data.flush) {
         this.reset()
         this.flushed = data.flush
+        return
+      }
+      if (data.start) {
+        this.generation++
+        this.starvedAt = -1
+        this.ended = false
+        return
+      }
+      if (data.end) {
+        this.ended = true
+        this.starvedAt = -1
+        if (!this.available && !this.playing) this.port.postMessage({idle: true})
         return
       }
       if (!(data.pcm instanceof ArrayBuffer)) return
@@ -124,7 +143,26 @@ class PcmPlayback extends AudioWorkletProcessor {
       if (rate !== this.rate) this.reset()
       this.rate = rate
       if (!incoming.length) return
-      if (this.available + incoming.length > this.ring.length) this.reset()
+      if (this.available + incoming.length > this.ring.length) {
+        this.port.postMessage({overflow: true})
+        return
+      }
+      if (this.starvedAt >= 0) {
+        const gapMs = Math.max(0, Math.round((currentFrame - this.starvedAt) * 1000 / sampleRate))
+        if (gapMs > 0) {
+          this.targetMs = Math.min(100, Math.max(this.targetMs + 5, 70 + gapMs))
+          this.port.postMessage({underrunMs: gapMs, targetMs: this.targetMs})
+        }
+        this.starvedAt = -1
+      }
+      // Adapt to variation between packet delivery and its encoded sample duration.
+      if (this.available && this.lastArrival !== null && this.lastGeneration === this.generation) {
+        const jitter = Math.max(0, (currentFrame - this.lastArrival) * 1000 / sampleRate - this.lastDurationMs)
+        this.targetMs = Math.min(100, Math.max(70, this.targetMs * .95 + (70 + jitter) * .05))
+      }
+      this.lastArrival = currentFrame
+      this.lastDurationMs = incoming.length * 1000 / rate
+      this.lastGeneration = this.generation
       const packet = incoming.subarray(Math.max(0, incoming.length - this.ring.length))
       const tail = (this.head + this.available) % this.ring.length
       const first = Math.min(packet.length, this.ring.length - tail)
@@ -140,6 +178,9 @@ class PcmPlayback extends AudioWorkletProcessor {
     this.fraction = 0
     this.playing = false
     this.firstFrame = 0
+    this.lastArrival = null
+    this.starvedAt = -1
+    this.ended = false
   }
   process(_inputs, outputs) {
     const out = outputs[0][0]
@@ -150,14 +191,15 @@ class PcmPlayback extends AudioWorkletProcessor {
       return true
     }
     if (!this.playing && this.available &&
-        (this.available >= this.rate * .070 || currentFrame - this.firstFrame >= sampleRate * .080)) {
+        (this.ended || this.available >= this.rate * this.targetMs / 1000 || currentFrame - this.firstFrame >= sampleRate * (this.targetMs + 10) / 1000)) {
       this.playing = true
     }
     if (!this.playing) return true
     for (let i = 0; i < out.length; i++) {
       if (!this.available) {
         this.playing = false
-        this.port.postMessage({idle: true})
+        if (this.ended) this.port.postMessage({idle: true})
+        else this.starvedAt = currentFrame + i
         break
       }
       const a = this.ring[this.head]

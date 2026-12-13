@@ -28,9 +28,9 @@ from vylkor_mcp.search import booking_policy
 from vylkor_mcp.routing import dispatch
 from vylkor_mcp.zendesk import Zendesk, ZendeskAccessUnavailable, firestore_ticket, enabled as zendesk_enabled
 
-from .operations import CHANNELS, ROUTES, attach_escalation, durable_resource, handoff_phrase, is_connected, normalized, safe_failure
+from .operations import CHANNELS, ROUTES, active_priority_followup, attach_escalation, durable_resource, handoff_phrase, is_connected, normalized, safe_failure
 
-from .call_menu import OFFER, OPTIONS, TARGETS, forwarding_phone, selected_option
+from .call_menu import OFFER, OPTIONS, TARGETS, selected_option
 from .call_outcomes import final_case, final_email_due, public_outcome, upsert_service_ticket, verified_profile
 from .customer_auth import read as read_user_resource
 from .devices import diagnose_or_reset
@@ -78,7 +78,7 @@ def caller_input(doc: Doc, text: str, turn_id: str | None = None, *, final: bool
             continue
         if all(r["kind"] != kind for r in doc["risks"]):
             doc["risks"].append(dict(kind=kind, detail=detail, time=now()))
-    if doc["risks"] and doc["status"] != "supervisor":
+    if doc["risks"] and (doc["status"] != "supervisor" or active_priority_followup(doc)):
         callback = bool(re.search(r"call me back|call back|callback|ring me back", text, re.I))
         attach_escalation(doc, callback=callback)
         doc["summary"] = "Supervisor review requested. " + " ".join(r["detail"] for r in doc["risks"])
@@ -87,6 +87,8 @@ def caller_input(doc: Doc, text: str, turn_id: str | None = None, *, final: bool
 def allow_agent(doc: Doc, tool: str = "") -> None:
     if doc.get("agent_state") in {"MUTING_FOR_HUMAN", "INACTIVE_HUMAN_CONFERENCE"}:
         raise DeskError("A human operator has control of this call.")
+    if (active_priority_followup(doc) and tool in {"", "get_ticket_status", "search_knowledge", "get_warranty", "get_known_issues"}):
+        return
     if (tool == "get_ticket_status" and doc["status"] == "escalated"
             and (doc.get("escalation") or {}).get("status") == "waiting" and not doc.get("_phoneEnded")):
         return
@@ -165,11 +167,27 @@ class Desk:
         return metrics
 
     async def snapshot(self, doc: Doc) -> Doc:
-        forward = doc.get("forwarding") or {}
-        number = forwarding_phone(forward["target"]) if forward else ""
-        card = {"forwarding": {**forward, "phone": number, "telUrl": "tel:" + number if number else ""}} if forward else {}
-        return {**{k: v for k, v in doc.items() if not k.startswith("_")},
-                **card, "revision": doc["_rev"], "metrics": await self.metrics(doc["mode"])}
+        specialist = doc.get("_specialistCase")
+        return {**{k: v for k, v in doc.items() if not k.startswith("_") and k != "forwarding"},
+                **({"specialistCase": specialist} if specialist else {}),
+                "priorityContact": self.priority_receipt(doc), "revision": doc["_rev"], "metrics": await self.metrics(doc["mode"])}
+
+    @staticmethod
+    def priority_receipt(doc: Doc, target: str = "") -> Doc:
+        case = doc.get("escalation") or {}
+        selected = target or (doc.get("_priorityTarget") or (doc.get("priorityContact") or {}).get("target", ""))
+        if selected == "specialist":
+            case = doc.get("_specialistCase") or doc.get("specialistCase") or case
+        if case.get("contactMode") != "priority_follow_up":
+            return {}
+        reason = case["reason"]
+        return {"reference":case["reference"], "route":case["route"], "queue":case["route"],
+                "target":"specialist" if reason == "TECHNICAL_SPECIALIST" else "supervisor",
+                "priority":"urgent", "contactMode":"priority_follow_up",
+                "routingStatus":case.get("routingStatus","pending"),
+                "alertAccepted":bool(case.get("alertAccepted")), "customerAlertAccepted":bool(case.get("customerAlertAccepted")),
+                "zendeskTicketId":case.get("zendeskTicketId"), "reason":reason}
+
 
     async def get(self, sid: str) -> Doc:
         doc = await self.store.get(sid)
@@ -208,12 +226,9 @@ class Desk:
             case["severity"] = "high"
         if not verified_profile(doc) and doc.get("sourceChannel") == "google-cx" and re.fullmatch(r"\+[1-9]\d{7,14}", str(doc.get("_phoneCallback", ""))):
             case["callbackPhone"] = doc["_phoneCallback"]
-        if ((doc.get("forwarding") or {}).get("target") != target
-                or (doc.get("forwarding") or {}).get("queue") != case["route"]):
-            doc["forwarding"] = {"target": target, "status": "requested" if doc.get("sourceChannel") == "google-cx" else
-                                 ("direct_dial" if forwarding_phone(target) else "requested"),
-                                 "ticketId": case["reference"], "queue": case["route"], "zendeskTicketId": case.get("zendeskTicketId")}
-        if not any(r["name"] == "customer_email" and r["reason"] == case["reason"] for r in case["dispatches"]):
+        doc["_priorityTarget"] = target
+        doc.pop("forwarding", None)
+        if verified_profile(doc) and not any(r["name"] == "customer_email" and r["reason"] == case["reason"] for r in case["dispatches"]):
             case["routingStatus"] = "pending"
         doc["handoffOffer"] = {"active": False, "reason": ""}
 
@@ -224,7 +239,7 @@ class Desk:
             raise DeskError("Choose an available service menu option and appliance.", 422)
         appliance = APPLIANCES[appliance.casefold()] if appliance else ""
         def choose(doc: Doc) -> None:
-            if doc["status"] in {"completed", "resolved", "supervisor"}:
+            if doc["status"] in STOPPED and not active_priority_followup(doc):
                 raise DeskError("This call is no longer accepting menu selections.")
             description = OPTIONS[number] + (" · " + appliance if appliance else "")
             if turn_id and any(t["id"] == turn_id and t["speaker"] == "caller" for t in doc["transcript"]):
@@ -297,12 +312,13 @@ class Desk:
             choice = selected_option(text, offered=offered) if final else ""
             prior_risks = {r["kind"] for r in doc["risks"]}
             caller_input(doc, text[:2400], turn_id, final=final)
-            if doc["status"] == "supervisor":
+            if doc["status"] == "supervisor" and not active_priority_followup(doc):
                 return
             if choice:
                 self._select(doc, choice)
             elif new_risk := next((r["kind"] for r in doc["risks"] if r["kind"] not in prior_risks), ""):
-                doc["handoffOffer"] = {"active": True, "reason": new_risk}
+                doc["_priorityTarget"] = "supervisor"
+                doc["handoffOffer"] = {"active": False, "reason": new_risk}
             elif final and OFFER.search(text):
                 doc["handoffOffer"] = {"active": True, "reason": "unresolved"}
         doc = await self.store.update(sid, record)
@@ -316,8 +332,8 @@ class Desk:
             return await self.get(doc["id"])
         return await self.snapshot(doc)
 
-    async def inbox(self, limit: int = 50) -> list[Doc]:
-        return await self.store.inbox(max(1, min(100, limit)))
+    async def inbox(self, limit: int = 50, *, technical: bool = False) -> list[Doc]:
+        return await self.store.inbox(max(1, min(100, limit)), technical=technical)
 
     async def escalation_by_reference(self, ref: str) -> Doc:
         if not re.fullmatch(r"ESC-[0-9A-F]{12}", ref):
@@ -329,28 +345,44 @@ class Desk:
             async for doc in stream:
                 yield await self.snapshot(doc)
 
-    async def watch_inbox(self, limit: int = 50) -> AsyncGenerator[list[Doc], None]:
-        async with aclosing(self.store.watch_inbox(max(1, min(100, limit)))) as stream:
+    async def watch_inbox(self, limit: int = 50, *, technical: bool = False) -> AsyncGenerator[list[Doc], None]:
+        async with aclosing(self.store.watch_inbox(max(1, min(100, limit)), technical=technical)) as stream:
             async for rows in stream:
                 yield rows
 
+    @staticmethod
+    def case_context(doc: Doc, *, reason: str = "", ref: str = "") -> Doc:
+        """Project one authorized case for a staff operation or a detail stream."""
+        for name in ("escalation", "_specialistCase", "specialistCase"):
+            case = doc.get(name) or {}
+            if not case or (reason and case["reason"] != reason) or (ref and case["reference"] != ref):
+                continue
+            result = {k:v for k,v in doc.items() if k not in {"specialistCase", "_specialistCase", "priorityContact"}}
+            result["escalation"] = case
+            if name != "escalation" or case.get("independent"):
+                result["status"] = {"accepted": "supervisor", "resolved": "resolved"}.get(case["status"], "escalated")
+            return result
+        raise DeskError("This case was rerouted. Refresh the inbox.", 409)
+
     async def supervisor_text(self, sid: str, text: str, *, case_reason: str = "", request_id: str | None = None) -> Doc:
         from .staff_updates import case_update
-        doc = await self.store.get(sid)
-        if case_reason and (doc.get("escalation") or {}).get("reason") != case_reason:
-            raise DeskError("This case was rerouted. Refresh the inbox.", 409)
-        if doc["status"] != "supervisor":
+        doc = self.case_context(await self.store.get(sid), reason=case_reason)
+        if doc["escalation"]["status"] != "accepted":
             raise DeskError("Accept this case before sending a reply.")
         if not text.strip():
             raise DeskError("Enter a customer message.", 422)
         event = request_id or hashlib.sha256(text.encode()).hexdigest()
         await case_update(self.store, doc, "In review", text, "reply-" + event)
-        return await self.get(sid)
+        return self.case_context(await self.get(sid), reason=case_reason)
 
     async def resolve(self, sid: str, *, case_reason: str = "") -> Doc:
         def close(doc: Doc) -> None:
-            if case_reason and (doc.get("escalation") or {}).get("reason") != case_reason:
-                raise DeskError("This case was rerouted. Refresh the inbox.",409)
+            selected = self.case_context(doc, reason=case_reason)["escalation"]
+            if selected.get("independent"):
+                if selected["status"] not in {"accepted", "resolved"}:
+                    raise DeskError("Accept this case before resolving it.")
+                selected.update(status="resolved", updatedAt=now())
+                return
             if doc["status"] == "resolved":
                 return
             if doc["status"] != "supervisor":
@@ -363,7 +395,11 @@ class Desk:
         await self.change(sid, close, recount=True)
         from .callbacks import complete_for_session
         from .field_jobs import handoff_confirmation
-        doc = await self.store.get(sid)
+        doc = self.case_context(await self.store.get(sid), reason=case_reason)
+        if doc["escalation"].get("independent"):
+            from .staff_updates import case_update
+            await case_update(self.store, doc, "Resolved", "Your technical specialist resolved this case.", "resolved")
+            return self.case_context(await self.get(sid), reason=case_reason)
         await complete_for_session(self.store, doc)
         if verified_profile(doc):
             await handoff_confirmation(self, doc)
@@ -395,6 +431,10 @@ class Desk:
         return await self.change(sid, record, recount=True)
 
     async def start_voice(self, sid: str, token: str = "", *, transport: str = "", client_key: str = "") -> bool:
+        return await self.claim_voice(sid, token, transport=transport, client_key=client_key) is not None
+
+    async def claim_voice(self, sid: str, token: str = "", *, transport: str = "", client_key: str = "") -> Doc | None:
+        """Return the current admission, provider context and deadline under the winning lease."""
         claim = transport or uid()
         def begin(doc: Doc) -> None:
             same_browser = bool(client_key and doc.get("_voiceClient") == client_key)
@@ -403,20 +443,21 @@ class Desk:
                 return
             if token and not hmac.compare_digest(doc["_token"], hashlib.sha256(token.encode()).hexdigest()):
                 return
-            if transport:
-                doc.update(_voiceLeaseUntil=time.time() + 35, _voiceClient=client_key)
-            if doc["status"] in {"ready", "active"}:
+            if token and active_priority_followup(doc):
+                doc.update(_voiceClaim=claim)
+                doc["escalation"].update(callerConnected=True, updatedAt=now())
+            elif doc["status"] in {"ready", "active"}:
                 doc.update(status="active", _voiceClaim=claim)
-                return
-            case = doc.get("escalation") or {}
-            if (token and doc["status"] == "escalated" and case.get("status") == "waiting"
+            elif (token and doc["status"] == "escalated" and (case := doc.get("escalation") or {}).get("status") == "waiting"
                     and (case.get("callerConnected") or doc.get("_rejoinUntil", 0) >= time.time())):
                 doc.pop("_rejoinUntil", None)
                 doc["_voiceClaim"] = claim
                 case.update(callerConnected=True, updatedAt=now())
+            if transport and doc.get("_voiceClaim") == claim:
+                doc.update(_voiceLeaseUntil=time.time() + 60, _voiceClient=client_key)
         result = await self.store.update(sid, begin)
         self._metric_cache.pop("live", None)
-        return bool(result.get("_voiceClaim") == claim)
+        return result if result.get("_voiceClaim") == claim else None
 
     async def release_voice_transport(self, sid: str, transport: str, admitted: bool) -> None:
         def release(doc: Doc) -> None:
@@ -544,8 +585,13 @@ class Desk:
 
     async def takeover(self, sid: str, *, case_reason: str = "") -> Doc:
         def take(doc: Doc) -> None:
-            if case_reason and (doc.get("escalation") or {}).get("reason") != case_reason:
-                raise DeskError("This case was rerouted. Refresh the inbox.",409)
+            if case_reason:
+                case = self.case_context(doc, reason=case_reason)["escalation"]
+                if case.get("independent"):
+                    if case["status"] == "resolved":
+                        raise DeskError("This case was already resolved.")
+                    case.update(status="accepted", updatedAt=now())
+                    return
             if doc["status"] == "supervisor":
                 return
             if doc["status"] not in {"escalated", "active"}:
@@ -556,7 +602,8 @@ class Desk:
             latest = next((t["text"] for t in reversed(doc["transcript"]) if t["speaker"] == "caller"), "")
             risks = " ".join(r["detail"] for r in doc["risks"])
             doc["summary"] = f"Staff accepted the case for email follow-up. Last caller request: {latest} {risks}".strip()
-        return await self.change(sid, take)
+        result = await self.change(sid, take)
+        return self.case_context(result, reason=case_reason) if case_reason else result
 
     def _schedule_dispatch(self, sid: str, case_key: str = "escalation") -> asyncio.Task[Doc]:
         key = sid + "/" + case_key
@@ -610,10 +657,11 @@ class Desk:
                     return firestore_ticket((await upsert_service_ticket(self.store, doc, case))["ticketId"])
             if channel == "document":
                 return await live.create_service_document({}, service_outcome=public_outcome(case))
-            details = {**doc, "_forwardPhone": forwarding_phone((doc.get("forwarding") or {}).get("target", "")),
-                       "_routePhone": forwarding_phone("specialist" if case["reason"] == "TECHNICAL_SPECIALIST" else "supervisor")}
+            if channel == "zendesk" and not zendesk_enabled():
+                ticket = await upsert_service_ticket(self.store, doc, case)
+                return firestore_ticket(ticket["ticketId"])
             try:
-                return await dispatch(live, channel, case, details)
+                return await dispatch(live, channel, case, doc)
             except ZendeskAccessUnavailable:
                 if channel != "zendesk":
                     raise
@@ -625,15 +673,11 @@ class Desk:
         case = doc[case_key]
         route_reason = case["reason"]
         closing = route_reason == "SERVICE_COMPLETE"
-        specialist = route_reason == "TECHNICAL_SPECIALIST"
-        channels = ["ledger"]
-        if not closing and not specialist:
-            channels.append("gmail")
-        if zendesk_enabled() or specialist or closing:
-            channels.extend(("ticket", "document"))
+        urgent = case.get("contactMode") == "priority_follow_up"
+        channels = ["ledger", "ticket", "document"]
         if case.get("callbackRequested"):
             channels.append("calendar")
-        identified = zendesk_enabled() and verified_profile(doc)
+        identified = verified_profile(doc) and (urgent or zendesk_enabled())
         confirm_customer = identified and final_email_due(doc, case)
         async def send(channel: str) -> None:
             attempt = uid()
@@ -654,7 +698,7 @@ class Desk:
                 required = {"document", "ticket", "ledger"} if channel in {"zendesk", "customer_email"} else set()
                 if channel == "customer_email" and record.get("pairedAfterCreation"):
                     required.add("pairing")
-                if channel == "pairing" or channel == "customer_email" or specialist and channel == "gmail" and zendesk_enabled():
+                if channel in {"pairing", "customer_email"} or urgent and channel == "gmail":
                     required.add("zendesk")
                 for dependency in required:
                     receipt: Doc = next((r for r in record["dispatches"] if r["name"] == dependency and r.get("reason") == route_reason), {})
@@ -663,7 +707,8 @@ class Desk:
                 if channel == "customer_email":
                     if not final_email_due(current, record):
                         return
-                    current["_finalMailClaim"] = record["reference"] + "/" + route_reason
+                    if not urgent:
+                        current["_finalMailClaim"] = record["reference"] + "/" + route_reason
                 stamp = now()
                 record["dispatches"].append({"id": attempt, "name": channel, "reason": route_reason,
                     "provider": CHANNELS[channel], "status": "running", "success": False,
@@ -697,36 +742,28 @@ class Desk:
                 if channel == "zendesk" and result.get("zendeskTicketId"):
                     for field in ("zendeskTicketId", "zendeskTenant", "zendeskExternalId"):
                         record[field] = result[field]
-                forward = current.get("forwarding") or {}
-                if forward.get("queue") == record["route"]:
-                    if result.get("zendeskTicketId"):
-                        forward["zendeskTicketId"] = result["zendeskTicketId"]
-                    if channel == "ticket" and result.get("ticketId") and specialist:
-                        forward["ticketId"] = result["ticketId"]
-                if channel == "customer_email":
+                if channel == "customer_email" and record["reason"] == route_reason:
+                    record["customerAlertAccepted"] = bool(result.get("messageId") and result.get("success"))
                     current["finalConfirmation"] = {"status": "accepted" if result.get("success") else "review_needed",
                         "messageId": result.get("messageId"), "reference": record["reference"], "workflow": route_reason}
                 record["updatedAt"] = now()
             await self.store.update(sid, finish)
         await asyncio.gather(*(send(channel) for channel in channels))
-        if zendesk_enabled():
+        if zendesk_enabled() or urgent:
             channels.append("zendesk")
             await send("zendesk")
         if identified and case.get("pairedAfterCreation"):
             channels.append("pairing")
             await send("pairing")
-        if specialist:
-            channels.append("gmail")
-            await send("gmail")
-        if confirm_customer:
-            channels.append("customer_email")
-            await send("customer_email")
+        emails = (["gmail"] if not closing else []) + (["customer_email"] if confirm_customer else [])
+        channels.extend(emails)
+        await asyncio.gather(*(send(name) for name in emails))
         def settle(current: Doc) -> None:
             record = current[case_key]
             if record["reason"] != route_reason:
                 return
             expected = set(channels)
-            if not final_email_due(current, record):
+            if not urgent and not final_email_due(current, record):
                 expected.discard("customer_email")
             current_routes = [r for r in record["dispatches"] if r["reason"] == route_reason and r["name"] in expected]
             if any(r["status"] == "running" for r in current_routes) or {r["name"] for r in current_routes} != expected:
@@ -761,6 +798,8 @@ class Desk:
         case = doc["escalation"]
         proof = next((r.get("proofUrl") for r in case["dispatches"] if r["name"] == "ledger" and r["success"]), None)
         raw = {"externalId": case["reference"], "reference": case["reference"], "route": case["route"], "reason": case["reason"],
+               "customerAlertAccepted":bool(case.get("customerAlertAccepted")), "priority":case.get("priority"),
+               "contactMode":case.get("contactMode"), "zendeskTicketId":case.get("zendeskTicketId"),
                "alertAccepted": case.get("alertAccepted", False), "confirmation": case["confirmation"], "url": proof,
                "proofAccess": "public" if proof else "none", "dispatches": [self._short(r) for r in case["dispatches"]]}
         result = normalized("escalate_to_supervisor", raw, doc["mode"], "Firestore supervisor routing")
@@ -992,17 +1031,28 @@ class Desk:
                     work = {"state":"enqueue_pending", "arguments":args, "ticketId":tid,
                             "eventId":booking["eventId"], "owner":owner, "createdAt":now()}
                     doc = await self.store.update(sid, lambda record: record.setdefault("_visitWork", work))
-                    await self._queue_visit_paperwork(doc)
-                    elapsed = round((time.monotonic()-started)*1000)
-                    return normalized("book_service_visit", {"eventId":booking["eventId"], "ticketId":tid,
-                        "slot":booking["slot"], "bookingVerified":True, "workspaceStatus":"pending",
-                        "url":booking.get("proofUrl"), "reference":ref, "workspaceToolMs":elapsed,
-                        "confirmation":"Calendar confirmed the visit. The dispatch and email receipts are pending."},
-                        mode, "Google Calendar")
-                parts.extend(await self._visit_companions(sid, args, tid, queued=False))
+                    _, companions = await asyncio.gather(self._queue_visit_paperwork(doc),
+                                                         self._visit_companions(sid, args, tid, queued=False))
+                    parts.extend(companions)
+                else:
+                    parts.extend(await self._visit_companions(sid, args, tid, queued=False))
         elapsed = round((time.monotonic()-started)*1000)
         await self.store.update(sid, lambda current: current.update(workspaceToolMs=elapsed))
-        return self._visit_result(sid, args, mode, ticket, booking, parts, elapsed)
+        receipt = self._visit_result(sid, args, mode, ticket, booking, parts, elapsed)
+        if os.getenv("VYLKOR_FCR_TASK_QUEUE") and booking.get("success"):
+            receipt["workspaceStatus"] = "complete" if receipt["success"] else "pending"
+            if receipt["success"]:
+                def completed(record: Doc) -> None:
+                    record["_visitWork"].update(state="complete", updatedAt=now())
+                    record["finalConfirmation"] = {"status":"accepted", "messageId":receipt["messageId"],
+                                                   "reference":ticket["ticketId"], "workflow":"service-receipt"}
+                def finish_booking(row: Doc) -> None:
+                    if row.get("sessionId") != sid or row.get("customerUid") != owner:
+                        raise DeskError("Original booking ownership changed.", 409)
+                    row["workspaceStatus"] = "complete"
+                await asyncio.gather(self.store.update(sid, completed),
+                                     self.store.resource("bookings", public_ref(sid), finish_booking))
+        return receipt
 
     async def _queue_visit_paperwork(self, doc: Doc) -> None:
         work = doc.get("_visitWork") or {}
@@ -1025,15 +1075,16 @@ class Desk:
                                          _within_booking=True, _receipt_work=queued, _policy=policy)
             except DeskError as exc:
                 return {"name":name, "success":False, "status":"error", "timestamp":now(), "error":str(exc)}
-        try:
-            policy = await self._booking_policy(sid, args["appliance"])
-        except Exception:
-            policy = None
         details = {"ticketId":tid, "slot":args["slot"]}
+        async def document() -> Doc:
+            try:
+                policy = await self._booking_policy(sid, args["appliance"])
+            except Exception:
+                policy = None
+            return await step("create_service_document", {**details, "appliance":args["appliance"],
+                                                          "summary":"Specialist visit scheduled."}, policy)
         work = [step("append_ledger", {**details, "appliance":args["appliance"], "customer":"Service caller"}),
-                step("publish_visit_reference", details),
-                step("create_service_document", {**details, "appliance":args["appliance"],
-                                                  "summary":"Specialist visit scheduled."}, policy)]
+                step("publish_visit_reference", details), document()]
         if os.getenv("GOOGLE_SLIDES_ID"):
             work.append(step("generate_slides", {}))
         parts = list(await asyncio.gather(*work))

@@ -4,7 +4,7 @@
 
 Vylkor Desk helps customers troubleshoot appliances, arrange a technical specialist visit, and track an existing complaint by voice or text. Genz Innovators built the service for Build with Google Gemini, PS 03.
 
-The submission report includes the judge walkthrough, verified customer journeys and telephone transfer evidence. [Submission readiness report](docs/submission-readiness.md)
+The original submission report includes the judge walkthrough and historical customer journeys. [Submission readiness report](docs/submission-readiness.md)
 
 ![Vylkor Desk customer sign-in and supported appliances](docs/customer-portal.png)
 
@@ -13,7 +13,7 @@ The submission report includes the judge walkthrough, verified customer journeys
 1. Open the customer portal and choose **Sign in with Google**. The customer client uses basic Google identity. Enter your service phone number and address. **Detect my location** adds a navigation pin and suggests an address for you to review. You can also preview your typed address in Maps.
 2. Start a call or type an issue. The representative uses your profile and recent service records, asks diagnostic questions and offers safe checks. For a visit or callback, give the requested time. The desk uses the contact details saved on your profile. For a previous complaint, ask about its ticket ID or your latest booking.
 3. A confirmed visit creates a Firestore ticket, a linked Zendesk ticket, a Calendar appointment, a Google Doc and a service-ledger row. It also refreshes the weekly operations deck. The customer’s confirmation includes a calendar invite, a service summary attachment and proof links. An unscheduled complaint receives a complaint summary with its visit status. Customer mail goes to the verified account and copies the service owner and Zendesk support. Dispatch staff receive the job details separately.
-4. A high-value refund, safety issue or request for a human opens a service case. On the web, staff follow up by email. Their written replies and field updates appear in the customer’s private ticket history. On the public hotline, options 5 and 6 request a telephone transfer.
+4. On the web and hotline, options 5 and 6 open an urgent specialist or supervisor case and keep the conversation open. Safety hazards and refunds above the configured threshold also open urgent cases. Staff receive a private alert and the customer receives an acknowledgement with a case reference. Written staff replies and field updates appear in the customer’s private ticket history.
 
 Browser calls use Gemini Live’s Kore voice for the whole session, including reconnects. The browser sends 16 kHz microphone audio and plays 24 kHz model audio. Gemini detects interruptions. Customer receipts and staff emails use the authenticated customer profile.
 
@@ -25,13 +25,13 @@ The browser and Google telephone agent offer the same seven options. Speak a cho
 | 2 | Track Already Registered Complaint |
 | 3 | Book a Technical Visit |
 | 4 | Smart Diagnosis & Soft Reset |
-| 5 | Connect with a Technical Specialist |
-| 6 | Connect with a Supervisor |
+| 5 | Request urgent technical specialist follow-up |
+| 6 | Request urgent supervisor follow-up |
 | 7 | Repeat the Options Menu |
 
-India callers can start browser voice without an international telephone charge. The public US hotline is **+1 (218) 270-9087**. The service accepts both US and Indian customer numbers. To enable a separately provisioned public Indian line, bind `INDIA_HOTLINE_NUMBER` in Secret Manager. An optional `INDIA_SIP_URI` identifies an operator-provisioned SIP trunk. The private specialist and supervisor destinations are distinct from public inbound numbers.
+India callers can start browser voice without an international telephone charge. The public US hotline is **+1 (218) 270-9087**. The service accepts both US and Indian customer numbers. To enable a separately provisioned public Indian line, bind `INDIA_HOTLINE_NUMBER` in Secret Manager. An optional `INDIA_SIP_URI` identifies an operator-provisioned SIP trunk.
 
-Customer sign-in uses Google Identity. A customer can schedule a callback in IST, track a visit, and answer from the portal or ready email. A verified caller can also pick up a due callback on the hotline. Staff roles unlock the technician queue and supervisor tools. Administrators manage assignments, working hours, the refund threshold and targeted QA cleanup. Technician completion uses a customer OTP and produces a service receipt.
+Customer sign-in uses Google Identity. A customer can schedule a callback in IST and track a visit. At the scheduled time the portal rings, and the ready email carries a one-tap join link and calendar invitation. A verified caller can also pick up a due callback on the hotline. Staff roles unlock the technician queue and supervisor tools. Administrators manage assignments, working hours, the refund threshold and targeted QA cleanup. Technician completion uses a customer OTP and produces a service receipt.
 
 Cloud Run and Vertex use Mumbai. The telephone channel remains in the Google US multi-region. The default daily limit covers 24 admitted calls across both channels. Cloud Run scales to zero. [December 13 incident and verification](docs/december-13-repair.md) · [Earlier V2 verification](docs/v2-verification.md)
 
@@ -98,11 +98,11 @@ infra/deploy.sh apply
 .venv/bin/python infra/smoke.py https://vylkor-desk-491565698054.asia-south1.run.app
 ```
 
-The service uses request-based CPU, zero minimum instances, a maximum of two instances, one vCPU, 512 MiB and a 300-second request timeout. Secret Manager holds authentication and Workspace credentials. Web and phone starts share one Firestore counter capped at 24 per UTC day. Active requests, builds, model use, storage and secrets may incur charges. [Resource inventory](docs/production-resources.json) · [Verification report](docs/production-verification.md)
+The service uses request-based CPU, zero minimum instances, a maximum of two instances, one vCPU, 512 MiB and a 900-second request timeout with startup CPU boost. Secret Manager holds authentication and Workspace credentials. Web and phone starts share one Firestore counter capped at 24 per UTC day. Active requests, builds, model use, storage and secrets may incur charges. [Resource inventory](docs/production-resources.json) · [Verification report](docs/production-verification.md)
 
 ### Zendesk and connected devices
 
-In Zendesk Admin Center, open **Apps and integrations → APIs → OAuth clients** and create a **Confidential** client named **Vylkor Desk** under an active support agent or administrator. Allow `tickets:read tickets:write users:read users:write` for customer and ticket operations and `groups:read` for group lookup. The connector looks up **Technical Specialist Live Transfer**, **Billing & Refund Supervisor**, **Safety & Field Emergency Supervisor** and **Frontline Escalation Supervisor** by exact group name. [Zendesk OAuth grants](https://developer.zendesk.com/api-reference/ticketing/oauth/grant_type_tokens/) · [Zendesk group lookup](https://developer.zendesk.com/api-reference/ticketing/groups/groups/#autocomplete-groups)
+In Zendesk Admin Center, open **Apps and integrations → APIs → OAuth clients** and create a **Confidential** client named **Vylkor Desk** under an active support agent or administrator. Allow `tickets:read tickets:write users:read users:write` for customer and ticket operations and `groups:read` for group lookup. The connector looks up **Technical Specialist Priority Desk**, **Billing & Refund Supervisor**, **Safety & Field Emergency Supervisor** and **Frontline Escalation Supervisor** by exact group name. [Zendesk OAuth grants](https://developer.zendesk.com/api-reference/ticketing/oauth/grant_type_tokens/) · [Zendesk group lookup](https://developer.zendesk.com/api-reference/ticketing/groups/groups/#autocomplete-groups)
 
 Store the tenant prefix, client identifier and one-time client secret directly in Secret Manager as `ZENDESK_SUBDOMAIN`, `ZENDESK_OAUTH_CLIENT_ID` and `ZENDESK_OAUTH_CLIENT_SECRET`. With enabled versions of all three, `infra/deploy.sh apply` binds them to Cloud Run and removes the legacy authentication bindings. The connector sends a JSON `client_credentials` request to the tenant's `/oauth/tokens` endpoint with a space-delimited `scope` string. It requests a separate token for group lookup and keeps the bearer tokens in memory.
 
@@ -110,6 +110,6 @@ To link a real Nest thermostat, supply `SDM_PROJECT_ID`, `SDM_CLIENT_ID`, `SDM_C
 
 ### Telephone deployment
 
-In the `us` multi-region, **Vylkor Desk Telephony Agent → Deploy → Vylkor Desk Phone** identifies Google deployment `04086a37-27ab-4e38-a756-be1c35c43f2a` on the published version **vylkor-57878c911b**. The active Standard PSTN deployment has DTMF keypad input and caller interruptions enabled. Its native transfer reads the private destinations from the pinned `TECHNICAL_SPECIALIST_FORWARD_NUMBER` and `SUPERVISOR_FORWARD_NUMBER` secrets. Set `US_HOTLINE_NUMBER=+12182709087` when binding the issued number on Cloud Run. The portal reads it from `/api/phone`. To publish a later version to this existing phone deployment, pass both `--phone-deployment` and `--phone-number` to the `infra/cx_agent.py version` command. [Google Telephony Platform guide](https://docs.cloud.google.com/gemini-enterprise-cx/cx-agent-studio/deploy/google-telephony-platform)
+In the `us` multi-region, **Vylkor Desk Telephony Agent → Deploy → Vylkor Desk Phone** identifies Google deployment `04086a37-27ab-4e38-a756-be1c35c43f2a`. The active Standard PSTN deployment has DTMF keypad input and caller interruptions enabled. The agent records priority contact requests and continues speaking while the specialist or supervisor follows up separately. Set `US_HOTLINE_NUMBER=+12182709087` when binding the issued number on Cloud Run. The portal reads it from `/api/phone`. To publish a later version to this existing phone deployment, pass both `--phone-deployment` and `--phone-number` to the `infra/cx_agent.py version` command. [Google Telephony Platform guide](https://docs.cloud.google.com/gemini-enterprise-cx/cx-agent-studio/deploy/google-telephony-platform)
 
 The customer portal features a kitchen photograph by Max Vakhtbovych. [Photograph](https://www.pexels.com/photo/interior-of-modern-minimalist-kitchen-with-glossy-cabinets-7061668/) · [Pexels license](https://www.pexels.com/license/)

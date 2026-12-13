@@ -98,6 +98,7 @@ def inventory(project: str, account: str, region: str) -> dict:
             "revisionMin":int(revision_anno.get("autoscaling.knative.dev/minScale",0)), "revisionMax":int(revision_anno.get("autoscaling.knative.dev/maxScale",0)),
             "cpu":container["resources"]["limits"]["cpu"],"memory":container["resources"]["limits"]["memory"],
             "requestBasedCPU":revision_anno.get("run.googleapis.com/cpu-throttling","true")=="true",
+            "startupCpuBoost":revision_anno.get("run.googleapis.com/startup-cpu-boost","false")=="true",
             "timeoutSeconds":spec["spec"]["timeoutSeconds"],"concurrency":spec["spec"]["containerConcurrency"],
             "secretReferences":secrets, "secretVersions":versions},
           "firestore":{k:database.get(k) for k in ("type","locationId","databaseEdition","freeTier")},

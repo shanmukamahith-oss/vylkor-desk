@@ -18,9 +18,10 @@ from zoneinfo import ZoneInfo
 
 from fastapi import HTTPException, WebSocket, WebSocketDisconnect
 from google import genai
-from google.genai import types
+from google.genai import errors as genai_errors, types
 from google.genai.live import AsyncSession
 from starlette.websockets import WebSocketState
+from websockets.exceptions import ConnectionClosed as ProviderConnectionClosed
 from vylkor_mcp import TOOLS
 from vylkor_mcp.categories import CATEGORIES
 
@@ -30,11 +31,14 @@ from .connectivity import reserve_customer_call
 from .voice_gateway import _vertex, make_voice_router as make_voice_router, voice_configured
 from .customer_auth import identity_from_connection, origin_allowed
 from .service import Desk, DeskError
+from .operations import active_priority_followup
 from .storage import Doc
 from .text_intent import callback_requested, requested_callback_slot
 from .phone import finished_caller
 
-MAX_CALL_SECONDS = 280
+MAX_CALL_SECONDS = 900
+HEARTBEAT_SECONDS = 15
+HEARTBEAT_TIMEOUT = 45
 VOICE_NAME = "Kore"
 CUSTOMER_TOOLS = {"book_service_visit", "escalate_to_supervisor", "get_ticket_status", "get_warranty",
                   "search_sop", "record_first_contact_fix", "create_ticket", "diagnose_or_reset_appliance"}
@@ -45,7 +49,8 @@ VOICE_POLICY = (
     "when its necessary details are available. The customer's direct request authorizes the requested action. "
     "Ask only for a genuinely missing fact. Use the provided signed-in profile; never ask it all over again. "
     "Never claim success, a ticket, a transfer, mail delivery, or a scheduled time before a matching successful result. "
-    "A scheduled callback rings the signed-in portal and sends email. Distinguish saved appointments, sent mail and pending updates. "
+    "A scheduled callback rings inside the signed-in portal; an email alert includes the one-tap join link and a calendar invitation. "
+    "It does not dial the cellular phone. Use deliveryDetails and distinguish saved appointments, sent mail and pending updates. "
     "When confirming an appointment, use only the verified localTime and localDate in India time, and localDay for today or tomorrow. "
     "If the verified clock differs from the caller’s requested clock, describe the discrepancy instead of claiming it was booked as requested. "
     "For a callback give schedule_callback the original spoken time if relative; the server computes IST. "
@@ -136,9 +141,16 @@ class TransportLost(Exception):
     """A resumable provider or browser transport interruption."""
 
 
+class ProviderLost(Exception):
+    """The upstream may be reopened without closing the customer socket."""
+
+
 class AudioChannel:
     def __init__(self, ws: WebSocket):
         self.ws = ws
+        self.incoming: asyncio.Queue[tuple[str, bytes]] | None = None
+        self.last_input = time.monotonic()
+        self.disconnect_code: int | None = None
         self.send_lock = asyncio.Lock()
 
     async def control(self, event_type: str, **payload: Any) -> None:
@@ -150,9 +162,32 @@ class AudioChannel:
             await self.ws.send_bytes(pcm24)
 
     async def next_input(self) -> tuple[str, bytes]:
+        if self.incoming is not None:
+            return await self.incoming.get()
+        return await self.read_input()
+
+    async def heartbeat(self) -> None:
+        while True:
+            await asyncio.sleep(HEARTBEAT_SECONDS)
+            if time.monotonic() - self.last_input >= HEARTBEAT_TIMEOUT:
+                raise TransportLost("browser_heartbeat_timeout")
+            await self.control("ping")
+
+    async def pump(self) -> None:
+        assert self.incoming is not None
+        while True:
+            kind, data = await self.read_input()
+            if kind == "ping":
+                await self.control("pong")
+            elif kind != "pong":
+                await self.incoming.put((kind, data))
+
+    async def read_input(self) -> tuple[str, bytes]:
         message = await self.ws.receive()
+        self.last_input = time.monotonic()
         if message["type"] == "websocket.disconnect":
-            raise TransportLost
+            self.disconnect_code = message.get("code")
+            raise TransportLost("browser_disconnect")
         data = message.get("bytes")
         if data is not None:
             if not (0 < len(data) <= 6400) or len(data) % 2:
@@ -173,7 +208,7 @@ class AudioChannel:
             return kind, str(event["target"]).encode()
         if kind == "customer_text" and isinstance(event.get("text"), str) and 0 < len(event["text"].strip()) <= 2400:
             return kind, event["text"].strip().encode()
-        if kind not in {"interrupt", "end_input", "stop", "ping"}:
+        if kind not in {"interrupt", "end_input", "stop", "ping", "pong"}:
             raise ValueError("Unknown voice control")
         if event["type"] == "stop":
             raise CallEnded
@@ -198,12 +233,13 @@ class CallerTurn:
 
 class Bridge:
     def __init__(self, service: Desk, sid: str, channel: AudioChannel, live: AsyncSession, dialect: str = "AUTO",
-                 turn_prefix: str = "voice", *, locked_language: str = "") -> None:
+                 turn_prefix: str = "voice", *, locked_language: str = "", lease: str = "") -> None:
         self.service, self.sid, self.channel, self.live = service, sid, channel, live
         self.dialect = dialect
         self.lang = locked_language or phrases.language(dialect, "")
         self.language_locked = bool(locked_language or dialect.upper() != "AUTO")
         self.prefix = turn_prefix
+        self.lease = lease
         self.turn = CallerTurn(0, turn_prefix)
         self.agent: list[str] = []
         self.new_input = asyncio.Event()
@@ -212,6 +248,7 @@ class Bridge:
         self.send_lock = asyncio.Lock()
         self.write_tail: asyncio.Task[Any] | None = None
         self.jobs: set[asyncio.Task[Any]] = set()
+        self.announced_cases: set[str] = set()
         self.operations: dict[tuple[str, str, str], asyncio.Task[Doc]] = {}
         self.answered_ids: set[str] = set()
         self.cancelled: set[str] = set()
@@ -222,6 +259,7 @@ class Bridge:
         self.audio_clock: float | None = None
         self.model_clock: float | None = None
         self.finish_job: asyncio.Task[Any] | None = None
+        self.going_away = False
         self.play_until = 0.0
         self.stop_call = asyncio.Event()
 
@@ -266,12 +304,27 @@ class Bridge:
         if not text or text == turn.persisted:
             return
         turn.persisted = text
-        turn.save = self.write(lambda: self.service.input_text(self.sid, text, turn.id, wait_dispatch=False))
+        turn.save = self.write(lambda: self.service.input_text(self.sid, text, turn.id, wait_dispatch=True))
+        self.spawn(self.announce_priority(turn, turn.save))
         lang = phrases.language(self.dialect, text, self.lang if self.language_locked else None)
         if lang != self.lang or not self.language_locked:
             self.language_locked = True
             self.lang = lang
             self.write(lambda: self.service.store.update(self.sid, lambda d: d.update(_voiceLanguage=lang)))
+
+    async def announce_priority(self, turn: CallerTurn, saved: asyncio.Task[Any], target: str = "") -> None:
+        state = await saved
+        if not isinstance(state, dict) or self.closed:
+            return
+        receipt = self.service.priority_receipt(state, target)
+        ref = str(receipt.get("reference") or "")
+        if not ref or ref in self.announced_cases or "escalate_to_supervisor" in turn.native_tools:
+            return
+        self.announced_cases.add(ref)
+        await self.send_context("The customer requested priority help. The following is verified case data. "
+                                "In the caller's language acknowledge the urgency, the reference, who will follow up by "
+                                "phone or email, and only the emails actually accepted. Ask how else you can help. "
+                                "Stay on the call. " + json.dumps(receipt, ensure_ascii=False))
 
     def commit_input(self) -> None:
         turn = self.turn
@@ -371,9 +424,12 @@ class Bridge:
                     async def record_menu(n: str = option, device: str = appliance, tid: str = turn.id) -> Doc:
                         if n == "continue":
                             return await self.service.request_forward(self.sid, "continue", turn_id=tid, wait_dispatch=False)
-                        return await self.service.select_menu(self.sid,n,appliance=device,turn_id=tid,wait_dispatch=False)
+                        return await self.service.select_menu(self.sid,n,appliance=device,turn_id=tid,wait_dispatch=True)
                     turn.save = self.write(record_menu)
-                    await self.send_context("The customer selected this item in the service menu: " + turn.text)
+                    if option in {"5", "6"}:
+                        self.spawn(self.announce_priority(turn, turn.save, "specialist" if option == "5" else "supervisor"))
+                    else:
+                        await self.send_context("The customer selected this item in the service menu: " + turn.text)
                 await self.channel.control("caller_turn")
 
     @staticmethod
@@ -381,7 +437,8 @@ class Bridge:
         # Only customer-visible outcomes enter provider context. Raw provider responses,
         # private routing fields, previous spoken templates and auth tokens stay server-side.
         keys = ("success", "status", "state", "found", "operation", "sourceMode", "liveReadingAvailable",
-                "sensorReadings", "resetVerified", "answer", "delivery", "scheduledAt", "alertAccepted", "route",
+                "sensorReadings", "resetVerified", "answer", "delivery", "deliveryDetails", "scheduledAt", "alertAccepted", "route",
+                "priority", "contactMode", "customerAlertAccepted", "routingStatus", "queue", "target",
                 "provider", "error", "reason", "externalId", "ticketId", "reference", "id", "slot", "calendarUrl",
                 "proofUrl", "localDate", "localTime", "localDay", "localWeekday", "emailSent", "emailStatus", "deliveryStatus", "bookingVerified", "zendeskTicketId",
                 "zendeskStatus", "appliance", "source", "pending", "nextQuestion")
@@ -439,9 +496,12 @@ class Bridge:
             if not turn.text.strip():
                 raise DeskError("A customer utterance is required before running a tool.", 422)
             self.persist(turn)
-            if turn.save:
-                await turn.save
-            if name == "schedule_callback":
+            state = await turn.save if turn.save else {}
+            receipt = self.service.priority_receipt(state) if name == "escalate_to_supervisor" and isinstance(state, dict) else {}
+            if receipt:
+                self.announced_cases.add(receipt["reference"])
+                result = {**receipt, "externalId":receipt["reference"], "success":True, "status":receipt["routingStatus"]}
+            elif name == "schedule_callback":
                 result = await execute_voice_callback(self.service, self.sid, args, turn.text, turn.id, self.lang)
             elif name == "book_service_visit":
                 result = await self.service.book_requested_visit(self.sid, args, turn.id, turn.text)
@@ -522,7 +582,7 @@ class Bridge:
 
     async def handle(self, msg: types.LiveServerMessage) -> None:
         if msg.go_away:
-            raise TransportLost
+            self.going_away = True
         update = msg.session_resumption_update
         if update and update.resumable and update.new_handle:
             self.resume_handle = update.new_handle
@@ -566,6 +626,8 @@ class Bridge:
         if msg.tool_call and msg.tool_call.function_calls:
             await self.observe("function_call")
             self.spawn(self.functions(msg.tool_call.function_calls))
+        if self.going_away and not self.playing and (self.turn.response_ended or not self.turn.number):
+            raise ProviderLost("provider_go_away")
 
     async def end_after_playback(self, turn: CallerTurn) -> None:
         await asyncio.sleep(max(0,self.play_until-time.monotonic())+.25)
@@ -576,12 +638,17 @@ class Bridge:
     async def persist_resume(self) -> None:
         while self.resume_handle != self.resume_saved:
             handle = self.resume_handle
-            await self.service.store.update(self.sid, lambda d: d.update(_resumeHandle=handle))
+            def checkpoint(record: Doc) -> None:
+                if not self.lease or record.get("_voiceClaim") == self.lease:
+                    record["_resumeHandle"] = handle
+            await self.service.store.update(self.sid, checkpoint)
             self.resume_saved = handle
 
     async def watch_status(self) -> None:
         async for document in self.service.store.listen(self.sid):
-            if document["status"] in {"supervisor", "resolved", "completed"}:
+            if self.lease and document.get("_voiceClaim") != self.lease and not document.get("_customerWorkflowEnded"):
+                raise TransportLost("lease_replaced")
+            if not active_priority_followup(document) and document["status"] in {"supervisor", "resolved", "completed"}:
                 await self.channel.control("ended", message="This voice call has ended. Service updates are available by email.")
                 self.stop_call.set()
                 return
@@ -593,7 +660,7 @@ class Bridge:
                 received = True
                 await self.handle(msg)
             if not received:
-                raise TransportLost
+                raise ProviderLost("provider_eof")
 
     async def run(self) -> None:
         try:
@@ -629,7 +696,7 @@ async def _session(service: Desk, channel: AudioChannel, sid: str, token: str, u
         await _safe_close(channel.ws, 1008)
         return
     waiting = snapshot["status"] == "escalated" and (snapshot.get("escalation") or {}).get("status") == "waiting"
-    if snapshot["mode"] != "live" or (not waiting and snapshot["status"] not in {"ready","active"}):
+    if snapshot["mode"] != "live" or (not waiting and not active_priority_followup(snapshot) and snapshot["status"] not in {"ready","active"}):
         await _notice(channel, "Create a new voice session to start streaming.")
         await _safe_close(channel.ws, 1008)
         return
@@ -638,10 +705,12 @@ async def _session(service: Desk, channel: AudioChannel, sid: str, token: str, u
         await _safe_close(channel.ws, 1013)
         return
     lease = secrets.token_hex(16)
-    if not await service.start_voice(sid, token, transport=lease, client_key=client_key):
+    claimed = await service.claim_voice(sid, token, transport=lease, client_key=client_key)
+    if claimed is None:
         await channel.control("notice", message="Waiting for the previous voice connection to release.")
         await _safe_close(channel.ws, 1013)
         return
+    snapshot = claimed
     admitted = bool(snapshot.get("_voiceConnected"))
     finished = False
     deadline = float(snapshot.get("_voiceDeadline", time.time() + MAX_CALL_SECONDS))
@@ -652,47 +721,85 @@ async def _session(service: Desk, channel: AudioChannel, sid: str, token: str, u
             await asyncio.sleep(15)
             def refresh(doc: Doc) -> None:
                 if doc.get("_voiceClaim") != lease:
-                    raise TransportLost
-                doc["_voiceLeaseUntil"] = time.time() + 35
+                    raise TransportLost("lease_replaced")
+                doc["_voiceLeaseUntil"] = time.time() + HEARTBEAT_TIMEOUT + HEARTBEAT_SECONDS
             await service.store.update(sid, refresh)
 
     try:
         remaining = max(0, deadline - time.time())
         async with asyncio.timeout(remaining):
-            context = customer_context(snapshot)
-            context["_resumeHandle"] = snapshot.get("_resumeHandle")
-            context["lockedLanguage"] = snapshot.get("_voiceLanguage") or snapshot["dialect"]
-            if admitted:
-                context["recentConversation"] = [{"speaker":r.get("speaker"),"text":r.get("text","")[:480]}
-                                                 for r in snapshot.get("transcript",[])[-8:]
-                                                 if r.get("speaker") in {"agent","caller"}]
+            def provider_context(record: Doc) -> Doc:
+                context = customer_context(record)
+                context["_resumeHandle"] = record.get("_resumeHandle")
+                context["lockedLanguage"] = record.get("_voiceLanguage") or record["dialect"]
+                if record.get("_voiceConnected"):
+                    context["recentConversation"] = [{"speaker":r.get("speaker"), "text":r.get("text","")[:480]}
+                                                     for r in record.get("transcript",[])[-8:]
+                                                     if r.get("speaker") in {"agent","caller"}]
+                return context
+
             async with contextlib.AsyncExitStack() as stack:
-                try:
-                    live = await stack.enter_async_context(_connect_gemini(snapshot["dialect"], context))
-                except Exception:
-                    if not context.pop("_resumeHandle", None):
-                        raise
-                    live = await stack.enter_async_context(_connect_gemini(snapshot["dialect"], context))
+                async def connect(context: Doc) -> AsyncSession:
+                    try:
+                        return await stack.enter_async_context(_connect_gemini(snapshot["dialect"], context))
+                    except Exception:
+                        if not context.pop("_resumeHandle", None):
+                            raise
+                        return await stack.enter_async_context(_connect_gemini(snapshot["dialect"], context))
+
+                context = provider_context(snapshot)
+                live = await connect(context)
                 if audio_handshake:
                     await channel.control("setup_complete", voice=VOICE_NAME)
                     media = await _small_json(channel.ws)
                     if media.get("type") != "audio_ready":
                         raise ValueError("Expected audio readiness acknowledgement")
-                await reserve_customer_call(service.store, sid, lease=lease, deadline=deadline)
-                resumed = admitted
+                resumed = await reserve_customer_call(service.store, sid, lease=lease, deadline=deadline)
                 admitted = True
                 await channel.control("ready", voice=VOICE_NAME, resumed=resumed)
-                bridge = Bridge(service,sid,channel,live,snapshot["dialect"],"voice-"+lease,
-                                locked_language=snapshot.get("_voiceLanguage",""))
-                if not resumed or not any(t.get("speaker") in {"agent","caller"} for t in snapshot["transcript"]):
-                    await bridge.open(bool(context.get("scheduledCallback")))
-                await first(bridge.run(), renew())
+                # The actor owning inbound frames survives Vertex rotations and services
+                # heartbeat messages independently of tools, provider setup and writes.
+                channel.incoming = asyncio.Queue(maxsize=350)
+
+                async def relay() -> None:
+                    upstream = live
+                    saved = snapshot
+                    rotation = 0
+                    while True:
+                        bridge = Bridge(service, sid, channel, upstream, saved["dialect"],
+                                        f"voice-{lease}-{rotation}", locked_language=saved.get("_voiceLanguage",""), lease=lease)
+                        if resumed or rotation:
+                            prior = service.priority_receipt(saved)
+                            if prior.get("reference"):
+                                bridge.announced_cases.add(prior["reference"])
+                        if not resumed and rotation == 0:
+                            await bridge.open(bool(context.get("scheduledCallback")))
+                        try:
+                            await bridge.run()
+                            return
+                        except (ProviderLost, ProviderConnectionClosed, genai_errors.APIError, OSError) as exc:
+                            if isinstance(exc, genai_errors.APIError) and exc.code in {400, 401, 403, 404}:
+                                raise
+                            reason = str(exc) if isinstance(exc, ProviderLost) else type(exc).__name__
+                            print(json.dumps({"event":"voice_provider_reconnect", "reason":reason,
+                                              "code":getattr(exc,"code",None)}), flush=True)
+                            await channel.control("provider_reconnecting", reason=reason)
+                            await stack.aclose()
+                        rotation += 1
+                        saved = await service.store.get(sid)
+                        next_context = provider_context(saved)
+                        upstream = await connect(next_context)
+                        await channel.control("provider_resumed", voice=VOICE_NAME,
+                                              nativeHandle=bool(next_context.get("_resumeHandle")))
+                await first(relay(), channel.pump(), channel.heartbeat(), renew())
     except CallEnded:
         finished = True
     except HTTPException as exc:
         await _notice(channel, str(exc.detail))
         code = 1008 if exc.status_code == 429 else 1013
-    except (WebSocketDisconnect, TransportLost):
+    except (WebSocketDisconnect, TransportLost) as exc:
+        print(json.dumps({"event":"voice_transport_closed", "reason":str(exc) if isinstance(exc, TransportLost) else "browser_disconnect",
+                          "code":channel.disconnect_code or getattr(exc,"code",None)}), flush=True)
         code = 1012
     except TimeoutError:
         finished = admitted and time.time() >= deadline

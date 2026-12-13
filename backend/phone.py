@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
-import httpx
 import os
 import re
 import secrets
@@ -15,22 +14,20 @@ from datetime import UTC, datetime
 from typing import Any, cast
 
 from fastapi import APIRouter, HTTPException, Request, Response
-from google.auth.exceptions import GoogleAuthError
 
 from vylkor_mcp.common import IST
 
-from .fcr_receipts import enqueue
 from .callbacks import execute_voice_callback, due_for_phone
 from .field_data import settings
+from .operations import active_priority_followup
 from vylkor_mcp.phone_numbers import canonical_phone, public_phones
-from .call_menu import TARGETS, conference_request, forwarding_phone, selected_option
+from .call_menu import TARGETS, conference_request, selected_option
 from .text_intent import callback_requested, confirmed, requested_callback_slot, visit_slot
 from .voice_language import language as caller_language
 from .customer_auth import identity_from_connection, is_supervisor, mac, opened, read
 from .service import Desk, DeskError, line, new_call_document
 from .storage import Doc, FirestoreStore, MemoryStore, Store, now
 
-E164 = re.compile(r"\+[1-9]\d{7,14}", re.ASCII)
 SESSION_ID = re.compile(r"[A-Za-z0-9_.:/-]{1,260}", re.ASCII)
 CODE = re.compile(r"\d{6}", re.ASCII)
 REDACT_CODE = re.compile(r"(?<!\d)(?:\d[ -]?){5}\d(?!\d)")
@@ -89,16 +86,6 @@ def closing_words(utterance: str, state: Doc) -> str:
     return "Thank you for contacting Vylkor Desk!" + receipt + " Have a wonderful day. Goodbye!"
 
 
-def phone_confirmation(case: Doc, transcript: list[Doc]) -> str:
-    sample = " ".join(str(t["text"]) for t in transcript[-6:] if t["speaker"] == "caller").casefold()
-    ref, team = case["reference"], case["route"]
-    if re.search(r"chahiye|mujhe|[\u0900-\u097f]", sample):
-        return f"Aapko hui pareshani ke liye maaf kijiye. Aapka case {ref} {team} ke paas hai. Kya main aur madad kar sakta hoon?"
-    if re.search(r"venum|enakku|[\u0b80-\u0bff]", sample):
-        return f"Ungalukku erpatta siramathukku mannikkavum. Ungal case {ref}, {team} kuzhuvidam ulladhu. Veru udhavi venduma?"
-    return f"I’m sorry for the trouble. Your case {ref} is with the {team}. Is there anything else I can help you with today?"
-
-
 def private_transcript(text: str, prompt: str = "") -> str:
     # A six-digit refund still needs the same deterministic routing as it does on the web.
     def protect(match: re.Match[str]) -> str:
@@ -153,7 +140,7 @@ def phone_router(desk: Desk) -> APIRouter:
 
     @router.get("/api/phone")
     async def hotline() -> Doc:
-        return {**public_phones(), "indiaTransferAvailable": all(forwarding_phone(t).startswith("+91") for t in TARGETS.values())}
+        return {**public_phones(), "urgentContactAvailable": True}
 
     @router.post("/api/me/phone-code")
     async def issue(request: Request) -> Doc:
@@ -375,17 +362,20 @@ class PhoneCall:
                                     offered=bool((initial.get("handoffOffer") or {}).get("active")))
         if selection in TARGETS and self.ani:
             await self.desk.store.update(self.sid, lambda doc: doc.update(_phoneCallback=self.ani))
-        queue = os.getenv("VYLKOR_FCR_TASK_QUEUE", "") if isinstance(self.desk.store, FirestoreStore) else ""
         if digit:
-            state = await self.desk.select_menu(self.sid, digit[1], turn_id=turn_key, wait_dispatch=not queue)
+            state = await self.desk.select_menu(self.sid, digit[1], turn_id=turn_key, wait_dispatch=True)
         else:
-            state = await self.desk.input_text(self.sid, utterance, turn_key, wait_dispatch=not queue)
-        result = self.handoff_view(state)
+            state = await self.desk.input_text(self.sid, utterance, turn_key, wait_dispatch=True)
+        target = TARGETS.get(selection, "")
+        result = self.handoff_view(state, target)
         preferred = caller_language(str(initial.get("dialect", "AUTO")), utterance, initial.get("_phoneLanguage"))
         if preferred != initial.get("_phoneLanguage"):
             await self.desk.store.update(self.sid, lambda doc: doc.update(_phoneLanguage=preferred))
         if pair_code:
             pairing = await self.lookup(pair_code)
+            if pairing.get("verified"):
+                state = await self.desk.store.get(self.sid)
+                result = self.handoff_view(state, target)
             result.update(pairing=True, verifiedAccount=pairing.get("verified", False),
                           firstName=pairing.get("firstName", ""), pairingMessage=pairing.get("message", ""))
             if pairing.get("scheduledCallback"):
@@ -395,38 +385,22 @@ class PhoneCall:
         result["offerHumanChoice"] = bool((state.get("handoffOffer") or {}).get("active"))
         if conference_request(utterance):
             result["conferenceUnavailable"] = True
-        target = TARGETS.get(selection, "")
-        risk = (state.get("escalation") or {}).get("reason")
-        if not target and risk in {"HIGH_VALUE_REFUND", "SAFETY_HAZARD"} and not initial.get("forwarding"):
-            state = await self.desk.request_forward(self.sid, "supervisor", turn_id=turn_key + "-risk-transfer", wait_dispatch=not queue)
-            result.update(self.handoff_view(state), offerHumanChoice=False)
-            target = "supervisor"
-        if queue and state.get("escalation") and not initial.get("_phoneDispatchQueued"):
-            try:
-                await enqueue(self.sid, queue, phone_phase="route")
-                await self.desk.store.update(self.sid, lambda row: row.update(_phoneDispatchQueued=True))
-            except (GoogleAuthError, httpx.HTTPError, ValueError):
-                await self.desk.flush_phone_handoff(self.sid)
-        if target and (state.get("forwarding") or {}).get("target") == target:
-            def authorize_transfer(doc: Doc) -> None:
-                doc["_phoneForwardConsent"] = {"turn": self.turn, "target": target}
-            await self.desk.store.update(self.sid, authorize_transfer)
-            result["prepareTransfer"] = target
-        previous_case = initial.get("escalation") or {}
-        if (result.get("queue") and previous_case.get("route") == result["queue"]
-                and not any(t["id"] == turn_key for t in initial["transcript"])):
-            result.pop("confirmation", None)
+        previous_case = Desk.priority_receipt(initial)
+        result["announcePriority"] = bool(result.get("reference") and (
+            target or (previous_case.get("reference"), previous_case.get("route")) !=
+            (result["reference"], result.get("queue")) or (pair_code and result.get("verifiedAccount"))
+        ))
         local_now = datetime.now(IST)
         result["serviceTimeIST"] = local_now.isoformat(timespec="minutes")
         if slot := visit_slot(utterance, local_now.date()):
             result["requestedSlotIST"] = slot
-        if state.get("customerUid") and state["status"] not in {"completed", "resolved", "supervisor", "escalated"}:
+        if state.get("customerUid") and (state["status"] not in {"completed", "resolved", "supervisor", "escalated"} or active_priority_followup(state)):
             callers = [r for r in state["transcript"] if r["speaker"] == "caller"][-8:]
             if (callers and callers[-1]["id"] == turn_key and any(callback_requested(r["text"]) for r in callers)
                     and requested_callback_slot(utterance, datetime.fromisoformat(callers[-1]["time"]))):
                 try:
                     receipt = await execute_voice_callback(self.desk, self.sid, {}, utterance, turn_key, preferred)
-                    result["callbackReceipt"] = {k: receipt[k] for k in ("id", "status", "slot", "localDate", "localTime", "localDay", "emailSent", "emailStatus", "delivery")}
+                    result["callbackReceipt"] = {k: receipt[k] for k in ("id", "status", "slot", "localDate", "localTime", "localDay", "emailSent", "emailStatus", "delivery", "deliveryDetails")}
                 except HTTPException as exc:
                     result["callbackError"] = str(exc.detail)
         if finished_caller(utterance):
@@ -434,56 +408,19 @@ class PhoneCall:
             result.update(endRequested=True, farewell=closing_words(utterance, ended))
         return result
 
-    @staticmethod
-    def handoff_view(state: Doc) -> Doc:
-        case = state.get("escalation") or {}
+    def handoff_view(self, state: Doc, target: str = "") -> Doc:
         result: Doc = {"status": state["status"], "verifiedAccount": bool(state.get("customerUid"))}
+        case = Desk.priority_receipt(state, target) if state.get("escalation") else {}
         if case:
             result.update(
-                reference=case.get("reference"),
-                queue=case.get("route"),
-                routing=case.get("routingStatus"),
-                confirmation=phone_confirmation(case, state["transcript"]),
-                supervisorAlertAccepted=case.get("alertAccepted"),
-                callerConnected=case.get("callerConnected", True),
+                reference=case.get("reference"), queue=case.get("route"), priority=case.get("priority"),
+                routing=case.get("routingStatus"), zendeskTicketId=case.get("zendeskTicketId"),
+                supervisorAlertAccepted=bool(case.get("alertAccepted")),
+                customerAlertAccepted=bool(case.get("customerAlertAccepted")),
+                callerConnected=(state.get("escalation") or {}).get("callerConnected", True),
+                directContactAvailable=bool(state.get("customerUid") or self.ani),
             )
         return result
-
-    async def prepare_transfer(self) -> Doc:
-        """Finalize the service leg before asking GTP to bridge an explicit, recorded choice."""
-        doc = await self.desk.store.get(self.sid)
-        self.check_origin(doc)
-        consent = doc.get("_phoneForwardConsent") or {}
-        target = consent.get("target", "")
-        if (not self.turn or consent.get("turn") != self.turn or target not in TARGETS.values()
-                or (doc.get("forwarding") or {}).get("target") != target):
-            raise DeskError("Please choose the technical specialist or supervisor before transferring.", 409)
-        number = forwarding_phone(target)
-        # GTP ends the virtual-agent leg on transfer. Queue the case and read out the
-        # backup number before leaving that leg, as no failed-bridge callback is guaranteed.
-        forwarding = doc.get("forwarding") or {}
-        role = "Technical Specialist" if target == "specialist" else "Supervisor"
-        reference = str(forwarding.get("ticketId") or (doc.get("escalation") or {}).get("reference") or "")
-        ticket = " Your service reference is " + reference + "." if reference else ""
-        callback = bool(self.ani or (doc.get("customerProfile") or {}).get("phone"))
-        queued_close = False
-        if doc.get("_phoneDispatchQueued") and number:
-            try:
-                await enqueue(self.sid, os.environ["VYLKOR_FCR_TASK_QUEUE"], phone_phase="close")
-                queued_close = True
-            except (GoogleAuthError, httpx.HTTPError, ValueError):
-                pass
-        if callback:
-            await self.desk.note_transfer(self.sid, target, "callback_requested", wait_dispatch=not queued_close)
-        if not number:
-            return {"transferStatus": "callback_requested" if callback else "console_handoff", "confirmation":
-                    "The direct line is unavailable. Your handoff is in our service console." + ticket +
-                    (" We have your callback number." if callback else " You can stay on the line while we follow up.")}
-        await self.desk.note_transfer(self.sid, target, "transfer_requested")
-        await self.desk.end_voice(self.sid, queued_phone_close=queued_close)
-        return {"transferStatus":"transfer_requested", "target":target, "destination":number,
-                "reference":reference, "confirmation":"Native transfer requested."}
-
 
     async def handoff(self) -> Doc:
         try:
@@ -516,13 +453,7 @@ class PhoneCall:
             # An inferred tool argument alone must not generate a second or unsolicited alert.
             if not doc.get("escalation"):
                 raise DeskError("Ask the caller whether they want a technical specialist or a supervisor.", 422)
-            case = doc["escalation"]
-            return {
-                "reference": case["reference"],
-                "queue": case["route"],
-                "routing": case["routingStatus"],
-                "confirmation": phone_confirmation(case, doc["transcript"]),
-            }
+            return self.handoff_view(doc)
         current_turn = next(t for t in doc["transcript"] if t["id"] == "cx-" + self.turn and t["speaker"] == "caller")
         if name == "book_service_visit":
             return await self.desk.book_requested_visit(self.sid, args, current_turn["id"], current_turn["text"])

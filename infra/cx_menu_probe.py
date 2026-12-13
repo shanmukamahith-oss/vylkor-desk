@@ -88,12 +88,6 @@ def main():
         config["inputAudioConfig"] = {"audioEncoding": "LINEAR16", "sampleRateHertz": 16000}
     else:
         inputs.append({"dtmf": args.dtmf} if args.dtmf is not None else {"text": args.text})
-    destination = ""
-    if args.expect_target:
-        secret = {"specialist": "TECHNICAL_SPECIALIST_FORWARD_NUMBER", "supervisor": "SUPERVISOR_FORWARD_NUMBER"}[args.expect_target]
-        destination = vault.run(["secrets", "versions", "access", "latest", "--secret=" + secret]).decode().strip()
-        if not re.fullmatch(r"\+[1-9][0-9]{7,14}", destination):
-            raise ValueError("The requested handoff destination is unavailable.")
     os.umask(0o077)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     receipt = {"session": args.session, "step": args.step, "pinnedVersion": args.version, "deployment": dep,
@@ -107,7 +101,7 @@ def main():
         if not res.is_success:
             error = res.json().get("error", {})
             message = str(error.get("message", ""))
-            for value in [*private.values(), destination]:
+            for value in private.values():
                 if isinstance(value, str) and value:
                     message = message.replace(value, "[private]")
             receipt["providerError"] = re.sub(r"\+?\d[\d ().-]{4,}\d", "[number]", message)[:800]
@@ -129,8 +123,9 @@ def main():
                     for candidate in nodes(tool):
                         if candidate.get("pairing") and candidate.get("verifiedAccount") and candidate.get("firstName"):
                             verified_names.append(str(candidate["firstName"]))
-                        details += [{k: candidate[k] for k in ("selectedOption","verifiedAccount","transferStatus","prepareTransfer",
-                                     "reference","queue","pairing","offerHumanChoice","target") if k in candidate}]
+                        details += [{k: candidate[k] for k in ("selectedOption","verifiedAccount","reference","queue","pairing","offerHumanChoice",
+                                     "priority","routing","announcePriority","zendeskTicketId","supervisorAlertAccepted",
+                                     "customerAlertAccepted","callerConnected","endRequested") if k in candidate}]
         receipt.update(audioBytes=len(audio), nonSilentAudio=bool(any(audio)), endSession=bool(ends), tools=tools,
                        turnIndices=sorted({out["turnIndex"] for out in outputs if "turnIndex" in out}),
                        providerFields=[d for d in details if d])
@@ -138,11 +133,12 @@ def main():
             reply = " ".join(out.get("text", "") for out in outputs).casefold()
             receipt["pairedGreetingUsedFirstName"] = any(name.casefold() in reply for name in verified_names)
         if args.expect_target:
+            expected_queue = {"specialist":"Technical Specialist Priority Desk","supervisor":"Frontline Escalation Supervisor"}[args.expect_target]
             receipt["expectedTarget"] = args.expect_target
-            receipt["destinationMatched"] = any(node.get("phoneNumber", node.get("phone_number")) == destination for node in nodes(ends))
-            receipt["sessionEscalated"] = any(node.get("sessionEscalated", node.get("session_escalated")) is True for node in nodes(ends))
-        elif not args.pair:
-            # Never persist sensitive transfer dialogue. This non-forwarding evidence contains QA inputs only.
+            receipt["urgentRouteMatched"] = any(item.get("queue") == expected_queue and item.get("priority") == "urgent"
+                                                for item in details)
+            receipt["callKeptOpen"] = bool(audio) and not ends
+        if not args.pair:
             replies = [out["text"] for out in outputs if out.get("text")]
             for i, reply in enumerate(replies):
                 reply = re.sub(r"\+?\d[\d\s().-]{7,}\d", "[number]", reply)

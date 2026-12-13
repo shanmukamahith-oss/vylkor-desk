@@ -16,6 +16,8 @@ def final_case(doc: Doc) -> Doc:
 def public_outcome(case: Doc) -> str:
     if case["reason"] == "SERVICE_COMPLETE":
         return str(case["outcome"])
+    if case.get("priority") == "urgent":
+        return "HIGH PRIORITY / URGENT · " + str(case["route"]) + " · " + str(case["reference"])
     return "Technical specialist handoff requested" if case["reason"] == "TECHNICAL_SPECIALIST" else "Supervisor review requested"
 
 
@@ -42,7 +44,7 @@ async def upsert_service_ticket(store: Store, context: Doc, case: Doc) -> Doc:
             if context.get("_fixed"):
                 row["state"] = "resolved"
         else:
-            row.update(queue=case["route"], priority=case["severity"])
+            row.update(queue=case["route"], priority=case.get("priority", case["severity"]), escalationReference=case["reference"])
     record = await store.resource("tickets", key, update)
     if record.get("ticketId") != key or record.get("sessionId") != sid:
         raise ToolError("Service ticket readback needs review.")
@@ -55,6 +57,9 @@ def verified_profile(doc: Doc) -> bool:
 
 
 def final_email_due(doc: Doc, case: Doc) -> bool:
+    if case.get("contactMode") == "priority_follow_up":
+        return verified_profile(doc) and not any(r["name"] == "customer_email" and r["reason"] == case["reason"] and r.get("success")
+                                                 for r in case["dispatches"])
     key = case["reference"] + "/" + case["reason"]
     if doc.get("_finalMailClaim") not in {None, key}:
         return False

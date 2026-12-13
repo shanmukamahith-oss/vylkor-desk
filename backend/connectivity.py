@@ -20,7 +20,8 @@ LABELS = {"calendar": "Calendar", "sheets": "Sheets", "gmail": "Gmail", "drive":
 WORKSPACE_SECRETS = ("GOOGLE_WORKSPACE_CLIENT_ID", "GOOGLE_WORKSPACE_CLIENT_SECRET", "GOOGLE_WORKSPACE_REFRESH_TOKEN")
 
 
-async def reserve_customer_call(store: Store, session_id: str = "", *, check_only: bool = False, lease: str = "", deadline: float = 0) -> None:
+async def reserve_customer_call(store: Store, session_id: str = "", *, check_only: bool = False, lease: str = "", deadline: float = 0) -> bool:
+    """Reserve once and return whether the same session already held an admission."""
     if not isinstance(store, FirestoreStore):
         if os.getenv("K_SERVICE"):
             raise HTTPException(503, "Customer call storage is temporarily unavailable.")
@@ -28,13 +29,14 @@ async def reserve_customer_call(store: Store, session_id: str = "", *, check_onl
             doc = await store.get(session_id)
             from .callbacks import connected_for_session
             await connected_for_session(store, doc)
-            await store.update(session_id, lambda row: row.update(_voiceConnected=True, _voiceDeadline=deadline))
-        return
+            await store.update(session_id, lambda row: row.update(_voiceConnected=True, _voiceDeadline=row.get("_voiceDeadline") or deadline))
+            return bool(doc.get("_voiceConnected"))
+        return False
     from google.cloud import firestore
     limit = max(0, min(24, int(os.getenv("VYLKOR_CALLS_PER_DAY", "24"))))
     day = datetime.now(UTC).date().isoformat()
     ref = store.client.collection("vylkor_customer_usage").document(day)
-    def reserve(transaction: Any) -> None:
+    def reserve(transaction: Any) -> bool:
         session = store.sessions.document(session_id) if session_id else None
         state = (session.get(transaction=transaction).to_dict() or {}) if session is not None else {}
         if session is not None and lease and state.get("_voiceClaim") != lease:
@@ -58,7 +60,8 @@ async def reserve_customer_call(store: Store, session_id: str = "", *, check_onl
                                          "_voiceConnected": True, "_voiceDeadline": state.get("_voiceDeadline") or deadline})
             if callback is not None:
                 transaction.update(callback, {"status": "answered", "updatedAt": appointment["updatedAt"]})
-    await asyncio.to_thread(firestore.transactional(reserve), store.client.transaction())
+        return bool(state.get("_voiceAdmittedOn") or state.get("_voiceConnected"))
+    return bool(await asyncio.to_thread(firestore.transactional(reserve), store.client.transaction()))
 
 
 class ConnectorStatus:

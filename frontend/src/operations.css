@@ -71,3 +71,16 @@
   .hotline-options small,.hotline-options .hotline-label {font-size:.65rem;}
   .public-site .hotline-card .hotline-options {gap:.8rem;}
 }
+.priority-badge {
+  display: inline-flex;
+  width: fit-content;
+  margin: .2rem .35rem;
+  padding: .22rem .5rem;
+  border: 1px solid #f5b7a9;
+  border-radius: .35rem;
+  background: #fff0eb;
+  color: #892e1b;
+  font-size: .69rem;
+  font-weight: 800;
+  letter-spacing: .04em;
+}

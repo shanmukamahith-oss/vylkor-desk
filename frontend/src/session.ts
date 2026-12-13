@@ -1,5 +1,5 @@
 export type Role = "customer" | "technician" | "supervisor" | "admin";
-export type PhoneChannels = { hotline: string | null; indiaHotline?: string | null; indiaSipUri?: string | null; indiaTransferAvailable?: boolean };
+export type PhoneChannels = { hotline: string | null; indiaHotline?: string | null; indiaSipUri?: string | null; urgentContactAvailable?: boolean };
 export type User = {
   role?: Role;
   uid: string;
@@ -105,11 +105,12 @@ export type Session = {
   sourceChannel?: string;
   serviceMenu?: { option: string; label: string; appliance?: string };
   handoffOffer?: { active: boolean; reason?: string };
-  forwarding?: { target: string; status: string; phone?: string; telUrl?: string;
-    ticketId?: string; zendeskTicketId?: string | number; queue?: string };
+  priorityContact?: { priority: "urgent"; reference: string; queue: string; zendeskTicketId?: string | number;
+    alertAccepted?: boolean; customerAlertAccepted?: boolean };
 };
 export type Access = { id: string; token: string };
 export type HandoffItem = {
+  priority?: string;
   reason?: string;
   callerConnected?: boolean;
   ref: string;

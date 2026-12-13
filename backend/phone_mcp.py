@@ -93,7 +93,7 @@ def phone_mcp(desk: Desk) -> tuple[FastMCP[Any], PhoneEndpoint]:
 
     @server.tool()
     async def record_call_turn(utterance: str, previous_agent_reply: str = "") -> Doc:
-        """Apply refund, safety and anger policy to the current real caller transcript. Return the actual handoff state and supervisor message."""
+        """Record a real caller turn and apply service policy. Return the verified urgent case, staff and customer email delivery receipts, or the requested menu workflow."""
         return await run(
             "record_call_turn", lambda c: c.caller_turn(utterance[:1800], previous_agent_reply[:800])
         )
@@ -148,7 +148,7 @@ def phone_mcp(desk: Desk) -> tuple[FastMCP[Any], PhoneEndpoint]:
     async def escalate_to_supervisor(
         reason: Literal["HIGH_VALUE_REFUND", "SAFETY_HAZARD", "CUSTOMER_ANGER", "MANUAL_REQUEST"]
     ) -> Doc:
-        """Route the call to the actual supervisor. Read the verified queue/notification receipt and answer the next caller question."""
+        """Read the urgent supervisor case and its verified email receipts. Continue helping the caller until they say goodbye."""
         return await run(
             "escalate_to_supervisor", lambda c: c.action("escalate_to_supervisor", {"reason": reason})
         )
@@ -158,11 +158,6 @@ def phone_mcp(desk: Desk) -> tuple[FastMCP[Any], PhoneEndpoint]:
         """Record the customer's confirmed successful troubleshooting and issue their final service summary."""
         return await run("record_first_contact_fix",
                          lambda c: c.action("record_first_contact_fix", {"appliance": appliance, "resolution": resolution}))
-
-    @server.tool()
-    async def prepare_phone_transfer() -> Doc:
-        """Platform only. Finish the explicitly chosen handoff and obtain its native GTP destination."""
-        return await run("prepare_phone_transfer", lambda c: c.prepare_transfer())
 
     @server.tool()
     async def get_phone_handoff() -> Doc:

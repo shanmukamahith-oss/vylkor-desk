@@ -1,5 +1,5 @@
 import { useId } from "react";
-import { ArrowUpRight, ChevronDown, Headphones, List, PhoneCall, X } from "lucide-react";
+import { ChevronDown, Headphones, List, X } from "lucide-react";
 import type { Session } from "./session";
 import type { CallInput } from "./voice";
 import "./call-menu.css";
@@ -9,8 +9,8 @@ const choices = [
   ["2", "Track Already Registered Complaint"],
   ["3", "Book a Technical Visit"],
   ["4", "Smart Diagnosis & Soft Reset"],
-  ["5", "Connect with a Technical Specialist"],
-  ["6", "Connect with a Supervisor"],
+  ["5", "Urgent technical specialist follow-up"],
+  ["6", "Urgent supervisor follow-up"],
   ["7", "Repeat the Options Menu"],
 ] as const;
 const appliances = [
@@ -55,21 +55,20 @@ export function HandoffCard({ session, active, onSelect }: {
   session: Session | null; active: boolean; onSelect: (input: CallInput) => void;
 }) {
   const offer = session?.handoffOffer;
-  const forward = session?.forwarding;
-  if (!offer?.active && !forward) return null;
-  const role = forward?.target === "specialist" ? "Technical Specialist" : "Supervisor";
-  const tel = forward?.phone && /^\+[1-9]\d{7,14}$/.test(forward.phone)
-      && forward.telUrl === "tel:" + forward.phone ? forward.telUrl : undefined;
-  return <section className="handoff-choice" aria-label="Call forwarding">
+  const contact = session?.priorityContact?.priority === "urgent" ? session.priorityContact : null;
+  if (!offer?.active && !contact) return null;
+  return <section className="handoff-choice" aria-label="Priority contact">
     <Headphones size={22}/><div>
-      <h2>{forward ? role + " handoff" : "Would you like to speak with someone?"}</h2>
-      {forward && <p>{[forward.queue, forward.ticketId, forward.zendeskTicketId && "#ZD-" + String(forward.zendeskTicketId).replace(/^(?:#?ZD-?|#)/i, "")].filter(Boolean).join(" · ")}</p>}
-      {forward && tel && <a className="dial-forward" href={tel}><PhoneCall size={16}/>
-        Call {role} Now ({forward.phone}) <ArrowUpRight size={15}/></a>}
-      {forward && !tel && <p role="status">{forward.status === "callback_requested" ? "A callback has been requested." : "Preparing your handoff…"}</p>}
+      <h2>{contact ? contact.queue || "Urgent follow-up" : "Request staff follow-up"}</h2>
+      {contact && <>
+        <span className="priority-badge">HIGH PRIORITY · URGENT</span>
+        <p>{[contact.reference, contact.zendeskTicketId && "#ZD-" + String(contact.zendeskTicketId).replace(/^(?:#?ZD-?|#)/i, "")].filter(Boolean).join(" · ")}</p>
+        <p>{contact.alertAccepted ? "Staff have received your request for direct follow-up by phone or email." : "Your request is in the priority queue."}
+          {contact.customerAlertAccepted && " A confirmation has been emailed to you."}</p>
+      </>}
       {offer?.active && active && <div className="handoff-choices">
-        <button onClick={() => onSelect({type: "handoff_select", target: "specialist"})}>Forward to Technical Specialist</button>
-        <button onClick={() => onSelect({type: "handoff_select", target: "supervisor"})}>Forward to Supervisor</button>
+        <button onClick={() => onSelect({type: "handoff_select", target: "specialist"})}>Request a technical specialist</button>
+        <button onClick={() => onSelect({type: "handoff_select", target: "supervisor"})}>Request a supervisor</button>
         <button onClick={() => onSelect({type: "handoff_select", target: "continue"})}>Continue with Vylkor Desk</button>
       </div>}
     </div>

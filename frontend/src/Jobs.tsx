@@ -1,3 +1,4 @@
+import type { HandoffItem } from "./session";
 import { useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { BellRing, Check, CheckCircle2, ClipboardList, MapPinned, Phone } from "lucide-react";
@@ -101,7 +102,7 @@ export function CustomerJobs() {
 export function Technician({ initialRef }: { initialRef: string }) {
   const jobs = useDeskData<Items<Job>>("/api/technician/jobs", "poll");
   const [queue, setQueue] = useState(!!initialRef);
-  const [waiting, setWaiting] = useState("");
+  const [waiting, setWaiting] = useState<HandoffItem | null>(null);
   return <>
     <div className="page-intro"><h1>Technician portal</h1><p>Manage assigned visits and email customers about their cases.</p></div>
     <div className="ops-tabs" aria-label="Technician views"><button aria-pressed={!queue} onClick={() => setQueue(false)}>Assigned visits</button>
@@ -109,7 +110,8 @@ export function Technician({ initialRef }: { initialRef: string }) {
     <div hidden={!queue}><Supervisor initialRef={initialRef} technician onWaiting={setWaiting}/></div>
     {!queue && <>
       {waiting && <div className="handoff-note" role="status"><BellRing size={19}/><div><strong>New technical specialist case</strong>
-        <p>{waiting}</p></div><button className="neutral-btn" onClick={() => setQueue(true)}>Open queue</button></div>}
+        {waiting.priority === "urgent" && <span className="priority-badge">HIGH PRIORITY · URGENT</span>}
+        <p>{waiting.ref}</p></div><button className="neutral-btn" onClick={() => setQueue(true)}>Open queue</button></div>}
       {jobs.error && <p className="error-text" role="alert">{jobs.error}</p>}
       {!jobs.data ? !jobs.error && <p>Loading assigned visits…</p> : !jobs.data.items.length ? <section className="card ops-card">
         <h2><ClipboardList size={19}/> No assigned visits</h2><p>Your assigned service visits will appear here.</p></section> :

@@ -14,10 +14,18 @@ ROUTES = {
     "HIGH_VALUE_REFUND": ("Billing & Refund Supervisor", "high"),
     "CUSTOMER_ANGER": ("Frontline Escalation Supervisor", "high"),
     "MANUAL_REQUEST": ("Frontline Escalation Supervisor", "high"),
-    "TECHNICAL_SPECIALIST": ("Technical Specialist Live Transfer", "high"),
+    "TECHNICAL_SPECIALIST": ("Technical Specialist Priority Desk", "high"),
 }
 REASON = {"safety": "SAFETY_HAZARD", "refund": "HIGH_VALUE_REFUND", "anger": "CUSTOMER_ANGER", "manual": "MANUAL_REQUEST"}
 CHANNELS = {"pairing": "Zendesk verified caller", "document": "Google Docs", "ticket": "Firestore ticketing", "gmail": "Gmail", "customer_email": "Gmail customer confirmation", "ledger": "Google Sheets", "calendar": "Google Calendar", "zendesk": "Zendesk Support"}
+
+
+def active_priority_followup(doc: Doc) -> bool:
+    """The customer is still with the automated agent while staff follow up separately."""
+    return bool(doc.get("status") in {"escalated", "supervisor"}
+                and (doc.get("escalation") or {}).get("contactMode") == "priority_follow_up"
+                and not doc.get("_customerWorkflowEnded") and not doc.get("_phoneEnded")
+                and doc.get("agent_state") not in {"MUTING_FOR_HUMAN", "INACTIVE_HUMAN_CONFERENCE"})
 
 
 def is_connected(doc: Doc) -> bool:
@@ -34,6 +42,8 @@ def console_url(collection: str, resource_id: str) -> str | None:
 
 
 def handoff_phrase(doc: Doc, record: Doc, accepted: bool | None) -> str:
+    if record.get("priority") == "urgent":
+        return f"HIGH PRIORITY · URGENT · {record['reference']} · {record['route']}"
     language = doc.get("dialect", "AUTO")
     if language == "AUTO":
         sample = " ".join(t["text"] for t in doc.get("transcript", [])[-4:]).casefold()
@@ -75,15 +85,20 @@ def attach_escalation(doc: Doc, reason: str | None = None, callback: bool = Fals
         record["confirmation"] = handoff_phrase(doc, record, None)
     elif list(ROUTES).index(selected) < list(ROUTES).index(record["reason"]):
         route, severity = ROUTES[selected]
-        record.update(reason=selected, route=route, severity=severity, routingStatus="pending", alertAccepted=False, updatedAt=now())
+        record.update(reason=selected, route=route, severity=severity, routingStatus="pending", alertAccepted=False, customerAlertAccepted=False, updatedAt=now())
         record["confirmation"] = handoff_phrase(doc, record, None)
+    record.update(priority="urgent", contactMode="priority_follow_up")
+    record["confirmation"] = handoff_phrase(doc, record, record.get("alertAccepted"))
+    # Keep private conversation details in the authorized staff case and its emails.
+    caller_notes = [str(t["text"]) for t in doc["transcript"] if t["speaker"] == "caller"]
+    record["summary"] = " · ".join(caller_notes)[-6000:]
     if callback and not record.get("callbackRequested"):
         record.update(callbackRequested=True, updatedAt=now(), routingStatus="pending")
     if doc["mode"] == "live":
         key = "escalation/" + record["reason"]
         if not any(a.get("requestKey") == key for a in doc["actions"]):
             doc["actions"].append({"id": fingerprint(doc["id"], key)[:24], "tool": "escalate_to_supervisor", "provider": "Supervisor routing",
-                "label": "Route warm handoff", "status": "Running", "success": False, "mode": "live", "time": now(),
+                "label": "Route urgent follow-up", "status": "Running", "success": False, "mode": "live", "time": now(),
                 "requestKey": key, "payload": {"arguments": {"reason": record["reason"]}}})
     if doc["status"] not in {"supervisor", "resolved"}:
         doc["status"] = "escalated"

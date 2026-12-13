@@ -54,6 +54,8 @@ def revise(doc: Doc, change: Change) -> tuple[Doc, dict[str, int]]:
     result["_rev"] += 1
     if result.get("escalation") and doc.get("transcript") != result.get("transcript"):
         result["escalation"].update(updatedAt=result["updatedAt"], revision=result["_rev"])
+    if result.get("_specialistCase") and doc.get("_specialistCase") != result["_specialistCase"]:
+        result["_specialistCase"]["revision"] = result["_rev"]
     delta = {k: v - before[k] for k, v in counters(result).items() if v != before[k]}
     return result, delta
 
@@ -119,6 +121,17 @@ def customer_history(uid: str, rows: list[tuple[str, Doc]], reference: str | Non
     return sorted(history, key=lambda item: item["updatedAt"], reverse=True)
 
 
+def inbox_rank(row: Doc) -> tuple[bool, str]:
+    return (bool(row.get("priority") == "urgent" and row.get("status") not in {"resolved", "closed", "completed"}),
+            str(row.get("updatedAt", "")))
+
+
+def merged_inbox(*groups: list[Doc], limit: int, technical: bool = False) -> list[Doc]:
+    by_ref = {case["reference"]:case for rows in groups for case in rows if not case.get("_qaArchived")
+              and (not technical or case.get("reason") == "TECHNICAL_SPECIALIST")}
+    return sorted(by_ref.values(), key=inbox_rank, reverse=True)[:limit]
+
+
 def verify_booking_owner(ticket: Doc, booking: Doc) -> None:
     if not booking["customerUid"] or any(ticket.get(k) != booking[k] for k in ("customerUid", "sessionId", "ticketId")):
         raise ValueError("Booking ownership does not match the ticket.")
@@ -141,11 +154,11 @@ class Store(Protocol):
     async def read_customer_records(self, uid: str, ticket_id: str | None = None) -> list[Doc]: ...
     async def linked_booking_tickets(self, tenant: str, after: str, limit: int) -> list[tuple[str, Doc]]: ...
     async def public_visit(self, reference: str) -> Doc: ...
-    async def inbox(self, limit: int) -> list[Doc]: ...
+    async def inbox(self, limit: int, *, technical: bool = False) -> list[Doc]: ...
     async def escalation_by_reference(self, ref: str) -> Doc: ...
     async def provider_proofs(self) -> dict[str, Doc]: ...
     def listen(self, sid: str) -> AsyncGenerator[Doc, None]: ...
-    def watch_inbox(self, limit: int) -> AsyncGenerator[list[Doc], None]: ...
+    def watch_inbox(self, limit: int, *, technical: bool = False) -> AsyncGenerator[list[Doc], None]: ...
 
 
 class MemoryStore:
@@ -175,6 +188,8 @@ class MemoryStore:
             self.docs[sid] = result
             if result.get("escalation"):
                 self.escalations[sid] = copy.deepcopy(result["escalation"])
+            if case := result.get("_specialistCase"):
+                self.escalations[case["reference"]] = copy.deepcopy(case)
             self._signal.set()
             self._signal = asyncio.Event()
         if delta:
@@ -218,8 +233,8 @@ class MemoryStore:
     async def public_visit(self, reference: str) -> Doc:
         return public_visit_fields(self.resources.get(("bookings", reference), {}), reference)
 
-    async def inbox(self, limit: int) -> list[Doc]:
-        return copy.deepcopy(sorted(self.escalations.values(), key=lambda row: row["updatedAt"], reverse=True)[:limit])
+    async def inbox(self, limit: int, *, technical: bool = False) -> list[Doc]:
+        return copy.deepcopy(merged_inbox(list(self.escalations.values()), limit=limit, technical=technical))
 
     async def escalation_by_reference(self, ref: str) -> Doc:
         case = next((r for r in self.escalations.values() if r["reference"] == ref), None)
@@ -240,11 +255,11 @@ class MemoryStore:
                 yield value
             await event.wait()
 
-    async def watch_inbox(self, limit: int) -> AsyncGenerator[list[Doc], None]:
+    async def watch_inbox(self, limit: int, *, technical: bool = False) -> AsyncGenerator[list[Doc], None]:
         previous = None
         while True:
             event = self._signal
-            rows = await self.inbox(limit)
+            rows = await self.inbox(limit, technical=technical)
             if previous != rows:
                 previous = rows
                 yield rows
@@ -305,6 +320,8 @@ class FirestoreStore:
                 transaction.set(ref, updated)
                 if updated.get("escalation") and old.get("escalation") != updated["escalation"]:
                     transaction.set(self.escalations.document(sid), updated["escalation"])
+                if (specialist := updated.get("_specialistCase")) and old.get("_specialistCase") != specialist:
+                    transaction.set(self.escalations.document(specialist["reference"]), specialist)
                 for provider, evidence in provider_updates(old, updated).items():
                     transaction.set(self.proofs.document(provider), evidence)
                     self._proof_cache = (0.0, {})
@@ -392,8 +409,17 @@ class FirestoreStore:
         from google.cloud import firestore
         return self.escalations.order_by("updatedAt", direction=firestore.Query.DESCENDING).limit(limit)
 
-    async def inbox(self, limit: int) -> list[Doc]:
-        return await asyncio.to_thread(lambda: [self.value(doc) for doc in self._inbox_query(limit).stream()])
+    async def inbox(self, limit: int, *, technical: bool = False) -> list[Doc]:
+        from google.cloud.firestore_v1.base_query import FieldFilter
+        def read() -> list[Doc]:
+            # Legacy rows lack the new field. Include them while prioritizing all open urgent cases.
+            if technical:
+                specialists = self.escalations.where(filter=FieldFilter("reason", "==", "TECHNICAL_SPECIALIST"))
+                return merged_inbox([self.value(doc) for doc in specialists.stream()], limit=limit)
+            urgent = self.escalations.where(filter=FieldFilter("priority", "==", "urgent"))
+            return merged_inbox([self.value(doc) for doc in urgent.stream()],
+                                [self.value(doc) for doc in self._inbox_query(limit).stream()], limit=limit)
+        return await asyncio.to_thread(read)
 
     async def escalation_by_reference(self, ref: str) -> Doc:
         from google.cloud.firestore_v1.base_query import FieldFilter
@@ -440,11 +466,14 @@ class FirestoreStore:
         finally:
             await stream.aclose()
 
-    async def watch_inbox(self, limit: int) -> AsyncGenerator[list[Doc], None]:
-        stream = self._watch(self._inbox_query(limit))
+    async def watch_inbox(self, limit: int, *, technical: bool = False) -> AsyncGenerator[list[Doc], None]:
+        # Watch urgent and legacy entries together so either kind wakes the restricted projection.
+        from google.cloud.firestore_v1.base_query import FieldFilter
+        query = self.escalations.where(filter=FieldFilter("reason", "==", "TECHNICAL_SPECIALIST")) if technical else self.escalations
+        stream = self._watch(query)
         try:
             async for rows in stream:
-                yield rows
+                yield merged_inbox(rows, limit=limit)
         finally:
             await stream.aclose()
 

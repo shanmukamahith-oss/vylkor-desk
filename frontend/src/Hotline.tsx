@@ -59,7 +59,7 @@ export default function Hotline({
   const browserButton = <button type="button" className="india-call-btn" onClick={onBrowserCall}>
     <AudioLines size={17}/><span><small>India calling · Zero ISD charges</small>
     <strong>Start Instant Browser Voice Call</strong>
-    {!card && <small className="header-routing">{channels.indiaTransferAvailable && "+91 specialist/supervisor transfer · "}
+    {!card && <small className="header-routing">{channels.urgentContactAvailable && "Urgent staff follow-up · "}
       {channels.indiaSipUri ? "Virtual SIP configured" : "Virtual SIP-ready"}</small>}</span></button>;
   const options = <div className="hotline-options">{dialLink}{india && <a className="hotline-link" href={"tel:" + india}>
     <Phone size={17}/><span><small>India Hotline</small><strong>{india}</strong></span></a>}{browserButton}</div>;
@@ -68,7 +68,7 @@ export default function Hotline({
     {options}
     <p>The US hotline is open 24/7 to callers in the US and India. Your telephone carrier’s rates apply. Browser calls use your internet connection.</p>
     <div className="channel-notes">
-      {channels.indiaTransferAvailable && <span>+91 specialist and supervisor transfer</span>}
+      {channels.urgentContactAvailable && <span>Urgent specialist and supervisor follow-up</span>}
       <span>{channels.indiaSipUri ? "India Virtual SIP configured" : "India Virtual SIP-ready"}</span>
     </div>
   </section>;

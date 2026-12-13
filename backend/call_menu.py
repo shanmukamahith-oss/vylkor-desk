@@ -1,5 +1,4 @@
-"""Customer-originated menu selections and opt-in telephone forwarding."""
-import os
+"""Customer-originated service selections shared by the web and telephone agents."""
 import re
 import unicodedata
 
@@ -8,8 +7,8 @@ OPTIONS = {
     "2": "Track Already Registered Complaint",
     "3": "Book a Technical Visit",
     "4": "Smart Diagnosis & Soft Reset",
-    "5": "Connect with a Technical Specialist",
-    "6": "Connect with a Supervisor",
+    "5": "Request urgent technical specialist follow-up",
+    "6": "Request urgent supervisor follow-up",
     "7": "Repeat the Options Menu",
 }
 SERVICE_PERSONA = (
@@ -19,21 +18,20 @@ SERVICE_PERSONA = (
     "Use the signed-in or paired profile for the customer's contact details. A clear request authorizes that action. "
     "Execute a complete callback, visit, lookup or diagnostic request immediately. Ask only for genuinely missing "
     "information. Never invent a booking, spoken consent, delivery, transfer, sensor reading or physical repair. "
-    "Describe each verified result once. Distinguish an in-app callback from a telephone call. "
-    "Staff replies and service updates reach customers by email and ticket history. "
+    "Describe each verified result once. Scheduled callbacks ring inside the customer portal. The booking email includes a calendar invite and the ready email includes a one-tap join link. Do not promise a cellular ring. "
+    "Keep helping after an urgent escalation. Apologize naturally, state the verified case reference and high priority, and explain that the assigned specialist or supervisor will follow up directly by phone or email. Only say a customer or staff email was sent when its own receipt confirms it. Ask if the caller needs further help. Staff messages arrive by email and in ticket history. "
     "Give one safe external troubleshooting step at a time; keep hazardous appliance work for a professional. "
     "Menu: " + "; ".join(key + " " + title for key, title in OPTIONS.items()) + "."
 )
 TARGETS = {"5": "specialist", "6": "supervisor"}
-SECRETS = {"specialist": "TECHNICAL_SPECIALIST_FORWARD_NUMBER", "supervisor": "SUPERVISOR_FORWARD_NUMBER"}
 ALIASES = {
     "1": ("repair", "troubleshoot", "troubleshooting", "repair troubleshoot"),
     "3": ("book technician", "book a technician", "book a visit", "schedule a technician", "technician book karo", "technician visit book pannunga", "technician ni book cheyandi"),
     "2": ("track complaint", "track my complaint", "ticket status", "check ticket status", "complaint status bataiye", "complaint status sollunga", "complaint status cheppandi"),
     "4": ("smart diagnostics", "live smart diagnostics", "soft reset"),
-    "5": ("talk to specialist", "talk to a specialist", "specialist se baat karni hai", "स्पेशलिस्ट से बात करनी है", "specialist se connect karo", "specialist kitta pesanum", "specialist tho matladali"),
+    "5": ("connect with a technical specialist", "talk to specialist", "talk to a specialist", "specialist se baat karni hai", "स्पेशलिस्ट से बात करनी है", "specialist se connect karo", "specialist kitta pesanum", "specialist tho matladali"),
     "7": ("repeat", "repeat menu", "repeat the menu", "hear the options again", "repeat the options", "menu again", "what are my options"),
-    "6": ("supervisor", "escalate", "supervisor se baat karni hai", "सुपरवाइजर से बात करनी है", "supervisor se connect karo", "supervisor kitta pesanum", "supervisor tho matladali"),
+    "6": ("connect with a supervisor", "supervisor", "escalate", "supervisor se baat karni hai", "सुपरवाइजर से बात करनी है", "supervisor se connect karo", "supervisor kitta pesanum", "supervisor tho matladali"),
 }
 DIGITS = dict(zip("one two three four five six seven".split(), "1234567"))
 # Keep handoff consent anchored to a whole caller utterance in each supported language.
@@ -66,16 +64,36 @@ def selected_option(text: str, *, offered: bool = False) -> str:
     for option, phrases in ALIASES.items():
         if clean in phrases or clean in NATIVE_CHOICES[option] or clean == OPTIONS[option].casefold():
             return option
-    # A caller can ask to add another party; native PSTN offers a blind transfer,
-    # so that request receives an availability explanation and a transfer choice.
-    if conference_request(clean):
-        return ""
     clean = re.sub(r"^(?:(?:ok(?:ay)?|yes|sure)[, ]+)+(?:then |please )?", "", clean)
+    # Treat an explicit conference request as a request for that staff member to follow up.
+    # A bare mention, hypothetical or refusal must never notify staff.
+    if conference_request(clean):
+        if re.search(r"\b(?:don['’]?t|do not|never|instead|only if|maybe)\b", clean):
+            return ""
+        add = re.search(r"(?:^|[.!?] +)(?:please )?(?:loop|add|bring in|include) (?:the |a |your )?"
+                        r"(technical specialist|specialist|supervisor|manager)(?: into| in| to| on)? (?:this|the) (?:call|conference)\b", clean)
+        if add:
+            return "6" if add[1] in {"supervisor", "manager"} else "5"
+    contact = re.fullmatch(r"(?:(?:ask|have) (?:a |the |your )?(?:technical )?(specialist|technician|supervisor|manager)"
+                           r" (?:to )?(?:call|contact|email|phone) me(?: back)?|(?:add|loop in|bring in) (?:a |the )?"
+                           r"(?:technical )?(specialist|technician|supervisor|manager)(?: (?:into|in|to) (?:this|the) (?:call|conference))?)"
+                           r"(?: please| urgently| as soon as possible)?", clean)
+    if contact:
+        return "6" if (contact[1] or contact[2]) in {"supervisor", "manager"} else "5"
     direct = re.fullmatch(r"(?:please )?(?:call|dial|connect me (?:with|to)|put me through to)"
                           r" (?:the |a |your )?(?:live )?(technical specialist|technician|specialist|supervisor|manager)"
                           r"(?: please| now| right away)?", clean)
     if direct:
         return "6" if direct[1] in {"supervisor", "manager"} else "5"
+    # A clear contact request may follow the problem description within the same turn.
+    requested = re.search(r"(?:^|[.!?;]\s+)(?:(?:i (?:need|want|would like) (?:to )?|can i |could i |please )?"
+                          r"(?:speak (?:with|to)|talk (?:with|to)|reach|get me)"
+                          r" (?:your |a |the )?(technical specialist|specialist|technician|supervisor|manager)"
+                          r"|(?:i (?:need|want)|please ask) (?:a |the |your )?(technical specialist|specialist|technician|supervisor|manager)"
+                          r"(?: to)? (?:call|contact|email) me(?: back)?)"
+                          r"(?: right now| urgently| as soon as possible| please)?$", clean)
+    if requested:
+        return "6" if (requested[1] or requested[2]) in {"supervisor", "manager"} else "5"
     target = re.fullmatch(r"(?:(?:talk|speak) to|(?:connect|transfer|forward)(?: my call| me)? to) (?:your |our |a |the )?(technical specialist|technician|specialist|supervisor|manager)(?: now| right away)?", clean)
     if target:
         return "6" if target[1] in {"supervisor", "manager"} else "5"
@@ -87,8 +105,3 @@ def selected_option(text: str, *, offered: bool = False) -> str:
         if clean in {"continue", "continue with vylkor desk", "stay with you", "no thanks", "neither"}:
             return "continue"
     return ""
-
-
-def forwarding_phone(target: str) -> str:
-    number = os.getenv(SECRETS.get(target, "VYLKOR_NO_FORWARD_NUMBER"), "").strip()
-    return number if re.fullmatch(r"\+[1-9][0-9]{7,14}", number) else ""

@@ -36,7 +36,7 @@ bucket="gs://vylkor-build-${number}-${region}${VYLKOR_STAGE_SUFFIX:-}"
 cat <<PLAN
 Account $account, project $project, region $region
 APIs: ${apis[*]}
-Resources: Cloud Run $service (authenticated customer service, request billing, service/revision min 0 and max 2, 1 vCPU, 512Mi, concurrency 40, timeout 300s)
+Resources: Cloud Run $service (authenticated customer service, request billing, service/revision min 0 and max 2, 1 vCPU, 512Mi, concurrency 40, timeout 900s)
 Firestore Native Standard (default); sessions, registries, queue, device state, receipts and quota; Artifact Registry $repo with one-image retention
 One on-demand Cloud Build; temporary restricted source bucket $bucket and one source archive
 On-demand Cloud Tasks queues for first-contact receipts and scheduled customer callbacks
@@ -214,10 +214,10 @@ optional_group() {
   fi
 }
 optional_group ZENDESK_SUBDOMAIN ZENDESK_OAUTH_CLIENT_ID ZENDESK_OAUTH_CLIENT_SECRET
-optional_group TECHNICAL_SPECIALIST_FORWARD_NUMBER SUPERVISOR_FORWARD_NUMBER
+remove_bindings+=",TECHNICAL_SPECIALIST_FORWARD_NUMBER,SUPERVISOR_FORWARD_NUMBER"
 optional_group INDIA_HOTLINE_NUMBER
 optional_group SDM_PROJECT_ID SDM_CLIENT_ID SDM_CLIENT_SECRET SDM_REFRESH_TOKEN SDM_DEVICE_MAP
 cloud run deploy "$service" --image="$image" --region="$region" --service-account="$runtime" \
   --allow-unauthenticated --min=0 --max=2 --min-instances=0 --max-instances=2 --cpu=1 --memory=512Mi \
-  --execution-environment=gen1 --concurrency=40 --timeout=300 --cpu-throttling --cpu-boost --startup-probe=httpGet.path=/healthz,periodSeconds=1,timeoutSeconds=1,failureThreshold=120 --env-vars-file="$tmpdir/env.json" --remove-secrets="$remove_bindings" --update-secrets="$bindings" --labels=app=vylkor-desk
+  --execution-environment=gen1 --concurrency=40 --timeout=900 --cpu-throttling --cpu-boost --startup-probe=httpGet.path=/healthz,periodSeconds=1,timeoutSeconds=1,failureThreshold=120 --env-vars-file="$tmpdir/env.json" --remove-secrets="$remove_bindings" --update-secrets="$bindings" --labels=app=vylkor-desk
 cloud run services describe "$service" --region="$region" --format='value(status.url)'

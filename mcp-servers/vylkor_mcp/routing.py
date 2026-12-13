@@ -25,58 +25,42 @@ async def dispatch(provider: LiveTools, channel: str, case: JSON, context: JSON)
                                             [ref, case["outcome"], "", "COMPLETED"])
         title = os.getenv("GOOGLE_ESCALATION_SHEET_NAME", "Escalations")
         return await provider.write_row(required_id("GOOGLE_SHEET_ID"), f"'{title}'!A:D",
-                                        [ref, case["route"], "ESCALATED", case["createdAt"]], highlight=True)
+                                        [ref, case["route"], "HIGH PRIORITY / URGENT", case["createdAt"]], highlight=True)
     if channel == "gmail":
         addr = os.getenv("GOOGLE_SUPERVISOR_EMAIL_" + reason) or configured("GOOGLE_SUPERVISOR_EMAIL")
-        profile = context.get("customerProfile") or {}
-        tech = reason == "TECHNICAL_SPECIALIST"
-        if tech:
+        if reason == "TECHNICAL_SPECIALIST":
             addr = os.getenv("GOOGLE_DISPATCH_TO") or addr
-            verified = context.get("customerUid") and profile.get("uid") == context["customerUid"]
-            zd: JSON = next((d["data"] for d in case["dispatches"] if d["name"] == "zendesk" and d.get("success") and d.get("reason") == reason), {})
-            thread = None
-            if verified and zd.get("zendeskTicketId"):
-                try:
-                    thread = await Zendesk(provider.gateway.client).mail_thread(zd, profile["email"], zd["zendeskExternalId"])
-                except ZendeskAccessUnavailable:
-                    pass
-            message = EmailMessage()
-            message_headers(message, addr, "Specialist handoff requested · " + ref,
-                            fingerprint(provider.session, "specialist-alert"), thread)
-            message["Importance"] = "high"
-            rows = [("Handoff", ref), ("Queue", case["route"])]
-            links = []
-            if verified:
-                rows.extend(customer_details(profile))
-                if profile.get("location") or profile.get("address"):
-                    links.append(("Directions to customer", maps_link(profile)))
-                if profile.get("phone"):
-                    links.append(("Call customer", "tel:" + profile["phone"]))
-            elif ani := context.get("_phoneCallback"):
-                rows.append(("Incoming callback number (unpaired caller)", ani))
-                links.append(("Return this call", "tel:" + ani))
-            rows.extend((d["name"].title(), str(d["externalId"])) for d in case["dispatches"] if d.get("success"))
-            text = format_receipt(message, "The caller requested a technical specialist. Please review their case and arrange contact.",
-                                  rows, links, thread)
-            message.add_attachment(text, subtype="plain", charset="utf-8", filename=ref+"-handoff.txt")
-            return {**await send_message(provider.gateway, message), "priority": "high"}
+        profile = context.get("customerProfile") or {}
+        verified = bool(context.get("customerUid") and profile.get("uid") == context["customerUid"])
         link = configured("PUBLIC_BASE_URL").rstrip("/") + "/?escalation=" + quote(ref)
         message = EmailMessage()
-        message_headers(message, addr, f"[Urgent] Vylkor warm handoff · {ref}",
-                        fingerprint(provider.session, "supervisor-alert", {"reason": reason}))
+        message_headers(message, addr, f"[URGENT HIGH PRIORITY] {case['route']} · {ref}",
+                        fingerprint(provider.session, "priority-staff-alert", {"reason": reason}))
         message["Importance"] = "high"
         message["X-Priority"] = "1"
-        actions = [f"{a['tool']}: {a['status']}" for a in context.get("actions", [])[-10:]]
-        turns = [f"{t['speaker']}: {t['text'][:500]}" for t in context.get("transcript", [])[-6:]]
-        customer = context.get("customerProfile", {}).get("name")
-        contact = ([f"{key}: {value}" for key, value in customer_details(profile)] + ["Directions: " + maps_link(profile)]
-                   if context.get("customerUid") and profile.get("uid") == context["customerUid"] else [])
-        if not contact and context.get("_phoneCallback"):
-            contact.append("Incoming callback number (unpaired caller): " + context["_phoneCallback"])
-        message.set_content("\n".join([f"Case: {ref}", f"Severity: {case['severity']}", f"Trigger: {reason}",
-            f"Team: {case['route']}", f"Customer: {customer or 'Details not supplied'}",
-            *contact, "Recent transcript:", *turns, "Executed actions:", *actions, "Open the private supervisor console:", link]))
-        return {**await send_message(provider.gateway, message), "priority": "high"}
+        rows = [("Priority", "HIGH PRIORITY / URGENT"), ("Escalation reference", ref), ("Assigned team", case["route"])]
+        if number := case.get("zendeskTicketId"):
+            rows.append(("Zendesk ticket", "#ZD-" + str(number)))
+        links = []
+        if verified:
+            rows.extend(customer_details(profile))
+            if profile.get("phone"):
+                links.append(("Call customer", "tel:" + profile["phone"]))
+            if profile.get("location") or profile.get("address"):
+                links.append(("Directions to customer", maps_link(profile)))
+        elif ani := context.get("_phoneCallback"):
+            rows.append(("Incoming number (unpaired caller)", ani))
+            links.append(("Return call to incoming number", "tel:" + ani))
+        turns = [f"{t['speaker']}: {t['text']}" for t in context.get("transcript", [])
+                 if t["speaker"] in {"agent", "caller"}]
+        rows += [("Customer issue", case.get("summary") or case["route"]),
+                 ("Conversation", "\n".join(turns)), ("Received", case.get("createdAt", ""))]
+        label = ("Open technician case" if reason == "TECHNICAL_SPECIALIST" else "Open supervisor case")
+        primary = (label, link)
+        text = format_receipt(message, "Please contact the customer directly as soon as possible by phone or email.",
+                              rows, links + [primary], None, primary)
+        message.add_attachment(text, subtype="plain", charset="utf-8", filename=ref+"-priority-case.txt")
+        return {**await send_message(provider.gateway, message), "priority": "urgent"}
     if channel == "calendar":
         calendar = os.getenv("GOOGLE_ESCALATION_CALENDAR_ID") or configured("GOOGLE_CALENDAR_ID")
         eid = "ec" + (fingerprint(provider.session, "specialist-callback") if case.get("independent") else fingerprint(provider.session, "callback"))[:28]

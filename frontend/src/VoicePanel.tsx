@@ -60,6 +60,21 @@ function restore(uid: string): Access | null {
     return null;
   }
 }
+function VoiceDiagnosticLog() {
+  const [events, setEvents] = useState<string[]>([]);
+  useEffect(() => {
+    const record = (event: Event) => {
+      const detail = (event as CustomEvent<Record<string, unknown>>).detail;
+      setEvents(prev => [...prev.slice(-255), JSON.stringify(detail)]);
+    };
+    window.addEventListener("vylkor:voice-diagnostic", record);
+    return () => window.removeEventListener("vylkor:voice-diagnostic", record);
+  }, []);
+  return <details><summary>Voice connection events</summary>
+    <pre aria-label="Voice connection events" style={{overflow: "auto", maxHeight: 240}}>{events.join("\n")}</pre>
+  </details>;
+}
+
 export function VoicePanel({
   ref,
   uid,
@@ -479,7 +494,7 @@ export function VoicePanel({
         <aside className="aside-cards">
           <Hotline channels={hotline} card onBrowserCall={() => void startCall()} />
           <section className="card ops-card schedule-quick"><h2><CalendarClock size={19}/> Schedule a call</h2>
-            <p>Have Vylkor call you back at a time you choose.</p>
+            <p>Choose when Vylkor rings in your portal. We’ll email a join link and Calendar invite.</p>
             <button className="text-btn" onClick={onSchedule}>Choose a callback time</button></section>
           <section className="card address-card">
             <MapPin size={20} />
@@ -527,6 +542,7 @@ export function VoicePanel({
                 </li>;
               })}
             </ul>
+            {new URLSearchParams(location.search).get("voiceDiagnostics") === "1" && <VoiceDiagnosticLog />}
             {supervisor && <details>
               <summary>Supervisor diagnostics</summary>
               <label>
@@ -553,7 +569,7 @@ export function VoicePanel({
         </div>
       )}
       <HandoffCard session={session} active={active} onSelect={choose} />
-      {latest && (!session?.forwarding || session.status === "supervisor") && (
+      {latest && !session?.priorityContact?.reference && (
         <div className="handoff-note">
           <ShieldCheck size={20} />
           <div>

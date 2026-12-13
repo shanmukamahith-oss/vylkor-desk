@@ -13,7 +13,7 @@ from fastapi.responses import StreamingResponse
 from . import staff_updates
 from .call_outcomes import service_ticket_id, verified_profile
 from .customer_auth import identity_from_connection, is_supervisor
-from .service import Desk
+from .service import Desk, DeskError
 from .storage import Doc
 
 
@@ -74,12 +74,12 @@ def supervisor_router(desk: Desk) -> APIRouter:
 
     def own_rows(session: Doc) -> list[Doc]:
         record = session.get("escalation")
-        return [inbox_item({**record, "risks": session["risks"], "summary": session["summary"]})] if record else []
+        return [inbox_item({**record, "risks": session["risks"], "summary": record.get("summary") or session["summary"]})] if record else []
 
     @router.get("/inbox")
     async def inbox(request: Request) -> Doc:
         user = await require_staff(request)
-        return {"items": [inbox_item(row) for row in await desk.inbox() if visible_case(row) and can_handle(user,row)]}
+        return {"items": [inbox_item(row) for row in await desk.inbox(technical=not is_supervisor(user)) if visible_case(row) and can_handle(user,row)]}
 
     @router.get("/zendesk-tickets")
     async def booking_tickets(request: Request, after: str = Query("", pattern=r"^(?:VKT-[0-9A-F]{14})?$")) -> Doc:
@@ -99,9 +99,9 @@ def supervisor_router(desk: Desk) -> APIRouter:
 
     @router.get("/inbox/events")
     async def events(request: Request) -> StreamingResponse:
-        await require_staff(request)
+        initial_user = await require_staff(request)
         async def changes() -> AsyncIterator[Doc]:
-            async for rows in desk.watch_inbox():
+            async for rows in desk.watch_inbox(technical=not is_supervisor(initial_user)):
                 try:
                     user = await identity_from_connection(request,desk.store,refresh=True)
                 except HTTPException:
@@ -117,12 +117,12 @@ def supervisor_router(desk: Desk) -> APIRouter:
             row = await desk.escalation_by_reference(ref)
             if not visible_case(row) or not can_handle(user,row):
                 raise KeyError(ref)
-            session = await desk.get(row["sessionId"])
+            session = desk.case_context(await desk.get(row["sessionId"]), ref=ref)
             current = session.get("escalation") or {}
             if current.get("reference") != ref or not can_handle(user,current):
                 raise KeyError(ref)
             return session
-        except KeyError:
+        except (KeyError, DeskError):
             raise HTTPException(404,"Escalation unavailable.") from None
 
     async def detail(session: Doc) -> Doc:
@@ -142,10 +142,11 @@ def supervisor_router(desk: Desk) -> APIRouter:
         async def updates() -> AsyncIterator[Doc]:
             async with aclosing(desk.listen(first["id"])) as stream:
                 async for current in stream:
-                    case = current.get("escalation") or {}
                     try:
+                        current = desk.case_context(current, ref=ref)
+                        case = current["escalation"]
                         staff = await identity_from_connection(request,desk.store,refresh=True)
-                    except HTTPException:
+                    except (HTTPException, DeskError):
                         break
                     if case.get("reference") != ref or not can_handle(staff,case):
                         break

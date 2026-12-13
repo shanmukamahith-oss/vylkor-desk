@@ -79,8 +79,23 @@ export async function connectVoice(options: VoiceOptions, unlocked: ReturnType<t
   let stream: MediaStream | undefined
   let capture: AudioWorkletNode | undefined
   let reportedError = false
+  const measureAcoustics = new URLSearchParams(location.search).get('voiceDiagnostics') === '1'
+  const diagnostics = (kind: string, fields: Record<string, number | string | boolean> = {}) => {
+    const detail = {kind, time: performance.now(), ...fields}
+    performance.mark('vylkor.' + kind, {detail})
+    window.dispatchEvent(new CustomEvent('vylkor:voice-diagnostic', {detail}))
+  }
+  let everReady = false
+  const offlineFrames: ArrayBuffer[] = []
+  let congestedSince = 0
+  let recoveringAudio = false
+  const restoreAudio = () => {
+    if (stopped || recoveringAudio || context.state === 'closed' || context.state === 'running') return
+    recoveringAudio = true
+    void context.resume().catch(() => {}).finally(() => { recoveringAudio = false; acknowledgeAudio() })
+  }
+  const contextChanged = () => { diagnostics('audio-context', {state: context.state}); restoreAudio() }
   let lastServerFrame = performance.now()
-  let openingTimeout: number | undefined
   let heartbeat: number | undefined
   const acknowledgeAudio = () => {
     if (!acknowledged && providerReady && captureReady && outputReady && context.state === 'running'
@@ -101,12 +116,16 @@ export async function connectVoice(options: VoiceOptions, unlocked: ReturnType<t
   const stop = () => {
     if (stopped) return
     stopped = true
+    context.removeEventListener('statechange', contextChanged)
+    document.removeEventListener('visibilitychange', restoreAudio)
+    window.removeEventListener('focus', restoreAudio)
+    window.removeEventListener('pointerdown', restoreAudio)
+    offlineFrames.length = 0
     window.clearTimeout(retryTimer)
     firstHandshakeCancel?.()
     activeAudio.delete(stop)
     options.signal?.removeEventListener('abort', stop)
     window.clearInterval(heartbeat)
-    window.clearTimeout(openingTimeout)
     clear()
     if (capture) {
       capture.port.onmessage = null
@@ -147,7 +166,12 @@ export async function connectVoice(options: VoiceOptions, unlocked: ReturnType<t
     activeAudio.add(stop)
     options.signal?.addEventListener('abort', stop, {once: true})
     if (options.signal?.aborted) { stop(); throw new DOMException('Call cancelled.', 'AbortError') }
+    context.addEventListener('statechange', contextChanged)
+    document.addEventListener('visibilitychange', restoreAudio)
+    window.addEventListener('focus', restoreAudio)
+    window.addEventListener('pointerdown', restoreAudio)
     await unlocked.resumed
+    diagnostics('audio-context', {state: context.state})
     // Request access before opening a metered connection.
     stream = await navigator.mediaDevices.getUserMedia({ audio: {
       channelCount: 1, noiseSuppression: true,
@@ -163,6 +187,8 @@ export async function connectVoice(options: VoiceOptions, unlocked: ReturnType<t
     playback = new AudioWorkletNode(context, 'vylkor-pcm-playback', {numberOfInputs: 0, outputChannelCount: [1]})
     playback.connect(output)
     playback.port.onmessage = ({data}) => {
+      if (data.underrunMs !== undefined) diagnostics('playback-underrun', {ms: data.underrunMs, targetMs: data.targetMs})
+      if (data.overflow) diagnostics('playback-overflow')
       if (data.idle) {
         playing = false
         if (!stopped) options.onState?.('listening')
@@ -174,7 +200,11 @@ export async function connectVoice(options: VoiceOptions, unlocked: ReturnType<t
         outputReady = true
         acknowledgeAudio()
       }
-      if (!stopped && Number.isFinite(data.cutoffMs)) options.onCutoff?.(data.cutoffMs)
+      if (Number.isFinite(data.firstRenderedAt)) diagnostics('first-rendered', {audioTime: data.firstRenderedAt})
+      if (!stopped && Number.isFinite(data.cutoffMs)) {
+        diagnostics('interrupt-to-silence', {ms: data.cutoffMs})
+        options.onCutoff?.(data.cutoffMs)
+      }
     }
     output.connect(outputMeter).connect(context.destination)
     capture = new AudioWorkletNode(context, 'vylkor-capture-16k')
@@ -186,13 +216,18 @@ export async function connectVoice(options: VoiceOptions, unlocked: ReturnType<t
     address.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:'
     let ws: WebSocket
     let nextMeter = 0
+    let lastMeasuredSpeech = -1
     capture.port.onmessage = ({ data: frame }: MessageEvent<{pcm: ArrayBuffer; end: number}>) => {
       const data = frame.pcm
       if (!captureReady && data.byteLength) {
         captureReady = true
         acknowledgeAudio()
       }
-      if (stopped || muted) return
+      if (stopped) return
+      if (muted) {
+        if (ready && ws?.readyState === WebSocket.OPEN) ws.send(new ArrayBuffer(data.byteLength))
+        return
+      }
       const pcm = new Int16Array(data)
       let squares = 0
       for (const sample of pcm) squares += (sample / 32768) ** 2
@@ -200,6 +235,13 @@ export async function connectVoice(options: VoiceOptions, unlocked: ReturnType<t
       // Level metering is observational. Every captured 20ms frame reaches Gemini;
       // only the provider's speech detector decides whether the caller interrupted.
       const frameTime = frame.end
+      if (measureAcoustics) {
+        if (rms > Math.max(.024, noiseFloor * 3)) lastMeasuredSpeech = frameTime
+        else if (lastMeasuredSpeech >= 0 && frameTime - lastMeasuredSpeech >= .20) {
+          diagnostics('mic-speech-end', {audioTime: lastMeasuredSpeech})
+          lastMeasuredSpeech = -1
+        }
+      }
       quietWindow.push(rms)
       if (quietWindow.length > 80) quietWindow.shift()
       if (frameTime >= nextNoiseEstimate && quietWindow.length >= 5) {
@@ -214,9 +256,18 @@ export async function connectVoice(options: VoiceOptions, unlocked: ReturnType<t
         nextMeter = now + 60
       }
       // Capture and hardware playback must both be ready before metered admission.
-      if (!ready || !ws || ws.readyState !== WebSocket.OPEN) return
-      if (ws.bufferedAmount > 64000) { ws.close(4000, 'Slow transport'); return }
-      ws.send(data)
+      if (!ready || !ws || ws.readyState !== WebSocket.OPEN) {
+        if (everReady) {
+          offlineFrames.push(data)
+          if (offlineFrames.length > 250) offlineFrames.shift()
+        }
+        return
+      }
+      if (ws.bufferedAmount > 32000 * 5) {
+        if (!congestedSince) congestedSince = now
+        if (now - congestedSince > 45000) ws.close(4000, 'Transport stalled')
+      } else congestedSince = 0
+      if (ws.readyState === WebSocket.OPEN) ws.send(data)
     }
     await new Promise<void>((resolve, reject) => {
       let failures = 0
@@ -230,30 +281,40 @@ export async function connectVoice(options: VoiceOptions, unlocked: ReturnType<t
       }
       function attach() {
         if (stopped) return
-        ws = new WebSocket(address)
+        const current = new WebSocket(address)
+        ws = current
+        diagnostics('socket-created', {recovery: everReady})
         socket = ws
         ws.binaryType = 'arraybuffer'
         acknowledged = false
         providerReady = false
         ready = false
-        const timeout = window.setTimeout(() => { if (ws.readyState < WebSocket.CLOSING) ws.close(4000) }, 35000)
+        const timeout = window.setTimeout(() => { if (current.readyState < WebSocket.CLOSING) current.close(4000, 'Setup timeout') }, 45000)
         ws.onopen = () => ws.send(JSON.stringify(
           {type: 'auth', sessionId: options.sessionId, token: options.token, audioHandshake: 1, clientId}))
         ws.onmessage = ({ data }: MessageEvent<string | ArrayBuffer>) => {
+          if (current !== socket || stopped) return
           lastServerFrame = performance.now()
           if (typeof data !== 'string') { play(data); return }
-          let event: Partial<Omit<VoiceToolEvent, 'type'>> & { type?: string; source?: string; message?: string; resumed?: boolean; ms?: number; turn?: number }
+          let event: Partial<Omit<VoiceToolEvent, 'type'>> & { type?: string; source?: string; voice?: string; message?: string; resumed?: boolean; ms?: number; turn?: number }
           try { event = JSON.parse(data) } catch { return }
-          if (event.type === 'setup_complete') {
+          if (event.type === 'ping') {
+            if (current.readyState === WebSocket.OPEN) current.send(JSON.stringify({type: 'pong'}))
+          } else if (event.type === 'provider_reconnecting' || event.type === 'provider_resumed') {
+            diagnostics(event.type)
+          } else if (event.type === 'setup_complete') {
             providerReady = true
             acknowledgeAudio()
           } else if (event.type === 'ready') {
             ready = true
-            if (!event.resumed) openingTimeout = window.setTimeout(() => { if (ws.readyState === WebSocket.OPEN) ws.close(4000, 'Restarting audio') }, 35000)
+            everReady = true
+            congestedSince = 0
+            for (const frame of offlineFrames.splice(0)) current.send(frame)
+            diagnostics('ready', {resumed: !!event.resumed, voice: event.voice || ''})
             heartbeat = window.setInterval(() => {
               if (ws.readyState !== WebSocket.OPEN || stopped) return
-              if (performance.now() - lastServerFrame > 35000) {
-                ws.close(4000)
+              if (performance.now() - lastServerFrame > 45000) {
+                ws.close(4000, 'Heartbeat timeout')
                 return
               }
               ws.send(JSON.stringify({ type: 'ping' }))
@@ -263,11 +324,16 @@ export async function connectVoice(options: VoiceOptions, unlocked: ReturnType<t
             accept()
           } else if (event.type === 'clear' && event.source === 'gemini-interrupted') {
             clear(context.currentTime)
+            diagnostics('native-interrupt')
             blocked = true
             options.onState?.('interrupted')
           } else if (event.type === 'audio_start') {
-            window.clearTimeout(openingTimeout)
+            diagnostics('native-audio-start', {source: event.source || '', voice: event.voice || ''})
+            if (measureAcoustics) outputMeter?.port.postMessage({nextGeneration: true})
+            playback?.port.postMessage({start: true})
             blocked = false
+          } else if (event.type === 'audio_end') {
+            playback?.port.postMessage({end: true})
           } else if (event.type === 'model_latency' && typeof event.ms === 'number') {
             options.onModelLatency?.(event.ms)
           } else if (event.type === 'model_audio_latency' && typeof event.ms === 'number' && (event.turn ?? 0) > 0) {
@@ -277,9 +343,11 @@ export async function connectVoice(options: VoiceOptions, unlocked: ReturnType<t
           } else if (event.type === 'latency' && typeof event.ms === 'number') {
             options.onLatency?.(event.ms)
           } else if (event.type === 'caller_turn') {
+            diagnostics('caller-turn')
             options.onCallerTurn?.()
           } else if ((event.type === 'tool_started' || event.type === 'tool_completed') &&
                      typeof event.name === 'string' && typeof event.callId === 'string') {
+            diagnostics(event.type, {name: event.name})
             options.onToolEvent?.({ ...event, type: event.type, name: event.name, callId: event.callId })
           } else if (event.type === 'notice') {
             if (event.message) options.onNotice?.(event.message)
@@ -295,15 +363,15 @@ export async function connectVoice(options: VoiceOptions, unlocked: ReturnType<t
         ws.onerror = () => { /* onclose supplies the final transport status */ }
         ws.onclose = ev => {
           window.clearTimeout(timeout)
-          window.clearTimeout(openingTimeout)
+          diagnostics('socket-close', {code: ev.code, intentional: stopped, reason: ev.reason.slice(0, 60)})
+          if (current !== socket || stopped) return
           window.clearInterval(heartbeat)
           ready = false
-          if (stopped) return
-          clear()
-          if (ev.code !== 1008 && ev.code !== 1000 && failures < 6) {
+          playback?.port.postMessage({end: true})
+          if (ev.code !== 1008 && failures < 6) {
             failures++
-            options.onState?.('connecting')
-            options.onNotice?.('Reconnecting to your saved call…')
+            if (!everReady) options.onState?.('connecting')
+            if (failures >= 3) options.onNotice?.('Restoring your connection…')
             retryTimer = window.setTimeout(attach, Math.min(6000, 350 * 2 ** (failures - 1)))
             return
           }

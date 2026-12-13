@@ -14,12 +14,12 @@ def before_model_callback(callback_context, llm_request):
         return callback_context.get_variable("vylkor_voice_locale", "") or "en"
 
     menus = {
-        "en": "One, home appliances issue. Two, track an already registered complaint. Three, book a technical visit. Four, smart diagnosis and soft reset. Five, connect with a technical specialist. Six, connect with a supervisor. Seven, repeat the options menu.",
-        "hi": "एक, उपकरण की समस्या। दो, दर्ज शिकायत की स्थिति। तीन, घर पर जाँच का समय लें। चार, उपकरण की जाँच और दोबारा चालू करना। पाँच, तकनीकी विशेषज्ञ से बात करें। छह, पर्यवेक्षक से बात करें। सात, विकल्प फिर सुनें।",
-        "ta": "ஒன்று, வீட்டு சாதனப் பிரச்சினை. இரண்டு, புகாரின் நிலை. மூன்று, தொழில்நுட்பர் வருகையைப் பதிவு செய்ய. நான்கு, சாதனத்தைச் சோதித்து மீண்டும் இயக்க. ஐந்து, தொழில்நுட்ப நிபுணரிடம் பேச. ஆறு, மேற்பார்வையாளரிடம் பேச. ஏழு, தேர்வுகளை மீண்டும் கேட்க.",
-        "te": "ఒకటి, ఇంటి పరికరం సమస్య. రెండు, ఫిర్యాదు స్థితి తెలుసుకోవడానికి. మూడు, నిపుణుడి సందర్శన కోసం. నాలుగు, పరికరాన్ని పరీక్షించి మళ్లీ ప్రారంభించడానికి. ఐదు, సాంకేతిక నిపుణుడితో మాట్లాడడానికి. ఆరు, పర్యవేక్షకుడితో మాట్లాడడానికి. ఏడు, ఎంపికలు మళ్లీ వినడానికి.",
-        "kn": "ಒಂದು, ಗೃಹೋಪಕರಣದ ಸಮಸ್ಯೆ. ಎರಡು, ದೂರಿನ ಸ್ಥಿತಿ. ಮೂರು, ತಂತ್ರಜ್ಞರ ಭೇಟಿಗೆ ಸಮಯ. ನಾಲ್ಕು, ಸಾಧನದ ತಪಾಸಣೆ ಮತ್ತು ಮರುಚಾಲನೆ. ಐದು, ತಜ್ಞರೊಂದಿಗೆ ಮಾತನಾಡಿ. ಆರು, ಮೇಲ್ವಿಚಾರಕರೊಂದಿಗೆ ಮಾತನಾಡಿ. ಏಳು, ಆಯ್ಕೆಗಳನ್ನು ಮತ್ತೆ ಕೇಳಿ.",
-        "ml": "ഒന്ന്, വീട്ടുപകരണത്തിലെ പ്രശ്നം. രണ്ട്, പരാതിയുടെ സ്ഥിതി. മൂന്ന്, സാങ്കേതിക വിദഗ്ധന്റെ സന്ദർശനം. നാല്, ഉപകരണം പരിശോധിച്ച് വീണ്ടും പ്രവർത്തിപ്പിക്കാൻ. അഞ്ച്, വിദഗ്ധനുമായി സംസാരിക്കാൻ. ആറ്, മേൽനോട്ടക്കാരനുമായി സംസാരിക്കാൻ. ഏഴ്, തിരഞ്ഞെടുപ്പുകൾ വീണ്ടും കേൾക്കാൻ.",
+        "en": "One, home appliances issue. Two, track an already registered complaint. Three, book a technical visit. Four, smart diagnosis and soft reset. Five, request urgent follow-up from a technical specialist. Six, request urgent follow-up from a supervisor. Seven, repeat the options menu.",
+        "hi": "एक, उपकरण की समस्या। दो, दर्ज शिकायत की स्थिति। तीन, घर पर जाँच का समय लें। चार, उपकरण की जाँच और दोबारा चालू करना। पाँच, तकनीकी विशेषज्ञ से तत्काल संपर्क का अनुरोध करें। छह, पर्यवेक्षक से तत्काल संपर्क का अनुरोध करें। सात, विकल्प फिर सुनें।",
+        "ta": "ஒன்று, வீட்டு சாதனப் பிரச்சினை. இரண்டு, புகாரின் நிலை. மூன்று, தொழில்நுட்பர் வருகையைப் பதிவு செய்ய. நான்கு, சாதனத்தைச் சோதித்து மீண்டும் இயக்க. ஐந்து, தொழில்நுட்ப நிபுணர் அவசரமாகத் தொடர்புகொள்ளக் கோர. ஆறு, மேற்பார்வையாளர் அவசரமாகத் தொடர்புகொள்ளக் கோர. ஏழு, தேர்வுகளை மீண்டும் கேட்க.",
+        "te": "ఒకటి, ఇంటి పరికరం సమస్య. రెండు, ఫిర్యాదు స్థితి తెలుసుకోవడానికి. మూడు, నిపుణుడి సందర్శన కోసం. నాలుగు, పరికరాన్ని పరీక్షించి మళ్లీ ప్రారంభించడానికి. ఐదు, సాంకేతిక నిపుణుడు అత్యవసరంగా సంప్రదించాలని కోరడానికి. ఆరు, పర్యవేక్షకుడు అత్యవసరంగా సంప్రదించాలని కోరడానికి. ఏడు, ఎంపికలు మళ్లీ వినడానికి.",
+        "kn": "ಒಂದು, ಗೃಹೋಪಕರಣದ ಸಮಸ್ಯೆ. ಎರಡು, ದೂರಿನ ಸ್ಥಿತಿ. ಮೂರು, ತಂತ್ರಜ್ಞರ ಭೇಟಿಗೆ ಸಮಯ. ನಾಲ್ಕು, ಸಾಧನದ ತಪಾಸಣೆ ಮತ್ತು ಮರುಚಾಲನೆ. ಐದು, ತಾಂತ್ರಿಕ ತಜ್ಞರು ತುರ್ತಾಗಿ ಸಂಪರ್ಕಿಸಲು ಕೋರಲು. ಆರು, ಮೇಲ್ವಿಚಾರಕರು ತುರ್ತಾಗಿ ಸಂಪರ್ಕಿಸಲು ಕೋರಲು. ಏಳು, ಆಯ್ಕೆಗಳನ್ನು ಮತ್ತೆ ಕೇಳಿ.",
+        "ml": "ഒന്ന്, വീട്ടുപകരണത്തിലെ പ്രശ്നം. രണ്ട്, പരാതിയുടെ സ്ഥിതി. മൂന്ന്, സാങ്കേതിക വിദഗ്ധന്റെ സന്ദർശനം. നാല്, ഉപകരണം പരിശോധിച്ച് വീണ്ടും പ്രവർത്തിപ്പിക്കാൻ. അഞ്ച്, സാങ്കേതിക വിദഗ്ധൻ അടിയന്തരമായി ബന്ധപ്പെടാൻ അഭ്യർത്ഥിക്കുക. ആറ്, മേൽനോട്ടക്കാരൻ അടിയന്തരമായി ബന്ധപ്പെടാൻ അഭ്യർത്ഥിക്കുക. ഏഴ്, തിരഞ്ഞെടുപ്പുകൾ വീണ്ടും കേൾക്കാൻ.",
     }
 
     def menu_response(welcome=False):
@@ -32,7 +32,7 @@ def before_model_callback(callback_context, llm_request):
     def continue_with_model(recorded=True):
         if llm_request.config is not None:
             # Only platform events may record a transcript or close a connected service call.
-            hidden = ["record_call_turn", "prepare_phone_transfer", "end_phone_call", "end_session"]
+            hidden = ["record_call_turn", "end_phone_call", "end_session"]
             if not recorded:
                 hidden += ["create_ticket", "book_technician_visit", "escalate_to_supervisor", "diagnose_or_reset_appliance", "schedule_callback"]
             for name in hidden:
@@ -52,7 +52,7 @@ def before_model_callback(callback_context, llm_request):
     def verified_handoff(data):
         # MCP clients may preserve structuredContent or wrap the same object as JSON text.
         if isinstance(data, dict):
-            if any(key in data for key in ("queue", "verifiedAccount", "callerConnected", "transferStatus")):
+            if any(key in data for key in ("queue", "verifiedAccount", "callerConnected")):
                 return data
             for key in ("text_output", "structuredContent", "structured_content", "output", "result", "response", "data", "content", "text"):
                 if key in data:
@@ -83,18 +83,6 @@ def before_model_callback(callback_context, llm_request):
         if raw == "record_call_turn" and result.get("endRequested") and result.get("farewell"):
             return LlmResponse.from_parts([Part.from_function_call(tool("end_phone_call"), {}),
                                            Part.from_end_session(reason="Caller said goodbye")])
-        if raw == "record_call_turn" and result.get("prepareTransfer") in ("specialist", "supervisor"):
-            return LlmResponse.from_parts([Part.from_function_call(tool("prepare_phone_transfer"), {})])
-        if raw == "prepare_phone_transfer":
-            destination = str(result.get("destination") or "")
-            if result.get("transferStatus") == "transfer_requested" and re.fullmatch(r"\+[1-9][0-9]{7,14}", destination):
-                transfer = {"phoneNumber":destination}
-                callback_context.set_variable("telephonyTransferCall", transfer)
-                return LlmResponse.from_parts([Part.from_function_call("end_session", {
-                    "reason":"Caller requested a blind transfer to " + str(result.get("target") or "staff"),
-                    "session_escalated":True, "params":{"telephonyTransferCall":transfer}})])
-            return tell_model("The direct transfer did not start. Use only the verified email or case routing receipt "
-                              "and do not promise a phone callback.")
         if result.get("queue"):
             callback_context.set_variable("vylkor_waiting", True)
         if raw == "get_phone_handoff" and quiet:
@@ -115,7 +103,7 @@ def before_model_callback(callback_context, llm_request):
                 hint += " Current service time in India: " + str(result["serviceTimeIST"]) + "."
             if result.get("callbackReceipt"):
                 receipt = result["callbackReceipt"]
-                hint += " A callback has already been booked this turn. Confirm once using the verified time, email delivery, and in-app ringing: " + json.dumps(receipt, ensure_ascii=False)
+                hint += " The callback is booked. Confirm the verified local time once. It rings in the portal with an instant ready email and one-tap join; the booking email contains the Calendar invite. Use the actual email delivery state: " + json.dumps(receipt, ensure_ascii=False)
             if result.get("callbackError"):
                 hint += " Callback not confirmed: " + str(result["callbackError"]) + ". Ask only for the missing information."
             if result.get("requestedSlotIST"):
@@ -128,14 +116,22 @@ def before_model_callback(callback_context, llm_request):
             if result.get("selectedOption"):
                 hint += " The verified customer selected menu option " + str(result["selectedOption"]) + ". Start just that workflow now."
             if result.get("conferenceUnavailable"):
-                hint += " A three-way conference cannot be added to this call. Offer a blind transfer or staff email; wait for the caller's choice."
+                hint += " Explain how urgent direct follow-up works and stay on the line to help."
             if result.get("offerHumanChoice"):
-                hint += (" Apologize and ask in their language whether they prefer a live technical specialist, a supervisor,"
-                         " or to stay with you. Do not redial or claim a connection until they choose.")
-            if result.get("queue") and result.get("confirmation"):
-                hint += " Actual service receipt: " + str(result["confirmation"])[:550] + "."
+                hint += (" Apologize and ask in their language whether they prefer urgent follow-up by a technical specialist, a supervisor,"
+                         " or further assistance here. Stay available.")
+            if result.get("queue") and (result.get("announcePriority") or raw == "escalate_to_supervisor"):
+                facts = {key:result.get(key) for key in ("reference", "queue", "priority", "routing", "zendeskTicketId",
+                         "supervisorAlertAccepted", "customerAlertAccepted", "verifiedAccount", "directContactAvailable")}
+                hint += (" This service escalation already exists. Respond naturally once in the locked language. "
+                         "Apologize briefly. State high priority/urgent and the exact ESC reference; explain that staff "
+                         "will follow up directly as soon as possible by phone or email if directContactAvailable is true. "
+                         "If contact details are unavailable, offer to pair the caller's portal profile for direct follow-up. Describe each email as sent only "
+                         "if its corresponding Accepted flag is true. If the customer is unpaired, offer verification for "
+                         "a personal email and give the case reference. Ask what else they need. Keep this call open. "
+                         "Verified service facts: " + json.dumps(facts, ensure_ascii=False))
             elif result.get("queue"):
-                hint += " The handoff has already been announced. Give general help or check status when asked."
+                hint += " The urgent case remains open. Respond to the new question without repeating the previous notice."
             instruction.parts.append(Part.from_text(hint))
         return continue_with_model()
 
@@ -161,7 +157,7 @@ def before_model_callback(callback_context, llm_request):
     for part in last_parts:
         if last.removeprefix("pending:") != current or part.function_response is None:
             continue
-        for raw in ("record_call_turn", "get_phone_handoff", "escalate_to_supervisor", "prepare_phone_transfer"):
+        for raw in ("record_call_turn", "get_phone_handoff", "escalate_to_supervisor"):
             if part.function_response.name in (raw, tool(raw)):
                 return deliver(verified_handoff(part.function_response.response), raw)
         if callback_context.get_variable("vylkor_last_turn", "").startswith("pending:"):

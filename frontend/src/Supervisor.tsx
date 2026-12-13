@@ -73,7 +73,7 @@ function ZendeskTickets({ cases }: { cases: HandoffItem[] }) {
 const detailPath = (ref: string) =>
   "/api/supervisor/escalations/" + encodeURIComponent(ref);
 export default function Supervisor({ initialRef, technician = false, onWaiting }: {
-  initialRef: string; technician?: boolean; onWaiting?: (reference: string) => void;
+  initialRef: string; technician?: boolean; onWaiting?: (item: HandoffItem | null) => void;
 }) {
   const [rows, setRows] = useState<HandoffItem[]>([]),
     [selected, setSelected] = useState(initialRef),
@@ -187,7 +187,7 @@ export default function Supervisor({ initialRef, technician = false, onWaiting }
   useEffect(() => { setReply(""); }, [selected]);
   const incoming = rows.find((r) => r.ref === selected && r.status === "waiting")
     ?? rows.find((r) => r.status === "waiting");
-  useEffect(() => { onWaiting?.(incoming?.ref || ""); }, [incoming?.ref, onWaiting]);
+  useEffect(() => { onWaiting?.(incoming || null); }, [incoming, onWaiting]);
   useEffect(() => {
     let mounted = true;
     const arm = () => {
@@ -318,6 +318,7 @@ export default function Supervisor({ initialRef, technician = false, onWaiting }
           <BellRing size={20} />
           <div>
             <strong>New case for review</strong>
+            {incoming.priority === "urgent" && <span className="priority-badge">HIGH PRIORITY · URGENT</span>}
             <p>
               {incoming.route} · {incoming.ref}
             </p>
@@ -346,6 +347,7 @@ export default function Supervisor({ initialRef, technician = false, onWaiting }
                     onClick={() => setSelected(r.ref)}
                   >
                     <strong>{r.route || "Service desk"}</strong>
+                    {r.priority === "urgent" && <span className="priority-badge">HIGH PRIORITY · URGENT</span>}
                     <small>
                       {r.ref} · {r.status}
                     </small>
@@ -377,6 +379,7 @@ export default function Supervisor({ initialRef, technician = false, onWaiting }
             <>
               <div className="case-title">
                 <strong>{detail.item.route || "Service desk"}</strong>
+                {detail.item.priority === "urgent" && <span className="priority-badge">HIGH PRIORITY · URGENT</span>}
                 <span className="status-pill">{detail.item.status}</span>
               </div>
               <p>{detail.item.ref}</p>

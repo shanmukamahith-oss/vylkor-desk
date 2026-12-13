@@ -27,7 +27,7 @@ TOOLSET_TITLE = "Vylkor Desk tools"
 LANGUAGES = ["en-US", "en-IN", "hi-IN", "ta-IN", "te-IN", "mr-IN", "kn-IN", "ml-IN"]
 TOOL_NAMES = ("record_call_turn", "lookup_caller_profile", "create_ticket", "get_ticket_status", "book_technician_visit",
               "diagnose_or_reset_appliance", "escalate_to_supervisor", "get_phone_handoff", "end_phone_call",
-              "prepare_phone_transfer", "record_first_contact_fix", "schedule_callback")
+              "record_first_contact_fix", "schedule_callback")
 INSTRUCTIONS = SERVICE_PERSONA + """
 On this telephone channel the platform records each completed caller turn and supplies current IST, menu and account
 state. Private account actions require the six-digit code from the caller's own signed-in Vylkor profile. Never speak
@@ -37,10 +37,11 @@ For a requested field visit invoke book_technician_visit with confirm=true once 
 Look up complaints with get_ticket_status; use diagnose_or_reset_appliance for devices. Explicitly requested resets
 may execute; a request for diagnosis alone does not authorize a reset. Confirm a first-contact fix only when the
 caller confirms service was restored. Respect the verified refund and safety escalation policies.
-The platform executes record_call_turn, prepare_phone_transfer, end_phone_call and end_session. Never claim a
-connection or pickup. Three-way conferencing and cellular outbound callbacks are unavailable on this channel.
-When asked to add a third party, explain the two available options in the caller's language: an existing-call
-blind transfer or an emailed follow-up. Ask which they prefer. The app callback rings the portal and sends email.
+The platform records caller turns and ends a telephone session only on goodbye or actual disconnection.
+Option 5 requests urgent technical specialist contact. Option 6 requests urgent supervisor contact. Confirm
+the saved priority and service reference, offer direct follow-up by phone or email, and continue helping.
+Use only the recorded delivery results. For an unpaired caller, explain how to verify the portal profile when
+a customer email is needed. Never give a caller staff contact details or claim anyone has joined the line.
 Use your own words for dialogue, including partial failures. Avoid filler or repeating the menu after welcome.
 """
 AFTER = Path(__file__).with_name("cx_after_tool.py").read_text()
@@ -49,10 +50,8 @@ LANGUAGE_CONFIG = {"defaultLanguageCode": LANGUAGES[0], "enableMultilingualSuppo
 AUDIO_CONFIG = {"bargeInConfig": {"bargeInAwareness": True, "disableBargeIn": False}, "inactivityTimeout": "20s",
                 "synthesizeSpeechConfigs": {lang: {"voice": lang + "-Chirp3-HD-Kore"} for lang in LANGUAGES}}
 VARIABLES = {"telephony-caller-id": "STRING", "vylkor_last_turn": "STRING", "vylkor_waiting": "BOOLEAN", "vylkor_last_handoff": "STRING", "vylkor_last_message": "STRING", "vylkor_tool_receipt": "STRING"}
-VARIABLES.update(vylkor_menu_announced="BOOLEAN", vylkor_voice_locale="STRING", escalationMessage="STRING")
-VARIABLE_CONFIG = [{"name": k, "schema": {"type": v}} for k, v in VARIABLES.items()] + [
-    {"name": "telephonyTransferCall", "schema": {"type": "OBJECT", "properties": {"phoneNumber": {"type": "STRING"}}}}
-]
+VARIABLES.update(vylkor_menu_announced="BOOLEAN", vylkor_voice_locale="STRING")
+VARIABLE_CONFIG = [{"name": k, "schema": {"type": v}} for k, v in VARIABLES.items()]
 DEFAULTS = {"languageSettings": LANGUAGE_CONFIG, "audioProcessingConfig": AUDIO_CONFIG,
             "loggingSettings": {"conversationLoggingSettings": {"disableConversationLogging": True}},
             "variableDeclarations": VARIABLE_CONFIG}
@@ -105,7 +104,8 @@ def app_resources(ces: Ces, project: str, phase: str) -> tuple[dict, dict]:
     if app.get("displayName") != TITLE:
         raise RuntimeError("Existing app ID has a different display name.")
     if phase in {"app", "version", "tools"}:
-        merged_variables = {var["name"]: var for var in app.get("variableDeclarations", [])}
+        merged_variables = {var["name"]: var for var in app.get("variableDeclarations", [])
+                            if var["name"] not in {"telephonyTransferCall", "escalationMessage", "PHONE_GATEWAY_TRANSFER"}}
         merged_variables.update({var["name"]: var for var in VARIABLE_CONFIG})
         audio = {**app.get("audioProcessingConfig", {}), **AUDIO_CONFIG}
         updates = {"languageSettings": LANGUAGE_CONFIG, "audioProcessingConfig": audio,
@@ -152,7 +152,7 @@ def runtime_behavior(catalog: list) -> tuple[str, list[dict], list[dict]]:
     before = BEFORE.replace(placeholder, replacement)
     after = AFTER.replace(placeholder, replacement)
     instruction = re.sub(r"\b(" + "|".join(TOOL_NAMES) + r")\b", lambda match: selected[match[0]], INSTRUCTIONS)
-    return (instruction, [{"pythonCode": before, "description": "Record caller turns, apply verified native transfers, and close finished calls."}],
+    return (instruction, [{"pythonCode": before, "description": "Record caller turns, report verified urgent service cases, and close finished calls."}],
             [{"pythonCode": after, "description": "Save the actual service receipt for the current turn."}])
 
 

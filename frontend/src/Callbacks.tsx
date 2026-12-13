@@ -36,14 +36,14 @@ export function ScheduleCall({ email, phone, onSaved, onAlerts, alertsEnabled }:
     setBusy(true);
     try {
       await request("/api/callbacks", { data: { ...body, requestId: attempt.current.id } });
-      setConfirmation("Callback scheduled for " + visitTime(body.slot) + ". Check My tickets & bookings for updates.");
+      setConfirmation("Callback scheduled for " + visitTime(body.slot) + ". Your portal will ring and we’ll email a join link and Calendar invite.");
       attempt.current = { key: "", id: "" };
       setSlot(""); setIssue(""); onSaved();
     } catch (err) { setError(errorMessage(err)); }
     finally { setBusy(false); }
   }
   return <>
-    <div className="page-intro"><h1>Schedule a call</h1><p>Choose when Vylkor Desk should ring you about your appliance.</p></div>
+    <div className="page-intro"><h1>Schedule a call</h1><p>Choose when Vylkor Desk should ring inside your portal about your appliance.</p></div>
     <div className="ops-columns"><form className="card ops-card ops-form" onSubmit={submit}>
       <h2><CalendarClock size={20}/> Callback details</h2>
       <SlotField value={slot} onChange={setSlot}/>
@@ -55,12 +55,12 @@ export function ScheduleCall({ email, phone, onSaved, onAlerts, alertsEnabled }:
       <label>Issue summary<textarea required minLength={2} maxLength={600} rows={3} value={issue} onChange={e => setIssue(e.target.value)}
         placeholder="What would you like help with?"/></label>
       <div className="ops-field-row"><label>Confirmation email<input type="email" readOnly value={email}/></label>
-        <label>Callback number<input type="tel" readOnly value={phone}/></label></div>
+        <label>Registered phone<input type="tel" readOnly value={phone}/></label></div>
       {error && <p className="error-text" role="alert">{error}</p>}
       {confirmation && <p className="success-note" role="status">{confirmation}</p>}
       <button className="primary-btn" disabled={busy}><CalendarClock size={16}/>{busy ? "Scheduling…" : "Schedule callback"}</button>
     </form><aside className="card ops-card"><h2><BellRing size={20}/> When it’s time</h2>
-      <p>Keep the portal open to receive the incoming call here. The ready email also links to your scheduled call.</p>
+      <p>Keep the portal open to hear it ring. At the scheduled time, we’ll also email you a one-tap join link and a Calendar invite.</p>
       <button className="neutral-btn" onClick={onAlerts} disabled={alertsEnabled}><Volume2 size={16}/>
         {alertsEnabled ? "Sound alerts enabled" : "Enable sound & browser alerts"}</button>
     </aside></div>

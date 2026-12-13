@@ -44,11 +44,13 @@ def calendar_text(value: str) -> str:
     return value.replace("\\", "\\\\").replace("\r", "").replace("\n", "\\n").replace(",", "\\,").replace(";", "\\;")
 
 
-def calendar_file(ref: str, start: datetime, end: datetime, title: str, location: str, description: str) -> bytes:
+def calendar_file(ref: str, start: datetime, end: datetime, title: str, location: str, description: str,
+                  *, sequence: int | None = None) -> bytes:
     def stamp(value: datetime) -> str:
         return value.astimezone(UTC).strftime("%Y%m%dT%H%M%SZ")
     lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Vylkor Desk//Service Visit//EN", "CALSCALE:GREGORIAN",
              "BEGIN:VEVENT", f"UID:{ref}@vylkor-desk", "DTSTAMP:" + stamp(datetime.now(UTC)),
+             *([f"SEQUENCE:{sequence}"] if sequence is not None else []),
              "DTSTART:" + stamp(start), "DTEND:" + stamp(end), "SUMMARY:" + calendar_text(title),
              "DESCRIPTION:" + calendar_text(description), "LOCATION:" + calendar_text(location), "END:VEVENT", "END:VCALENDAR"]
     folded = []
@@ -109,7 +111,7 @@ def message_headers(message: EmailMessage, recipient: str, subject: str, message
         # Zendesk suspends inbound mail whose Reply-To is one of its own support addresses.
         # The bracketed provider marker in both bodies associates the support CC with this ticket.
         message["Reply-To"] = mailbox(OPERATIONS_CC)
-    elif customer and re.fullmatch(r"[a-z0-9][a-z0-9-]*", tenant := os.getenv("ZENDESK_SUBDOMAIN", "")):
+    elif customer and re.fullmatch(r"[a-z0-9][a-z0-9-]*", tenant := (os.getenv("ZENDESK_SUBDOMAIN") or "hcltechnologies-17985")):
         copies.append(f"support@{tenant}.zendesk.com")
     seen = set() if len(copies) > 1 else {recipient.casefold()}
     cc = []
@@ -310,12 +312,9 @@ async def send_customer_escalation(gateway: Gateway, session: str, case: JSON, c
     tid = outputs.get("ticket", {}).get("ticketId") or (proof["zendeskExternalId"] if proof.get("zendeskExternalId", "").startswith("VKT-") else "")
     if tid:
         rows.append(("Firestore ticket", tid))
-    forward = context.get("forwarding") or {}
-    if forward and forward.get("queue") == case["route"]:
-        rows.append(("Forwarding requested", forward.get("target", "").title()))
-    if not closing and (phone := context.get("_routePhone") or context.get("_forwardPhone")):
-        rows.append(("Direct phone for " + case["route"], phone))
-    rows.append(("Outcome", case.get("outcome") or "Handoff requested; the assigned team has your case."))
+    if not closing:
+        rows.extend([("Priority", "HIGH PRIORITY / URGENT"), ("Issue summary", case.get("summary") or case["route"])])
+    rows.append(("Outcome", case.get("outcome") or "Assigned for urgent direct follow-up."))
     links = [("Open Zendesk ticket #ZD-" + thread.number, proof["customerUrl"])] if thread else []
     if profile.get("location") or profile.get("address"):
         links.append(("Service address on Google Maps", maps_link(profile)))
@@ -324,14 +323,14 @@ async def send_customer_escalation(gateway: Gateway, session: str, case: JSON, c
     if calendar := booking.get("publish_visit_reference", {}).get("url") or booking.get("book_dispatch", {}).get("htmlLink"):
         links.append(("Calendar event", calendar))
     msg = EmailMessage()
-    subject = "Your Vylkor Desk service summary" if closing else "Your Vylkor Desk handoff confirmation"
+    subject = "Your Vylkor Desk service summary" if closing else "HIGH PRIORITY / URGENT · Your Vylkor Desk case"
     message_headers(msg, profile["email"], subject + " · " + case["reference"],
                     fingerprint(session, "service-final", {"reason": case["reason"]}), thread, customer=True)
     if not closing:
         msg["Importance"] = "high"
         msg["X-Priority"] = "1"
     intro = (f"Hello {profile['name']}, thank you for calling Vylkor Desk. Here is your service summary."
-             if closing else f"Hello {profile['name']}, I’m sorry for the trouble. We’ve recorded your handoff request for our {case['route']}.")
+             if closing else f"Hello {profile['name']}, I’m sorry for the trouble. Your case is marked HIGH PRIORITY / URGENT. Our {case['route']} will contact you directly as soon as possible by phone or email.")
     receipt_proof: JSON = {}
     if closing and context.get("_fixed"):
         marker = "VD-RCPT-" + fingerprint(session, "first-contact-customer-receipt", {"reference": case["reference"]})
@@ -350,4 +349,4 @@ async def send_customer_escalation(gateway: Gateway, session: str, case: JSON, c
             msg.add_attachment(calendar_file(public_ref(session), start, start + timedelta(hours=1), "Vylkor Desk specialist visit",
                                              service_address(profile), "Confirmed visit · " + visit.get("ticketId", "")),
                                maintype="text", subtype="calendar", filename=public_ref(session)+".ics")
-    return {**await send_message(gateway, msg), **receipt_proof, "priority": "normal" if closing else "high", **({"zendeskTicketId": thread.number} if thread else {"ticketingMode": "FIRESTORE NATIVE"})}
+    return {**await send_message(gateway, msg), **receipt_proof, "priority": "normal" if closing else "urgent", **({"zendeskTicketId": thread.number} if thread else {"ticketingMode": "FIRESTORE NATIVE"})}

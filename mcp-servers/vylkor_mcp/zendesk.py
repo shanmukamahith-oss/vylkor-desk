@@ -58,7 +58,7 @@ _grants: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, _Grant]]
 
 TRIGGER_TAG = {"TECHNICAL_SPECIALIST": "specialist-live-transfer", "HIGH_VALUE_REFUND": "refund-over-5000", "SAFETY_HAZARD": "safety-hazard",
                "CUSTOMER_ANGER": "high-anger", "MANUAL_REQUEST": "human-request"}
-GROUP_TAG = {"TECHNICAL_SPECIALIST": "technical-specialist-live-transfer", "HIGH_VALUE_REFUND": "billing-refund-supervisor", "SAFETY_HAZARD": "safety-field-emergency-supervisor",
+GROUP_TAG = {"TECHNICAL_SPECIALIST": "technical-specialist-priority-desk", "HIGH_VALUE_REFUND": "billing-refund-supervisor", "SAFETY_HAZARD": "safety-field-emergency-supervisor",
              "CUSTOMER_ANGER": "frontline-escalation-supervisor", "MANUAL_REQUEST": "frontline-escalation-supervisor"}
 
 

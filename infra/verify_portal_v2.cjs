@@ -21,7 +21,7 @@ const fixture = {
   job:{reference:'VISIT-FIXTURE',ticketId:'VKT-FIXTURE',customerName:'Local customer',appliance:'AC',
     mapsUrl:'https://www.google.com/maps/search/?api=1&query=12%2C80',phone:'+12025550104',issue:'Local thermostat check',
     status:'Assigned', technicianEmail:'technician@example.test', completionOtp:'1234'},
-  escalation:{ref:'ESC-FIXTURE',sessionId:'session-fixture',route:'Technical Specialist',reason:'TECHNICAL_SPECIALIST',status:'waiting',summary:'Thermostat check', updatedAt:'2026-01-01T01:00:00Z'},
+  escalation:{ref:'ESC-FIXTURE',sessionId:'session-fixture',route:'Technical Specialist Priority Desk',priority:'urgent',reason:'TECHNICAL_SPECIALIST',status:'waiting',summary:'Thermostat check', updatedAt:'2026-01-01T01:00:00Z'},
   fallback: true, qa: [{kind:'booking',reference:'QA-FIXTURE'}],
 }
 const listeners = new Set()
@@ -49,7 +49,7 @@ function serverHandler(req, res) {
     res.setHeader('content-type',({'.html':'text/html','.js':'application/javascript','.css':'text/css','.svg':'image/svg+xml','.woff2':'font/woff2','.jpg':'image/jpeg'})[ext] || 'application/octet-stream')
     return fs.createReadStream(file).pipe(res)
   }
-  if (p === '/api/phone') return json({hotline:'+12182709087',indiaHotline:null,indiaTransferAvailable:true,indiaSipUri:null})
+  if (p === '/api/phone') return json({hotline:'+12182709087',indiaHotline:null,urgentContactAvailable:true,indiaSipUri:null})
   if (p === '/api/me') return json({user:roles.includes(role) ? {uid:role,email:role+'@example.test',
     name:'Local '+role,role} : null, profile:roles.includes(role)?fixture.profile:null,csrfToken:'fixture-csrf',clientId:'offline',nonce:'test'})
   if (!roles.includes(role)) return json({detail:'Sign in'},401)
@@ -226,7 +226,7 @@ async function main() {
     await p.getByText('Connected · Listening',{exact:true}).waitFor()
     assert.equal(fixture.answers,1);assert.equal(fixture.sessions,0)
     const labels=['Home Appliances Issue','Track Already Registered Complaint','Book a Technical Visit',
-      'Smart Diagnosis & Soft Reset','Connect with a Technical Specialist','Connect with a Supervisor','Repeat the Options Menu']
+      'Smart Diagnosis & Soft Reset','Urgent technical specialist follow-up','Urgent supervisor follow-up','Repeat the Options Menu']
     for (const [index,label] of labels.entries()) {
       const choose=p.getByRole('button',{name:new RegExp(label+'$')})
       if(!await choose.isVisible()) await button(p,'Menu').click()
@@ -276,6 +276,7 @@ async function main() {
     await t.getByLabel('Customer completion OTP').fill('1234');await button(t,'Resolve visit & issue invoice').click()
     await eventually(()=>fixture.job.status==='Resolved','OTP closure')
     await button(t,'Technical specialist queue').click();await button(t,'Review').click()
+    await t.getByText('HIGH PRIORITY · URGENT',{exact:true}).first().waitFor()
     assert.equal(await button(t,'Join Live Voice Call').count(),0)
     await button(t,'Accept case').click()
     await t.getByLabel('Customer email message').fill('Local technician update')

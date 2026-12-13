@@ -18,6 +18,7 @@ from fastapi import APIRouter, HTTPException, Request, Response
 from vylkor_mcp.common import IST
 
 from .callbacks import execute_voice_callback, due_for_phone
+from .phone_runtime import PhoneDesk, phone_lifespan
 from .field_data import settings
 from .guardrails import priority_declined, priority_kind
 from .operations import active_priority_followup
@@ -71,14 +72,15 @@ def finished_caller(utterance: str) -> bool:
 
 def closing_words(utterance: str, state: Doc) -> str:
     emailed = any(a.get("tool") == "send_receipt" and a.get("success") for a in state.get("actions", []))
-    if re.search(r"dhanyava+a?da+lu|[\u0c00-\u0c7f]", utterance, re.I):
+    lang = state.get("_phoneLanguage")
+    if re.search(r"dhanyava+a?da+lu|[\u0c00-\u0c7f]", utterance, re.I) or lang == "te":
         return "విల్కర్ డెస్క్‌కు కాల్ చేసినందుకు ధన్యవాదాలు. మీ రోజు బాగుండాలి!"
-    if re.search(r"dhanyavaadagalu|[\u0c80-\u0cff]", utterance, re.I):
+    if re.search(r"dhanyavaadagalu|[\u0c80-\u0cff]", utterance, re.I) or lang == "kn":
         return "ವಿಲ್ಕರ್ ಡೆಸ್ಕ್‌ಗೆ ಕರೆ ಮಾಡಿದ್ದಕ್ಕಾಗಿ ಧನ್ಯವಾದಗಳು. ಶುಭ ದಿನ!"
-    if re.search(r"dhany|shukriya|alvida|[\u0900-\u097f]", utterance, re.I):
-        return "Vylkor Desk se sampark karne ke liye dhanyavaad. Aapka din shubh ho, alvida!"
-    if re.search(r"nandri|nanri|[\u0b80-\u0bff]", utterance, re.I):
-        return "Vylkor Desk-ai thodarbu kondadharku nandri. Ungal naal inidhaaga amaiyattum, vanakkam!"
+    if re.search(r"dhany|shukriya|alvida|[\u0900-\u097f]", utterance, re.I) or lang == "hi":
+        return "विल्कर डेस्क से संपर्क करने के लिए धन्यवाद। आपका दिन शुभ हो!"
+    if re.search(r"nandri|nanri|[\u0b80-\u0bff]", utterance, re.I) or lang == "ta":
+        return "வில்கர் சேவை மையத்தைத் தொடர்புகொண்டதற்கு நன்றி. இனிய நாளாக அமையட்டும்!"
     receipt = " Your visit details are in your confirmation email." if emailed else ""
     return "Thank you for contacting Vylkor Desk!" + receipt + " Have a wonderful day. Goodbye!"
 
@@ -105,34 +107,46 @@ def phone_ani(value: str) -> str:
     return canonical_phone(value)
 
 
-async def find_profile(store: Store, phone: str) -> Doc:
-    if not phone:
+async def find_profile(store: Store, phone: str, email: str = "") -> Doc:
+    number = canonical_phone(phone)
+    if not number:
         return {}
+    forms = {number, number[1:], "00" + number[1:]}
+    if re.fullmatch(r"\+91[6-9][0-9]{9}", number):
+        forms.add(number[3:])
     if isinstance(store, FirestoreStore):
         from google.cloud.firestore_v1.base_query import FieldFilter
-        query = store.client.collection("users").where(filter=FieldFilter("phone", "==", phone)).limit(2)
+        query = store.client.collection("users").where(filter=FieldFilter("phone", "in", sorted(forms))).limit(16)
         rows = await asyncio.to_thread(lambda: [doc.to_dict() or {} for doc in query.stream()])
     elif isinstance(store, MemoryStore):
-        rows = [
-            row
-            for (collection, _), row in store.resources.items()
-            if collection == "users" and row.get("phone") == phone
-        ]
+        rows = [row for (collection, _), row in store.resources.items()
+                if collection == "users" and row.get("phone") in forms]
     else:
         raise DeskError("Customer profiles unavailable.", 503)
-    return rows[0] if len(rows) == 1 else {}
+    if len(rows) >= 16:
+        return {}
+    candidates = [row for row in rows if not row.get("phoneOnly") and row.get("uid")
+                  and (not email or str(row.get("email", "")).casefold() == email.casefold())]
+    return {**candidates[0], "phone": number} if len(candidates) == 1 else {}
 
 
 def phone_router(desk: Desk) -> APIRouter:
-    router = APIRouter()
+    router = APIRouter(lifespan=phone_lifespan)
+    worker = PhoneDesk(desk.store)
 
     @router.post("/internal/phone-handoff/{phase}", include_in_schema=False)
     async def resume_handoff(phase: str, request: Request) -> Response:
         authorization = request.headers.get("Authorization", "")
         sid = opened("phone-handoff-" + phase, authorization[7:]) if authorization.startswith("Bearer ") else ""
-        if phase not in {"route", "close"} or not re.fullmatch(r"[0-9a-f]{32}", sid):
+        if phase not in {"route", "close", "resolution"} or not re.fullmatch(r"[0-9a-f]{32}", sid):
             raise HTTPException(403, "A signed telephone task is required.")
-        await desk.flush_phone_handoff(sid, closing=phase == "close")
+        if phase == "resolution":
+            doc = await worker.store.get(sid)
+            if doc.get("sourceChannel") != "google-cx" or doc.get("_fixed") is not True:
+                raise HTTPException(409, "A confirmed telephone resolution is required.")
+            await Desk._final_confirmation(worker, sid)
+        else:
+            await worker.flush_phone_handoff(sid, closing=phase == "close")
         return Response(status_code=204)
 
     @router.get("/api/phone")
@@ -253,18 +267,28 @@ class PhoneCall:
 
     async def lookup(self, verification_code: str) -> Doc:
         doc = await self.start()
-        if doc.get("customerUid"):
-            await self.desk.reconcile_phone_pairing(self.sid)
+        guest = doc.get("customerProfile", {}).get("phoneOnly") and doc.get("customerUid")
+        from .phone_identity import accepted_mail_code
+        link_guest = bool(guest and CODE.fullmatch(verification_code) and not accepted_mail_code(self, doc, verification_code))
+        if link_guest and any(doc.get(k) for k in ("actions", "escalation", "_specialistCase", "_visitOffer", "_scheduledCallback")):
+            return {"verified": True, "portalLinked": False, "status": "use_signed_in_portal_for_callback"}
+        if doc.get("customerUid") and not link_guest:
+            if any((case := doc.get(key)) and (not case.get("customerUid") or case.get("routingStatus") == "pending")
+                   for key in ("escalation", "_specialistCase")):
+                await self.desk.reconcile_phone_pairing(self.sid)
             return await self.verified_profile_receipt(doc["customerProfile"])
-        profile = await find_profile(self.desk.store, self.ani)
+        if CODE.fullmatch(verification_code) and doc.get("_phoneContact", {}).get("expires", 0) > time.time():
+            from .phone_identity import confirm_contact
+            return await confirm_contact(self, verification_code)
+        profile = await find_profile(self.desk.store, self.ani,
+                                     str(doc["customerProfile"]["email"]) if link_guest else "")
         owner = str(profile.get("uid", ""))
         if not owner or not CODE.fullmatch(verification_code):
             return {
                 "recognized": bool(owner),
                 "verified": False,
-                "message": ("Please enter the six-digit code from Verify phone call in your signed-in Vylkor portal." if owner else
-                            "Which email would you like to use for service? Sign in to the Vylkor portal with it, save this calling "
-                            "number and your service address, then request a six-digit code. I can help you troubleshoot while you do that."),
+                "nextAction": "offer_email_or_portal_code" if owner else "ask_caller_email",
+                "verificationMethods": ["email_code", "portal_code"] if owner else ["email_code"],
             }
         digest = mac("phone-code", owner + "|" + self.ani + "|" + verification_code)
 
@@ -292,16 +316,8 @@ class PhoneCall:
         ):
             return {"verified": False, "message": "The code was not accepted."}
 
-        def bind(state: Doc) -> None:
-            if state.get("customerUid") not in {"", owner}:
-                raise DeskError("Account already paired.", 403)
-            if state.get("_phoneEnded"):
-                raise DeskError("Telephone session ended.", 409)
-            state.update(customerUid=owner, customerProfile=profile)
-
-        await self.desk.store.update(self.sid, bind)
-        await self.desk.reconcile_phone_pairing(self.sid)
-        return await self.verified_profile_receipt(profile)
+        from .phone_identity import bind
+        return await bind(self, profile, portal_guest=str(guest) if link_guest else "")
 
     async def verified_profile_receipt(self, profile: Doc) -> Doc:
         receipt: Doc = {"recognized": True, "verified": True, "firstName": str(profile.get("name", "")).split(" ")[0]}
@@ -311,13 +327,16 @@ class PhoneCall:
 
     async def schedule_callback(self, slot: str, appliance: str, issue: str, language: str) -> Doc:
         doc = await self.start()
+        if (doc.get("customerProfile") or {}).get("phoneOnly"):
+            return {"success":False, "status":"needs_input", "reasonCode":"portal_account_required"}
         caller: Doc = next((r for r in reversed(doc.get("transcript", [])) if r["speaker"] == "caller"), {})
         turn_id = "cx-" + self.turn
         if not self.turn or caller.get("id") != turn_id:
             raise DeskError("A recorded caller turn is required.", 409)
         try:
-            return await execute_voice_callback(self.desk, self.sid, {"slot":slot, "appliance":appliance, "issue":issue,
-                                                "language":language}, caller["text"], turn_id, language, recorded=doc)
+            receipt = await execute_voice_callback(self.desk, self.sid, {"slot":slot, "appliance":appliance,
+                "issue":issue, "language":language}, caller["text"], turn_id, language, recorded=doc)
+            return voice_facts(receipt)
         except HTTPException as exc:
             raise DeskError(str(exc.detail), exc.status_code) from exc
 
@@ -337,37 +356,50 @@ class PhoneCall:
             code = re.search(r"(?<!\d)([0-9]{6})(?!\d)", utterance)
             if code and CODE_CONTEXT.search(utterance[max(0, code.start() - 65):code.start()]):
                 pair_code = code[1]
+        pending_mail = initial.get("_phoneContact", {}).get("expires", 0) > time.time()
+        prompt_and_input = previous_agent_reply + " " + utterance
+        postal_context = re.search(r"address|postal|post ?code|pin ?code|zip|पता|पिन|முகவரி|చిరునామా|ವಿಳಾಸ", prompt_and_input, re.I)
+        if postal_context and not pending_mail and not keyed:
+            pair_code = ""
+        if pending_mail or (not postal_context and CODE_CONTEXT.search(prompt_and_input)):
+            from .phone_identity import spoken_code
+            spoken, masked = spoken_code(utterance)
+            if spoken:
+                pair_code, utterance = spoken, masked
+        elif not pair_code:
+            # Preserve a keyed proof of caller-supplied Indian postal codes without
+            # placing the digits in transcripts or ever treating them as a login code.
+            if postal_context:
+                postal = re.findall(r"(?<!\d)[1-9][0-9]{5}(?!\d)", utterance)
+                if postal:
+                    hashes = [mac("phone-postal", self.sid + "|" + pin) for pin in postal[:2]]
+                    await self.desk.store.update(self.sid, lambda row: row.update(_phonePostalProof=(row.get("_phonePostalProof", []) + hashes)[-8:]))
         utterance = private_transcript(utterance, previous_agent_reply)
         if not utterance:
             raise DeskError("A caller utterance is required.", 422)
 
-        def prior(doc: Doc) -> None:
-            if previous_agent_reply and not any(t["id"] == turn_key + "-agent" for t in doc["transcript"]):
-                line(
-                    doc,
-                    "agent",
-                    private_transcript(previous_agent_reply),
-                    turn_key + "-agent",
-                )
-
-        if previous_agent_reply:
-            await self.desk.store.update(self.sid, prior)
-        # Google also wraps keypad sequences as text in model callbacks. Give only a single
-        # complete digit menu semantics; the six-digit account challenge stays independent.
+        # A single contact-context transaction feeds the normal policy engine.
         digit = re.fullmatch(r"(?:<dtmf>|DTMF[: ]+)?([1-7])#?(?:</dtmf>)?", utterance, re.I)
         selection = selected_option(digit[1] if digit else utterance,
                                     offered=bool((initial.get("handoffOffer") or {}).get("active")))
-        if selection in TARGETS and self.ani:
-            await self.desk.store.update(self.sid, lambda doc: doc.update(_phoneCallback=self.ani))
+        preferred = caller_language(str(initial.get("dialect", "AUTO")), utterance, initial.get("_phoneLanguage"))
+        add_callback = bool(selection in TARGETS and self.ani and initial.get("_phoneCallback") != self.ani)
+
+        def prior(doc: Doc) -> None:
+            if previous_agent_reply and not any(t["id"] == turn_key + "-agent" for t in doc["transcript"]):
+                line(doc, "agent", private_transcript(previous_agent_reply), turn_key + "-agent")
+            if add_callback:
+                doc["_phoneCallback"] = self.ani
+            doc["_phoneLanguage"] = preferred
+
+        if previous_agent_reply or add_callback or preferred != initial.get("_phoneLanguage"):
+            await self.desk.store.update(self.sid, prior)
         if digit:
             state = await self.desk.select_menu(self.sid, digit[1], turn_id=turn_key, wait_dispatch=True)
         else:
             state = await self.desk.input_text(self.sid, utterance, turn_key, wait_dispatch=True)
         target = TARGETS.get(selection, "")
         result = self.handoff_view(state, target)
-        preferred = caller_language(str(initial.get("dialect", "AUTO")), utterance, initial.get("_phoneLanguage"))
-        if preferred != initial.get("_phoneLanguage"):
-            await self.desk.store.update(self.sid, lambda doc: doc.update(_phoneLanguage=preferred))
         if pair_code:
             pairing = await self.lookup(pair_code)
             if pairing.get("verified"):
@@ -396,13 +428,16 @@ class PhoneCall:
             callers = [r for r in state["transcript"] if r["speaker"] == "caller"][-8:]
             if (callers and callers[-1]["id"] == turn_key and any(callback_requested(r["text"]) for r in callers)
                     and requested_callback_slot(utterance, datetime.fromisoformat(callers[-1]["time"]))):
+                if (state.get("customerProfile") or {}).get("phoneOnly"):
+                    result["callbackError"] = "portal_account_required"
+                    return result
                 try:
                     receipt = await execute_voice_callback(self.desk, self.sid, {}, utterance, turn_key, preferred, recorded=state)
                     result["callbackReceipt"] = {k: receipt[k] for k in ("id", "status", "slot", "localDate", "localTime", "localDay", "emailSent", "emailStatus", "delivery", "deliveryDetails")}
                 except HTTPException as exc:
                     result["callbackError"] = error_reason(str(exc.detail))
         if finished_caller(utterance):
-            ended = await self.desk.end_voice(self.sid)
+            ended = await self.close(state)
             result.update(endRequested=True, farewell=closing_words(utterance, ended))
         return result
 
@@ -436,7 +471,12 @@ class PhoneCall:
         self.check_origin(state)
         if state.get("_phoneEnded"):
             return self.handoff_view(state)
-        return self.handoff_view(await self.desk.end_voice(self.sid))
+        return self.handoff_view(await self.close(state))
+
+    async def close(self, state: Doc) -> Doc:
+        if isinstance(self.desk, PhoneDesk):
+            return await self.desk.close_phone(state)
+        return await self.desk.end_voice(self.sid)
 
     async def action(self, name: str, args: Doc) -> Doc:
         doc = await self.start()
@@ -460,7 +500,7 @@ class PhoneCall:
             return voice_facts(result)
         if name == "book_service_visit":
             result = await self.desk.book_requested_visit(self.sid, args, current_turn["id"], current_turn["text"])
-            return voice_facts(result)
+            return {**voice_facts(result), **({"workspaceStatus":result["workspaceStatus"]} if result.get("paperworkPending") else {})}
         if name == "prepare_service_visit":
             requested = visit_slot(current_turn["text"], datetime.now(IST).date())
             if requested:

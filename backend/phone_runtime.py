@@ -1,0 +1,190 @@
+"""HTTP connections and durable follow-up work owned by the Google telephone channel."""
+from __future__ import annotations
+
+import asyncio
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+import hashlib
+import json
+import logging
+import os
+import re
+from urllib.parse import urlsplit
+from weakref import WeakKeyDictionary
+
+import httpx
+from google.auth.exceptions import GoogleAuthError
+from starlette.applications import Starlette
+
+from vylkor_mcp import TOOLS, ToolError, validated
+from vylkor_mcp.common import fingerprint
+from vylkor_mcp.live import LiveTools
+from vylkor_mcp.zendesk import enabled as zendesk_enabled
+from .cloud_auth import adc_token
+from .customer_auth import signed
+from .operations import is_connected, normalized, safe_failure
+from .service import Desk
+from .storage import Doc, now
+
+_clients: WeakKeyDictionary[asyncio.AbstractEventLoop, httpx.AsyncClient] = WeakKeyDictionary()
+logger = logging.getLogger(__name__)
+
+
+def phone_http() -> httpx.AsyncClient:
+    loop = asyncio.get_running_loop()
+    client = _clients.get(loop)
+    if client is None:
+        client = httpx.AsyncClient(
+            timeout=httpx.Timeout(8.0, connect=2.5, pool=2.0),
+            limits=httpx.Limits(max_connections=24, max_keepalive_connections=12, keepalive_expiry=60),
+            follow_redirects=False,
+        )
+        _clients[loop] = client
+    return client
+
+
+@asynccontextmanager
+async def phone_lifespan(_: Starlette) -> AsyncIterator[None]:
+    try:
+        yield
+    finally:
+        client = _clients.pop(asyncio.get_running_loop(), None)
+        if client:
+            await client.aclose()
+
+
+def route_signature(doc: Doc) -> str:
+    pending = [(case.get("reference"), case.get("reason")) for key in ("escalation", "_specialistCase")
+               if (case := doc.get(key) or {}).get("routingStatus") == "pending"]
+    if not pending:
+        return ""
+    return hashlib.sha256(json.dumps([doc.get("customerUid") or "", pending]).encode()).hexdigest()[:24]
+
+
+async def enqueue_handoff(sid: str, phase: str, signature: str) -> None:
+    queue = os.environ["VYLKOR_FCR_TASK_QUEUE"]
+    project = os.environ["GOOGLE_CLOUD_PROJECT"]
+    region = os.environ["GOOGLE_CLOUD_LOCATION"]
+    origin = urlsplit(os.environ["PUBLIC_BASE_URL"])
+    if (phase not in {"route", "close", "resolution"} or not re.fullmatch(r"[0-9a-f]{32}", sid)
+            or not re.fullmatch(r"[a-z0-9-]+", project) or not re.fullmatch(r"[a-z0-9-]+", region)
+            or not re.fullmatch(r"[A-Za-z0-9_-]+", queue) or not re.fullmatch(r"[a-z0-9]+", signature)
+            or origin.scheme != "https" or not origin.hostname or origin.username or origin.password
+            or origin.path not in {"/", ""} or origin.query or origin.fragment):
+        raise ValueError("Invalid telephone work destination.")
+    parent = f"projects/{project}/locations/{region}/queues/{queue}"
+    # A second case or a newly verified customer can need another delivery on the same phone session.
+    name = f"{parent}/tasks/phone-{phase}-{sid}-{signature}"
+    ticket = signed("phone-handoff-" + phase, sid, 2 * 86400)
+    task = {"name": name, "httpRequest": {"httpMethod": "POST",
+            "url": f"https://{origin.netloc}/internal/phone-handoff/{phase}",
+            "headers": {"Authorization": "Bearer " + ticket}}}
+    access = await asyncio.to_thread(adc_token)
+    response = await phone_http().post(f"https://cloudtasks.googleapis.com/v2/{parent}/tasks",
+                                       headers={"Authorization": "Bearer " + access}, json={"task": task})
+    if response.status_code == 409 and response.json().get("error", {}).get("status") == "ALREADY_EXISTS":
+        return
+    response.raise_for_status()
+    if response.json().get("name") != name:
+        raise ValueError("Telephone task was not acknowledged.")
+
+
+class PhoneDesk(Desk):
+    """Use the existing service policy with telephone-specific response and work ordering."""
+
+    async def snapshot(self, doc: Doc) -> Doc:
+        # Telephone tools consume only private projected facts. Global dashboard counts never enter speech.
+        return doc
+
+    async def _after_input(self, doc: Doc, wait: bool) -> Doc:
+        signature = route_signature(doc)
+        if not signature:
+            return doc
+        if os.getenv("VYLKOR_FCR_TASK_QUEUE"):
+            if doc.get("_phoneRouteTask") == signature:
+                return doc
+            try:
+                await enqueue_handoff(doc["id"], "route", signature)
+            except (httpx.HTTPError, GoogleAuthError, KeyError, ValueError, OSError):
+                logger.warning("Telephone route queue unavailable; completing the saved case inline.")
+            else:
+                return await self.store.update(doc["id"], lambda row: row.update(_phoneRouteTask=signature))
+        return await super()._after_input(doc, True)
+
+    async def close_phone(self, doc: Doc) -> Doc:
+        if not os.getenv("VYLKOR_FCR_TASK_QUEUE"):
+            return await self.end_voice(doc["id"])
+        # Create the deduplicated task before marking the line closed. An early worker retries
+        # until the same session has committed its disconnect, even if this request is interrupted.
+        try:
+            await enqueue_handoff(doc["id"], "close", "final")
+        except (httpx.HTTPError, GoogleAuthError, KeyError, ValueError, OSError):
+            logger.warning("Telephone close queue unavailable; completing the saved case inline.")
+            return await self.end_voice(doc["id"])
+        return await self.end_voice(doc["id"], queued_phone_close=True)
+
+    async def _final_confirmation(self, sid: str) -> Doc:
+        state = await self.store.get(sid)
+        if (os.getenv("VYLKOR_FCR_TASK_QUEUE") and state.get("_fixed") is True
+                and state.get("customerUid") and not state.get("_phoneEnded")):
+            try:
+                await enqueue_handoff(sid, "resolution", "confirmed")
+                return state
+            except (httpx.HTTPError, GoogleAuthError, KeyError, ValueError, OSError):
+                logger.warning("Telephone resolution queue unavailable; completing the saved case inline.")
+        return await super()._final_confirmation(sid)
+
+    async def _notify(self, channel: str, doc: Doc) -> Doc:
+        # The service journal persists outcomes, including ambiguous writes requiring review.
+        async with asyncio.timeout(16):
+            return await super()._notify(channel, doc)
+
+    async def _run_provider(self, sid: str, name: str, args: Doc, doc: Doc) -> Doc:
+        if name == "sync_zendesk_booking":
+            # Keep optional ticket binding from consuming the entire voice response budget.
+            async with asyncio.timeout(4):
+                return await super()._run_provider(sid, name, args, doc)
+        if name not in {"book_dispatch", "publish_visit_reference", "append_ledger", "create_service_document",
+                        "send_receipt", "send_dispatch", "get_warranty", "search_sop"}:
+            return await super()._run_provider(sid, name, args, doc)
+        if not is_connected(doc):
+            raise ToolError("Live providers are unavailable.")
+        clean = validated(name, args, sid)
+        data = await LiveTools(phone_http(), sid, doc).execute(name, clean)
+        provider = TOOLS[name]["provider"]
+        return normalized(name, {**data, "mode":"live", "provider":provider,
+                          "receiptId":fingerprint(sid, name, clean)[:20]}, "live", provider)
+
+    async def _book(self, sid: str, args: Doc, mode: str) -> Doc:
+        result = await super()._book(sid, args, mode)
+        if result.get("paperworkPending"):
+            doc = await self.store.get(sid)
+            if (doc.get("_visitWork") or {}).get("state") == "enqueue_pending":
+                # A timeout can follow a successful enqueue. Reuse the same Cloud Task name.
+                await self._queue_visit_paperwork(doc)
+                doc = await self.store.get(sid)
+                if (doc.get("_visitWork") or {}).get("state") == "enqueue_pending":
+                    result["workspaceStatus"] = "enqueue_pending"
+        return result
+
+    async def _visit_companions(self, sid: str, args: Doc, tid: str, *, queued: bool) -> list[Doc]:
+        if queued or not os.getenv("VYLKOR_FCR_TASK_QUEUE"):
+            return await super()._visit_companions(sid, args, tid, queued=queued)
+        details = {"slot":args["slot"], "ticketId":tid}
+        async def step(name: str) -> Doc:
+            try:
+                return await self.invoke(sid, name, details, call_id="visit-paperwork-" + name, _within_booking=True)
+            except Exception as exc:
+                return {"name":name, "success":False, "status":"error", "timestamp":now(), "error":safe_failure(exc, True)}
+        # A healthy Zendesk thread binds the support CC to the original ticket. Memoized writes
+        # are reused by the durable paperwork worker; optional exports cannot block this email.
+        parts = [await step("sync_zendesk_booking")] if zendesk_enabled() else []
+        parts.append(await step("send_receipt"))
+        return parts
+
+    def _visit_result(self, sid: str, args: Doc, mode: str, ticket: Doc, booking: Doc, parts: list[Doc], elapsed: int) -> Doc:
+        result = super()._visit_result(sid, args, mode, ticket, booking, parts, elapsed)
+        if (os.getenv("VYLKOR_FCR_TASK_QUEUE") and result.get("bookingVerified") and
+                not any(part["name"] == "append_ledger" for part in parts)):
+            result.update(paperworkPending=True, workspaceStatus="pending")
+        return result

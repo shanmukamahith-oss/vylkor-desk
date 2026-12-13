@@ -1,4 +1,5 @@
 """Customer-confirmed, identity-bound booking communications."""
+import asyncio
 import base64
 import os
 import re
@@ -15,6 +16,7 @@ from .http import Gateway, required_id, resource_id
 from .phone_numbers import public_phones
 from .schema import JSON
 
+PHONE_THREAD_TIMEOUT = 1.5
 OPERATIONS_CC = "shanmukamahith@gmail.com"
 
 
@@ -257,7 +259,12 @@ async def send_booking_mail(gateway: Gateway, session: str, args: JSON, context:
         native = receipt.get("ticketingMode") == "FIRESTORE NATIVE"
         if receipt.get("zendeskTicketId") and not native:
             try:
-                thread = await Zendesk(gateway.client).mail_thread(receipt, profile["email"], args["ticketId"])
+                lookup = Zendesk(gateway.client).mail_thread(receipt, profile["email"], args["ticketId"])
+                if context.get("sourceChannel") == "google-cx":
+                    async with asyncio.timeout(PHONE_THREAD_TIMEOUT):
+                        thread = await lookup
+                else:
+                    thread = await lookup
             except (ToolError, OSError, TimeoutError):
                 native = True
     msg = booking_message(session, args, context, specialist=specialist, thread=thread, native=native)
@@ -352,4 +359,7 @@ async def send_customer_escalation(gateway: Gateway, session: str, case: JSON, c
             msg.add_attachment(calendar_file(public_ref(session), start, start + timedelta(hours=1), "Vylkor Desk specialist visit",
                                              service_address(profile), "Confirmed visit · " + visit.get("ticketId", "")),
                                maintype="text", subtype="calendar", filename=public_ref(session)+".ics")
+    if context.get("sourceChannel") == "google-cx" and not booking.get("book_dispatch", {}).get("slot"):
+        from .phone_calendar import add_case_task
+        add_case_task(msg, session, case, closing)
     return {**await send_message(gateway, msg), **receipt_proof, "priority": "normal" if closing else "urgent", **({"zendeskTicketId": thread.number} if thread else {"ticketingMode": "FIRESTORE NATIVE"})}

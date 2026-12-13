@@ -11,6 +11,7 @@ from backend.storage import MemoryStore
 KEY = "local-integration-" + secrets.token_hex(20)
 TOOLS = {
     "lookup_caller_profile",
+    "verify_phone_contact",
     "record_call_turn",
     "create_ticket",
     "get_ticket_status",

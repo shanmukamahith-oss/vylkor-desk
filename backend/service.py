@@ -1136,7 +1136,8 @@ class Desk:
         elapsed = round((time.monotonic()-started)*1000)
         await self.store.update(sid, lambda current: current.update(workspaceToolMs=elapsed))
         receipt = self._visit_result(sid, args, mode, ticket, booking, parts, elapsed)
-        if os.getenv("VYLKOR_FCR_TASK_QUEUE") and booking.get("success"):
+        if (os.getenv("VYLKOR_FCR_TASK_QUEUE") and booking.get("success")
+                and not (state.get("sourceChannel") == "google-cx" and receipt.get("paperworkPending"))):
             receipt["workspaceStatus"] = ("degraded" if receipt.get("optionalIssues") else "complete") if receipt["success"] else "pending"
             if receipt["success"]:
                 def completed(record: Doc) -> None:

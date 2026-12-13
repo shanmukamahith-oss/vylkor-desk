@@ -1,0 +1,161 @@
+from collections import Counter
+from copy import deepcopy
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+
+from backend import phone_runtime, service
+from backend.phone import PhoneCall
+from backend.phone_runtime import PhoneDesk
+from backend.service import Desk
+from backend.storage import MemoryStore
+from vylkor_mcp import ToolHub
+from vylkor_mcp.live import LiveTools
+from vylkor_mcp import mail
+
+
+@pytest.mark.parametrize("first_enqueue_fails", [False, True])
+async def test_core_phone_booking_sends_once_and_web_worker_recovers_optional_exports(monkeypatch, first_enqueue_fails):
+    from backend.tests.test_customer_operations import PROFILE, SLOT, Records
+    monkeypatch.setenv("VYLKOR_CONNECTORS", "live")
+    monkeypatch.setenv("GOOGLE_CALENDAR_ID", "dispatch")
+    monkeypatch.setenv("GOOGLE_SLIDES_ID", "week")
+    monkeypatch.setenv("VYLKOR_FCR_TASK_QUEUE", "receipt-queue")
+    monkeypatch.setattr(phone_runtime, "zendesk_enabled", lambda:False)
+    monkeypatch.setattr(service, "zendesk_enabled", lambda:False)
+    enqueued = AsyncMock(side_effect=[OSError("queue disconnected"), None] if first_enqueue_fails else [None])
+    monkeypatch.setattr(service, "enqueue_receipt", enqueued)
+    counts = Counter()
+    def provider(name, args):
+        counts[name] += 1
+        return {"book_dispatch": {"eventId":"event", "slot":args.get("slot"), "ticketId":args.get("ticketId")},
+                "send_receipt":{"messageId":"customer-message"}, "send_dispatch":{"messageId":"staff-message"},
+                "publish_visit_reference":{"eventId":"public-event"}, "append_ledger":{"updatedRange":"Ledger!A1:D1"},
+                "generate_slides":{"presentationId":"weekly"}, "create_service_document":{"documentId":"summary"}}[name]
+    async def pooled(self, name, args):
+        return provider(name, args)
+    async def original(self, name, args, sid):
+        return provider(name, args)
+    monkeypatch.setattr(LiveTools, "execute", pooled)
+    monkeypatch.setattr(ToolHub, "execute", original)
+    guest = deepcopy(PROFILE)
+    store = Records()
+    store.resources["users", guest["uid"]] = guest
+    desk = PhoneDesk(store)
+    async with phone_runtime.phone_lifespan(None):
+        sid = (await desk.create(customer_profile=guest))["id"]
+        await store.update(sid, lambda row:row.update(sourceChannel="google-cx"))
+        request = "Please book a technician for my television on 2099-02-11 at 10 AM."
+        await desk.input_text(sid, request, "cx-2")
+        receipt = await desk.book_requested_visit(sid, {"slot":SLOT, "appliance":"television"}, "cx-2", request)
+    assert receipt["success"] and receipt["bookingVerified"] and receipt["messageId"] == "customer-message"
+    assert receipt["workspaceStatus"] == "pending" and (await store.get(sid))["_visitWork"]["state"] == "queued"
+    assert counts == {"book_dispatch":1, "send_receipt":1}
+    assert enqueued.await_count == 1 + int(first_enqueue_fails)
+    worker = Desk(store)
+    assert await worker.finish_visit_paperwork(sid) == {"status":"complete"}
+    assert await worker.finish_visit_paperwork(sid) == {"status":"complete"}
+    assert counts == {n:1 for n in ("book_dispatch", "send_receipt", "send_dispatch", "publish_visit_reference",
+                                    "append_ledger", "create_service_document", "generate_slides")}
+
+
+async def test_phone_route_submission_is_replay_safe_and_never_claims_undelivered_mail(monkeypatch):
+    store = MemoryStore()
+    desk = PhoneDesk(store)
+    call = PhoneCall(desk, "carrier-integrated-test", "", "1")
+    monkeypatch.setenv("VYLKOR_FCR_TASK_QUEUE", "receipt-queue")
+    submit = AsyncMock()
+    monkeypatch.setattr(phone_runtime, "enqueue_handoff", submit)
+    first = await call.caller_turn("6", "")
+    assert first["reference"] and first["priority"] == "urgent" and first["callerConnected"]
+    assert first["routing"] == "pending" and not first["customerAlertAccepted"] and not first["supervisorAlertAccepted"]
+    call.turn = "2"
+    await call.caller_turn("Could you repeat the reference?", "")
+    assert submit.await_count == 1
+    call.turn = "3"
+    goodbye = await call.caller_turn("Thank you, appreciate the help, bye", "")
+    assert goodbye["endRequested"] and len(submit.await_args_list) == 2
+    assert submit.await_args_list[-1].args == (call.sid, "close", "final")
+    await call.end()
+    assert submit.await_count == 2
+
+
+@pytest.mark.parametrize(("reason", "expected"), [("MANUAL_REQUEST", "NEEDS-ACTION"), ("SERVICE_COMPLETE", "COMPLETED")])
+async def test_unscheduled_phone_case_calendar_and_web_mime_parity(monkeypatch, reason, expected):
+    messages = []
+    async def sent(_, msg):
+        messages.append(msg)
+        return {"messageId":"provider-receipt"}
+    monkeypatch.setattr(mail, "send_message", sent)
+    monkeypatch.setenv("ZENDESK_SUBDOMAIN", "example")
+    ctx = {"customerUid":"owner", "customerProfile":{"uid":"owner", "name":"Test", "email":"test@example.invalid"},
+           "_fixed":expected == "COMPLETED"}
+    case = {"reference":"ESC-DEMO00000001", "reason":reason, "route":"Supervisor", "dispatches":[
+        {"name":"zendesk", "reason":reason, "success":True, "data":{"ticketingMode":"FIRESTORE NATIVE"}}]}
+    for channel in (None, "web", "google-cx"):
+        await mail.send_customer_escalation(SimpleNamespace(client=None), "session", case,
+                                            {**ctx, **({"sourceChannel":channel} if channel else {})})
+    baseline, web, phone = messages
+    def semantic(msg):
+        bodies = [(p.get_content_type(), p.get_filename(), p.get_content()) for p in msg.walk() if not p.is_multipart()]
+        headers = [(k, v) for k,v in msg.items() if k not in {"Content-Type", "MIME-Version"}]
+        return headers, bodies
+    assert semantic(web) == semantic(baseline)
+    assert semantic(phone)[0] == semantic(web)[0]
+    assert semantic(phone)[1][:-1] == semantic(web)[1]
+    assert phone["To"].addresses[0].addr_spec == "test@example.invalid"
+    assert [a.addr_spec for a in phone["Cc"].addresses] == [mail.OPERATIONS_CC, "support@example.zendesk.com"]
+    attachment = list(phone.iter_attachments())[-1]
+    ics = attachment.get_payload(decode=True).decode("ascii")
+    assert attachment.get_content_type() == "text/calendar" and attachment.get_filename().endswith(".ics")
+    assert "BEGIN:VTODO" in ics and "STATUS:" + expected in ics and "BEGIN:VEVENT" not in ics and "DTSTART" not in ics
+    assert any(p.get_filename().endswith("-service-summary.txt") for p in web.iter_attachments())
+
+
+async def test_phone_only_guest_cannot_schedule_an_inaccessible_portal_ring(monkeypatch):
+    from backend import phone
+    store = MemoryStore()
+    call = PhoneCall(PhoneDesk(store), "guest-telephone-session", "", "1")
+    await call.start()
+    await store.update(call.sid, lambda row:row.update(customerUid="guest", customerProfile={"uid":"guest", "phoneOnly":True}))
+    execute = AsyncMock()
+    monkeypatch.setattr(phone, "execute_voice_callback", execute)
+    spoken = await call.caller_turn("Please call me in two minutes about my refrigerator.", "")
+    assert spoken["callbackError"] == "portal_account_required"
+    direct = await call.schedule_callback("in two minutes", "refrigerator", "cooling", "en")
+    assert direct["reasonCode"] == "portal_account_required"
+    execute.assert_not_awaited()
+
+
+async def test_delayed_optional_thread_read_falls_back_to_one_real_customer_mail(monkeypatch):
+    import asyncio
+    from backend.tests.test_customer_operations import PROFILE, SLOT
+    from vylkor_mcp.zendesk import Zendesk
+    from vylkor_mcp import zendesk
+    monkeypatch.setattr(zendesk, "enabled", lambda:True)
+    monkeypatch.setattr(mail, "PHONE_THREAD_TIMEOUT", 0.01)
+    monkeypatch.setenv("PUBLIC_BASE_URL", "https://example.invalid")
+    monkeypatch.setenv("ZENDESK_SUBDOMAIN", "example")
+    async def stalled(*_):
+        await asyncio.Event().wait()
+    monkeypatch.setattr(Zendesk, "mail_thread", stalled)
+    sent = []
+    async def deliver(_, msg):
+        sent.append(msg)
+        return {"messageId":"accepted-customer"}
+    monkeypatch.setattr(mail, "send_message", deliver)
+    def success(name, result, arguments=None):
+        return {"tool":name, "success":True, "payload":{"result":result, "arguments":arguments or {}}}
+    ticket = "VKT-EXAMPLE"
+    actions = [success("create_ticket", {"ticketId":ticket}, {"appliance":"fan", "issue":"Noisy"}),
+               success("book_dispatch", {"eventId":"event", "htmlLink":"https://calendar.example.invalid/event",
+                                         "ticketId":ticket, "slot":SLOT}),
+               success("sync_zendesk_booking", {"zendeskTicketId":"42", "zendeskTenant":"example"})]
+    state = {"customerUid":PROFILE["uid"], "customerProfile":PROFILE, "sourceChannel":"google-cx", "actions":actions}
+    result = await asyncio.wait_for(mail.send_booking_mail(SimpleNamespace(client=None), "phone-session",
+                    {"ticketId":ticket, "slot":SLOT}, state, specialist=False), timeout=0.5)
+    assert result["messageId"] == "accepted-customer" and len(sent) == 1
+    assert sent[0]["To"].addresses[0].addr_spec == PROFILE["email"]
+    assert [a.addr_spec for a in sent[0]["Cc"].addresses] == [mail.OPERATIONS_CC, "support@example.zendesk.com"]
+    assert {part.get_content_type() for part in sent[0].iter_attachments()} == {"text/calendar", "text/plain"}

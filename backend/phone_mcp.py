@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hmac
 import os
+import json
+import time
 from collections.abc import Awaitable, Callable
 from typing import Any, Literal
 from urllib.parse import urlsplit
@@ -15,6 +17,7 @@ from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from .phone import PhoneCall
+from .phone_runtime import PhoneDesk
 from .service import Desk, DeskError
 from .storage import Doc
 from .voice_facts import error_reason
@@ -49,6 +52,7 @@ class PhoneEndpoint:
 
 
 def phone_mcp(desk: Desk) -> tuple[FastMCP[Any], PhoneEndpoint]:
+    desk = PhoneDesk(desk.store)
     base = os.getenv("PUBLIC_BASE_URL", "")
     domain = urlsplit(base).netloc
     hosts = [domain] if domain else ["localhost", "localhost:*", "127.0.0.1", "127.0.0.1:*", "testserver"]
@@ -74,25 +78,30 @@ def phone_mcp(desk: Desk) -> tuple[FastMCP[Any], PhoneEndpoint]:
             request.headers.get("x-vylkor-ani", ""),
             request.headers.get("x-vylkor-turn", ""),
         )
+        started = time.monotonic()
+        status = "failed"
         try:
-            result = await fn(call)
-        except DeskError as exc:
-            if tool not in {"end_phone_call", "get_phone_handoff"}:
-                await call.activity(tool, "declined", {})
-            if tool in {"book_technician_visit", "get_available_visit_slots", "create_ticket", "escalate_to_supervisor"}:
-                return {"success": False, "status": "error", "reasonCode": error_reason(str(exc))}
-            raise
-        if "verified" in result:
-            status = "verified" if result["verified"] else "verification required"
-        else:
-            status = str(
-                result.get("status")
-                or result.get("routing")
-                or ("verified" if result.get("success") else "unconfirmed")
-            )
-        if tool != "get_phone_handoff" and status != "no_call":
-            await call.activity(tool, status, result)
-        return result
+            try:
+                result = await fn(call)
+            except DeskError as exc:
+                status = "declined"
+                if tool not in {"end_phone_call", "get_phone_handoff"}:
+                    await call.activity(tool, status, {})
+                if tool in {"book_technician_visit", "get_available_visit_slots", "create_ticket", "escalate_to_supervisor"}:
+                    return {"success": False, "status": "error", "reasonCode": error_reason(str(exc))}
+                raise
+            if "verified" in result:
+                status = "verified" if result["verified"] else "verification required"
+            else:
+                status = str(result.get("status") or result.get("routing") or
+                             ("verified" if result.get("success") else "unconfirmed"))
+            if tool != "get_phone_handoff" and status != "no_call":
+                await call.activity(tool, status, result)
+            return result
+        finally:
+            # Index Cloud Run tool timing without recording the caller, arguments or transcript.
+            print(json.dumps({"event":"phone_tool_timing", "tool":tool, "status":status,
+                              "elapsedMs":round((time.monotonic() - started) * 1000)}), flush=True)
 
     @server.tool()
     async def record_call_turn(utterance: str, previous_agent_reply: str = "") -> Doc:
@@ -105,6 +114,16 @@ def phone_mcp(desk: Desk) -> tuple[FastMCP[Any], PhoneEndpoint]:
     async def lookup_caller_profile(verification_code: str = "") -> Doc:
         """Recognize the inbound telephone number. Pair a private customer account using its current portal verification code."""
         return await run("lookup_caller_profile", lambda c: c.lookup(verification_code))
+
+    @server.tool()
+    async def verify_phone_contact(email: str = "", name: str = "", service_address: str = "", city: str = "",
+                                   state: str = "", postal_code: str = "", callback_phone: str = "",
+                                   verification_code: str = "") -> Doc:
+        """Verify a caller-requested mailbox code. Collect guest contact/address only as needed for service."""
+        from .phone_identity import verify_contact
+        return await run("verify_phone_contact", lambda c: verify_contact(
+            c, email=email, name=name, service_address=service_address, city=city, state=state,
+            postal_code=postal_code, callback_phone=callback_phone, verification_code=verification_code))
 
     @server.tool()
     async def create_ticket(appliance: str, issue: str) -> Doc:

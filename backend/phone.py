@@ -18,6 +18,7 @@ from fastapi import APIRouter, HTTPException, Request, Response
 from vylkor_mcp.common import IST
 
 from .callbacks import execute_voice_callback, due_for_phone
+from .phone_periods import requested_daypart
 from .phone_runtime import PhoneDesk, availability_date, phone_lifespan, preview_visit_slots
 from .field_data import settings
 from .guardrails import priority_declined, priority_kind
@@ -393,6 +394,15 @@ class PhoneCall:
         digit = re.fullmatch(r"(?:<dtmf>|DTMF[: ]+)?([1-7])#?(?:</dtmf>)?", utterance, re.I)
         selection = selected_option(digit[1] if digit else utterance,
                                     offered=bool((initial.get("handoffOffer") or {}).get("active")))
+        original_selection = selection
+        if not selection and not digit:
+            spoken = re.sub(r"[.!?,]+$", "", utterance.strip().casefold())
+            if re.fullmatch(r"(?:i (?:have|need help with) (?:a |an )?)?(?:home |household )?appliances? (?:issue|problem|help)(?:[,.] .+)?", spoken):
+                selection = "1"
+            elif re.fullmatch(r"(?:please )?(?:track|check)(?: the status of)? (?:my |an? |the )?(?:(?:already )?registered |existing |open )(?:complaint|ticket|case)", spoken):
+                selection = "2"
+            elif re.fullmatch(r"(?:please |i (?:need|want) )?(?:smart (?:diagnosis|diagnostics)|device diagnosis)(?: (?:and|&) (?:a )?soft reset)?", spoken):
+                selection = "4"
         preferred = caller_language(str(initial.get("dialect", "AUTO")), utterance, initial.get("_phoneLanguage"))
         add_callback = bool(selection in TARGETS and self.ani and initial.get("_phoneCallback") != self.ani)
 
@@ -402,8 +412,10 @@ class PhoneCall:
             if add_callback:
                 doc["_phoneCallback"] = self.ani
             doc["_phoneLanguage"] = preferred
+            if selection and not original_selection:
+                Desk._select(doc, selection)
 
-        if previous_agent_reply or add_callback or preferred != initial.get("_phoneLanguage"):
+        if previous_agent_reply or add_callback or selection != original_selection or preferred != initial.get("_phoneLanguage"):
             await self.desk.store.update(self.sid, prior)
         if digit:
             state = await self.desk.select_menu(self.sid, digit[1], turn_id=turn_key, wait_dispatch=True)
@@ -510,8 +522,8 @@ class PhoneCall:
             return self.handoff_view(doc)
         current_turn = next(t for t in doc["transcript"] if t["id"] == "cx-" + self.turn and t["speaker"] == "caller")
         if name == "get_available_visit_slots":
-            if not doc.get("customerUid"):
-                return await preview_visit_slots(self.desk.store, self.sid, doc, current_turn)
+            if not doc.get("customerUid") or requested_daypart(current_turn["text"]).label:
+                return await preview_visit_slots(self.desk.store, self.sid, doc, current_turn, hold=bool(doc.get("customerUid")))
             result = await self.desk.available_visit_slots(self.sid, args["date"], current_turn["id"], current_turn["text"])
             return voice_facts(result)
         if name == "book_service_visit":

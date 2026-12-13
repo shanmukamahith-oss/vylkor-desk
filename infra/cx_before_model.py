@@ -120,6 +120,17 @@ def before_model_callback(callback_context, llm_request):
                     times.append(match[1])
             if times:
                 return say(" ".join([row[0], date + ".", ", ".join(times), row[1] + ".", row[2]]))
+            if not data["slots"] and data.get("reasonCode") == "no_slots_in_requested_period":
+                alternatives = {
+                    "en": "There are no open times in the period you requested. Would another time of day or date work?",
+                    "hi": "आपने जो समय माँगा उसमें कोई जगह खाली नहीं है। दिन का कोई दूसरा समय या तारीख ठीक रहेगी?",
+                    "ta": "நீங்கள் கேட்ட நேரத்தில் இடம் இல்லை. வேறு நேரமோ தேதியோ வசதியாக இருக்குமா?",
+                    "te": "మీరు అడిగిన సమయంలో ఖాళీ లేదు. వేరే సమయం లేదా తేదీ అనుకూలంగా ఉంటుందా?",
+                    "kn": "ನೀವು ಕೇಳಿದ ಸಮಯದಲ್ಲಿ ಖಾಲಿ ಇಲ್ಲ. ಬೇರೆ ಸಮಯ ಅಥವಾ ದಿನ ಅನುಕೂಲವೇ?",
+                    "mr": "तुम्ही सांगितलेल्या वेळेत जागा नाही. दुसरी वेळ किंवा तारीख चालेल का?",
+                    "ml": "നിങ്ങൾ ചോദിച്ച സമയത്ത് ഒഴിവില്ല. മറ്റൊരു സമയമോ തീയതിയോ സൗകര്യമാണോ?",
+                }
+                return say(alternatives.get(locale_code(), alternatives["en"]))
             if not data["slots"] and (data.get("calendarVerified") or data.get("holdExpiresAt") or data.get("status") == "no_slots"):
                 return say(row[5] + " " + date + ".")
         return None

@@ -289,3 +289,12 @@ def test_recorded_availability_routes_directly_and_returns_only_exact_times(monk
         "date":"2026-12-17","slots":[{"slot":"2026-12-17T10:00:00+05:30"}], "calendarVerified":True}))
     answer = run(monkeypatch,ctx,[response])
     assert len(answer) == 1 and "10:00" in answer[0][1] and "17/12/2026" in answer[0][1]
+
+
+def test_empty_requested_daypart_offers_a_different_time_without_inventing_slots(monkeypatch):
+    ctx = Context(Part(text="రేపు సాయంత్రం సమయాలు చెప్పండి"))
+    ctx.state.update(vylkor_last_turn="1", vylkor_voice_locale="te")
+    response = Part(function_response=SimpleNamespace(name="get_available_visit_slots", response={
+        "date":"2026-12-17","slots":[],"status":"no_slots","reasonCode":"no_slots_in_requested_period"}))
+    speech = run(monkeypatch,ctx,[response])[0][1]
+    assert "ఖాళీ లేదు" in speech and "వేరే సమయం" in speech

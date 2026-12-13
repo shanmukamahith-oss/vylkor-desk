@@ -219,3 +219,63 @@ async def test_anonymous_slot_preview_never_invents_availability_if_calendar_fai
         await call.action("get_available_visit_slots", {"date":"tomorrow"})
     checker.assert_awaited_once()
     assert not any(k[0] == "vylkor_dispatch_slots" for k in store.resources)
+
+
+@pytest.mark.parametrize(("spoken","expected"), [
+    ("I have a home appliance issue.", "1"), ("Track my existing complaint.", "2"), ("Book a technical visit.", "3"),
+    ("Smart diagnosis and soft reset.", "4"), ("Connect me to a technical specialist.", "5"),
+    ("Connect me to a supervisor.", "6"), ("Repeat the options menu.", "7"),
+])
+async def test_seven_spoken_choices_route_and_retain_the_actual_customer_words(spoken, expected):
+    store = MemoryStore()
+    call = PhoneCall(PhoneDesk(store), "spoken-native-" + expected, "", "1")
+    receipt = await call.caller_turn(spoken, "")
+    s = await store.get(call.sid)
+    assert receipt["selectedOption"] == expected and s["serviceMenu"]["option"] == expected
+    assert [t["text"] for t in s["transcript"] if t["speaker"]=="caller"] == [spoken]
+    if expected in {"1","2","3","4","7"}:
+        assert not s.get("escalation") and not s["actions"]
+
+
+@pytest.mark.parametrize(("text","expected"), [
+    ("in the afternoon", "afternoon"), ("शाम को", "evening"), ("காலை நேரம்", "morning"),
+    ("మధ్యాహ్నం", "afternoon"), ("ಸಂಜೆ", "evening"), ("anything except the morning", "except_morning"),
+    ("सुबह नहीं", "except_morning"), ("సాయంత్రం వద్దు", "except_evening"),
+    ("not morning, afternoon instead", "afternoon"), ("at midnight", "night"),
+])
+def test_requested_phone_period(text, expected):
+    from backend.phone_periods import requested_daypart
+    assert requested_daypart(text).label == expected
+
+
+@pytest.mark.parametrize("verified", [True, False])
+async def test_afternoon_slots_filter_before_limiting_or_reserving_and_distinguish_empty_period(monkeypatch, verified):
+    from datetime import datetime, timedelta
+    from backend.phone_runtime import LiveTools
+    from backend import visit_slots
+    from vylkor_mcp.common import IST
+    day = (datetime.now(IST) + timedelta(days=2)).date()
+    def at(hr):
+        return datetime.fromisoformat(f"{day.isoformat()}T{hr:02}:00:00+05:30")
+    monkeypatch.setattr(LiveTools, "dispatch_busy", AsyncMock(return_value=[(at(15).timestamp(),at(16).timestamp())]))
+    store = MemoryStore()
+    call = PhoneCall(PhoneDesk(store), "daypart-test", "", "1")
+    await call.start()
+    if verified:
+        await store.update(call.sid, lambda d:d.update(customerUid="known",customerProfile={"uid":"known","email":"known@example.invalid"}))
+    await call.caller_turn(f"Which technician visit slots are available on {day} in the afternoon?", "")
+    reply = await call.action("get_available_visit_slots", {"date":day.isoformat()})
+    assert reply["requestedPeriod"] == "afternoon" and reply["held"] is verified
+    assert [t["localTime"] for t in reply["slots"]] == ["12:00 PM","1:00 PM","2:00 PM","4:00 PM"]
+    if verified:
+        booked=(await store.get(call.sid))["_availableVisits"]
+        held=store.resources["vylkor_dispatch_slots",visit_slots.schedule_key()]["visits"]
+        assert [r["slot"] for r in booked["slots"]] == [r["slot"] for r in reply["slots"]]
+        assert {r["start"] for r in held} == {at(h).timestamp() for h in (12,13,14,16)}
+    else:
+        assert ("vylkor_dispatch_slots",visit_slots.schedule_key()) not in store.resources
+    call.turn="2"
+    await call.caller_turn("At night instead please.", "")
+    none=await call.action("get_available_visit_slots", {"date":day.isoformat()})
+    assert not none["slots"] and none["status"]=="no_slots" and none["requestedPeriod"]=="night"
+    assert none["reasonCode"]=="no_slots_in_requested_period"

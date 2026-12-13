@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 from weakref import WeakKeyDictionary
 
 import httpx
+from google.api_core.exceptions import GoogleAPICallError
 from google.auth.exceptions import GoogleAuthError
 from starlette.applications import Starlette
 
@@ -25,6 +26,8 @@ from vylkor_mcp.zendesk import enabled as zendesk_enabled
 from .cloud_auth import adc_token
 from .customer_auth import read, signed
 from .field_data import settings
+from .call_outcomes import verified_profile
+from .phone_periods import requested_daypart
 from . import visit_slots
 from .text_intent import AVAILABLE, BOOK_WORD, callback_requested, visit_slot
 from .operations import is_connected, normalized, safe_failure
@@ -60,7 +63,7 @@ async def phone_lifespan(_: Starlette) -> AsyncIterator[None]:
 
 _SLOT_QUERY = re.compile(
     r"\b(?:what|which|what other|show me|list|check|any)\b.{0,32}\b(?:time slots?|slots?|appointment times?|visit times?)\b"
-    r"|\b(?:times?|slots?)\b.{0,24}\b(?:do you have|open|available)\b|समय.{0,18}खाली|समय.{0,15}मिल|நேர.{0,18}கிடை",
+    r"|\b(?:times?|slots?)\b.{0,24}\b(?:do you have|open|available)\b|समय.{0,18}खाली|समय.{0,15}मिल|நேர.{0,18}கிடை|எந்த.{0,10}நேர|ఏ.{0,8}సమయ|ಯಾವ.{0,10}ಸಮಯ",
     re.I,
 )
 _TIME_WORDS = re.compile(r"\b(?:times?|slots?|visits?|appointments?|technician|specialist|availability)\b|సమయ|స్లాట్|విజిట్|समय|स्लॉट|நேர|ஸ்லாட்|ಸಮಯ", re.I)
@@ -77,10 +80,13 @@ def availability_date(doc: Doc, turn: Doc) -> date | None:
             return None
         parsed = dated_text(text.casefold(), anchor)
         earlier = [r for r in doc.get("transcript", []) if r.get("speaker") == "caller" and r.get("id") != turn["id"]][-3:]
+        prior_availability = bool(earlier and (AVAILABLE.search(earlier[-1]["text"]) or _SLOT_QUERY.search(earlier[-1]["text"])))
+        if not asked and prior_availability and requested_daypart(text).label and not BOOK_WORD.search(text):
+            asked = True
         if parsed and not asked:
             # A date-only answer may complete the caller's immediately preceding availability request.
             remainder = re.sub(r"\b(?:on|for|please|then)\b|[\s.,?!]", "", parsed[1], flags=re.I)
-            asked = not remainder and any(AVAILABLE.search(r["text"]) or _SLOT_QUERY.search(r["text"]) for r in earlier[-1:])
+            asked = not remainder and prior_availability
         if not asked:
             return None
         if parsed:
@@ -93,7 +99,7 @@ def availability_date(doc: Doc, turn: Doc) -> date | None:
     return None
 
 
-async def preview_visit_slots(store: Store, sid: str, doc: Doc, turn: Doc) -> Doc:
+async def preview_visit_slots(store: Store, sid: str, doc: Doc, turn: Doc, *, hold: bool = False) -> Doc:
     Desk._visit_turn(doc, turn["id"], turn["text"])
     allow_agent(doc, "get_available_visit_slots")
     day = availability_date(doc, turn)
@@ -101,20 +107,61 @@ async def preview_visit_slots(store: Store, sid: str, doc: Doc, turn: Doc) -> Do
     if day is None or day < moment.date():
         raise DeskError("Ask which future day the customer wants to check.", 422)
     start = datetime.combine(day, time.min, IST)
+    period = requested_daypart(turn["text"])
+    if hold and not verified_profile(doc):
+        raise DeskError("A verified customer profile is required to hold visit times.", 403)
+    if hold and (existing := Desk._existing_visit_availability(doc)):
+        from .voice_facts import voice_facts
+        return voice_facts(existing)
+    until = moment + timedelta(minutes=visit_slots.HOLD_MINUTES)
+    key = visit_slots.schedule_key()
     try:
         async with asyncio.timeout(8):
             hours, reservations, external = await asyncio.gather(
-                settings(store), read(store, "vylkor_dispatch_slots", visit_slots.schedule_key()),
+                settings(store), read(store, "vylkor_dispatch_slots", key),
                 LiveTools(phone_http(), sid).dispatch_busy(start, start + timedelta(days=1)),
             )
-        busy = external + [(r["start"], r["end"]) for r in visit_slots.active_rows(reservations, moment.timestamp())]
-        open_times = [at for at in visit_slots.working_slots(day, hours, moment)
-                      if not any(low < at.timestamp() + 3600 and high > at.timestamp() for low, high in busy)]
-    except (httpx.HTTPError, ToolError, TimeoutError, ValueError, KeyError, OverflowError) as exc:
+            candidates = [at for at in visit_slots.working_slots(day, hours, moment) if period.allows(at.hour)]
+            def open_times(rows: list[Doc]) -> list[datetime]:
+                busy = external + [(r["start"], r["end"]) for r in rows]
+                return [at for at in candidates if not any(a < at.timestamp()+3600 and b > at.timestamp() for a,b in busy)]
+            if hold:
+                def reserve(schedule: Doc) -> None:
+                    rows = [r for r in visit_slots.active_rows(schedule, moment.timestamp())
+                            if r["sessionId"] != sid or "holdUntil" not in r]
+                    # A simultaneous confirmed visit supersedes any temporary offer.
+                    if not any(r["sessionId"] == sid for r in rows):
+                        rows.extend({"sessionId":sid, "start":at.timestamp(), "end":at.timestamp()+3600,
+                                     "holdUntil":until.timestamp()} for at in open_times(rows)[:5])
+                    if len(rows) > 2000:
+                        raise ToolError("The dispatch schedule is full.")
+                    schedule["visits"] = rows
+                allocated = await store.resource("vylkor_dispatch_slots", key, reserve)
+                times = sorted(datetime.fromtimestamp(r["start"], IST) for r in allocated["visits"]
+                               if r["sessionId"] == sid and "holdUntil" in r)
+            else:
+                times = open_times(visit_slots.active_rows(reservations, moment.timestamp()))
+    except (httpx.HTTPError, GoogleAPICallError, ToolError, TimeoutError, ValueError, KeyError, OverflowError) as exc:
         raise DeskError("The dispatch calendar could not confirm availability for that day.", 503) from exc
-    return {"status":"available" if open_times else "no_slots", "date":day.isoformat(), "timezone":"Asia/Kolkata",
-            "held":False, "slots":[{"slot":at.isoformat(), "localTime":at.strftime("%I:%M %p").lstrip("0")}
-                                  for at in open_times]}
+    result: Doc = {"status":"available" if times else "no_slots", "date":day.isoformat(), "timezone":"Asia/Kolkata",
+                   "held":bool(hold and times), "slots":[{"slot":at.isoformat(), "localTime":at.strftime("%I:%M %p").lstrip("0")}
+                                                         for at in times]}
+    if period.label:
+        result["requestedPeriod"] = period.label
+        if not times:
+            result["reasonCode"] = "no_slots_in_requested_period"
+    if hold:
+        result["holdExpiresAt"] = until.isoformat()
+        def remember(state: Doc) -> None:
+            Desk._visit_turn(state, turn["id"], turn["text"])
+            if verified_profile(state) and state.get("customerUid") == doc.get("customerUid") and not Desk._existing_visit_availability(state):
+                state["_availableVisits"] = result
+                state.pop("_visitOffer", None)
+        updated = await store.update(sid, remember)
+        if existing := Desk._existing_visit_availability(updated):
+            from .voice_facts import voice_facts
+            return voice_facts(existing)
+    return result
 
 
 def route_signature(doc: Doc) -> str:

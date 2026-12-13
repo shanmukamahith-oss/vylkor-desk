@@ -117,6 +117,8 @@ class PcmPlayback extends AudioWorkletProcessor {
     this.ring = new Int16Array(24000 * 32)
     this.rate = 24000
     this.targetMs = 100
+    this.recoveryReserveMs = 100
+    this.stableAudioMs = 0
     this.generation = 0
     this.reset()
     this.port.onmessage = ({data}) => {
@@ -151,10 +153,23 @@ class PcmPlayback extends AudioWorkletProcessor {
       if (this.starvedAt >= 0) {
         this.targetMs = 100
       }
-      // Adapt to variation between packet delivery and its encoded sample duration.
-      if (this.available && this.lastArrival !== null && this.lastGeneration === this.generation) {
-        const jitter = Math.max(0, (currentFrame - this.lastArrival) * 1000 / sampleRate - this.lastDurationMs)
-        this.targetMs = Math.min(100, Math.max(90, this.targetMs * .97 + (90 + jitter) * .03))
+      // Learn from the delay beyond the audio in the preceding packet. A real
+      // delivery burst raises the reserve for recovery and future starts; ongoing
+      // buffered audio keeps playing. Quiet time between turns is not jitter.
+      if (this.lastArrival !== null && this.lastGeneration === this.generation) {
+        const intervalMs = (currentFrame - this.lastArrival) * 1000 / sampleRate
+        const lateMs = Math.max(0, intervalMs - this.lastDurationMs)
+        this.targetMs = Math.min(100, Math.max(90, this.targetMs * .97 + (90 + lateMs) * .03))
+        if (lateMs >= 100) {
+          this.recoveryReserveMs = Math.min(900, Math.max(this.recoveryReserveMs, Math.ceil((lateMs + 80) / 20) * 20))
+          this.stableAudioMs = 0
+        } else if (this.recoveryReserveMs > 100) {
+          this.stableAudioMs += Math.min(intervalMs, this.lastDurationMs)
+          if (this.stableAudioMs >= 6000) {
+            this.recoveryReserveMs = Math.max(100, this.recoveryReserveMs - 50)
+            this.stableAudioMs -= 1000
+          }
+        }
       }
       this.lastArrival = currentFrame
       this.lastDurationMs = incoming.length * 1000 / rate
@@ -191,15 +206,16 @@ class PcmPlayback extends AudioWorkletProcessor {
       const bufferedMs = this.available * 1000 / this.rate
       const waitedMs = (currentFrame - this.firstFrame) * 1000 / sampleRate
       const recovering = this.starvedAt >= 0
-      // One large first packet can satisfy the PCM threshold immediately. Keep a
-      // short clock reserve so a later 20–30ms burst does not drain the speaker.
-      const primed = recovering ? bufferedMs >= 40 || waitedMs >= 16 :
-        bufferedMs >= this.targetMs && waitedMs >= 35
-      if (this.ended || primed || waitedMs >= 140) {
+      // A normal link primes around 90–100ms. After an observed delivery
+      // burst, wait for a bounded reserve before releasing the catch-up batch.
+      const target = this.recoveryReserveMs > 100 ? this.recoveryReserveMs : this.targetMs
+      const clockReserve = recovering || target > 100 ? 16 : 90
+      const primed = bufferedMs >= target && waitedMs >= clockReserve
+      if (this.ended || primed || waitedMs >= Math.max(140, target + 30)) {
         this.playing = true
         if (recovering) {
           const gapMs = Math.round((currentFrame - this.starvedAt) * 1000 / sampleRate)
-          this.port.postMessage({underrunMs: gapMs, targetMs: this.targetMs})
+          this.port.postMessage({underrunMs: gapMs, targetMs: target})
           this.starvedAt = -1
           this.edgeGain = 0
         }

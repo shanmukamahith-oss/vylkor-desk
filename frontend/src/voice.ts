@@ -293,7 +293,7 @@ export async function connectVoice(options: VoiceOptions, unlocked: ReturnType<t
         ready = false
         const timeout = window.setTimeout(() => { if (current.readyState < WebSocket.CLOSING) current.close(4000, 'Setup timeout') }, 45000)
         ws.onopen = () => ws.send(JSON.stringify(
-          {type: 'auth', sessionId: options.sessionId, token: options.token, audioHandshake: 1, clientId}))
+          {type: 'auth', sessionId: options.sessionId, token: options.token, audioHandshake: 1, clientId, diagnostics: measureAcoustics}))
         ws.onmessage = ({ data }: MessageEvent<string | ArrayBuffer>) => {
           if (current !== socket || stopped) return
           lastServerFrame = performance.now()

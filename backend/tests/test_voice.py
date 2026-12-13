@@ -310,3 +310,18 @@ async def test_booking_function_accounts_for_late_caller_clock_suffix(monkeypatc
                                       recorded=bridge.service.input_text.return_value)
     reply = bridge.live.send_tool_response.await_args.kwargs["function_responses"][0].response
     assert reply["localDay"] == "today" and reply["localTime"] == "11:52 PM IST"
+
+
+@pytest.mark.asyncio
+async def test_opt_in_pcm_cadence_reports_timings_after_the_native_audio(bridge, capsys):
+    bridge.cadence_enabled = True
+    await bridge.handle(audio())
+    bridge.channel.output.assert_awaited_once_with(PCM)
+    assert capsys.readouterr().out == ""
+    await bridge.handle(content(turn_complete=True))
+    record = json.loads(capsys.readouterr().out)
+    assert set(record) == {"event", "call", "reason", "maxLoopDelayMs", "packets"}
+    assert record["event"] == "voice_pcm_cadence" and record["reason"] == "turn_complete"
+    assert len(record["call"]) == 16 and record["call"] != bridge.sid
+    assert len(record["packets"]) == 1 and record["packets"][0][1] == round(len(PCM) / 48)
+    assert record["packets"][0][2] >= 0 and not bridge.packet_times

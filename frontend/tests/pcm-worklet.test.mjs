@@ -35,7 +35,7 @@ for (const rate of [24000, 16000]) {
     r.push(28)
     assert.ok(r.render().every(x => x === 0))
     r.push(25)
-    for (let n = 0; n < 14; n++) assert.ok(r.render().every(x => x === 0))
+    for (let n = 0; n < 35; n++) assert.ok(r.render().every(x => x === 0))
     r.push(32)
     assert.ok(r.render().every(x => x === .25))
     r.push(500)
@@ -83,12 +83,12 @@ test('gaps inside a generation report an underrun and raise priming; inter-turn 
   const control = data => r.processor.port.onmessage({data})
   control({start:true})
   r.push(100)
-  for(let i=0;i<75;i++) r.render()
+  for(let i=0;i<85;i++) r.render()
   assert.equal(r.messages.filter(m=>m.underrunMs).length,0)
-  r.push(80)
-  r.render()
+  r.push(240)
+  for(let i=0;i<8;i++) r.render()
   const event = r.messages.find(m=>m.underrunMs)
-  assert.ok(event.underrunMs>10 && event.targetMs>=90 && event.targetMs<=100)
+  assert.ok(event.underrunMs>10 && event.targetMs>=90 && event.targetMs<=900)
   control({end:true})
   for(let i=0;i<90;i++) r.render()
   control({start:true})
@@ -104,7 +104,7 @@ test('the opening playout reserve absorbs a later 28ms packet delay', () => {
     if (n === 48) r.push(110)
     if (n === 82) r.processor.port.onmessage({data:{end:true}})
     const block = r.render()
-    if (n > 14 && n < 83) assert.ok(block.every(x => x > 0))
+    if (n > 35 && n < 83) assert.ok(block.every(x => x > 0))
   }
   assert.equal(r.messages.filter(m => m.underrunMs !== undefined).length, 0)
 })
@@ -113,9 +113,34 @@ test('an immediate end marker preserves the measured gap before a late final pac
   const r = renderer(24000)
   r.processor.port.onmessage({data:{start:true}})
   r.push(100)
-  for (let n = 0; n < 75; n++) r.render()
+  for (let n = 0; n < 86; n++) r.render()
   r.push(25)
   r.processor.port.onmessage({data:{end:true}})
   r.render()
   assert.ok(r.messages.some(m => m.underrunMs > 10))
+})
+
+test('learns the 779ms delivery burst, protects a repeat, and decays after stable audio', () => {
+  const r = renderer(24000)
+  const control = data => r.processor.port.onmessage({data})
+  control({start:true})
+  const arrivals = [0,160,320,1099,1099,1099,1099,1259,1419,1579,2358,2358,2358,2358]
+  for (let t = 2518; t < 27700; t += 160) arrivals.push(t)
+  let next = 0, learned = 0
+  for (let frame = 0; frame * 128 / 48 < 27700; frame++) {
+    const ms = frame * 128 / 48
+    while (next < arrivals.length && arrivals[next] <= ms) {
+      r.push(160)
+      next++
+    }
+    r.render()
+    if (ms >= 1101 && ms < 1105) learned = r.processor.recoveryReserveMs
+  }
+  const gaps = r.messages.filter(m => m.underrunMs !== undefined)
+  assert.equal(gaps.length, 1, 'the first real underrun is retained; the repeated burst is absorbed')
+  assert.ok(learned >= 680 && learned <= 900)
+  assert.ok(gaps[0].underrunMs > 400)
+  assert.equal(r.processor.recoveryReserveMs, 100)
+  control({flush:1})
+  assert.ok(r.render().every(x=>x===0))
 })

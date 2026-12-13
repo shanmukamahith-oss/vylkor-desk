@@ -151,6 +151,7 @@ class AudioChannel:
         self.incoming: asyncio.Queue[tuple[str, bytes]] | None = None
         self.last_input = time.monotonic()
         self.disconnect_code: int | None = None
+        self.trace_cadence = False
         self.send_lock = asyncio.Lock()
 
     async def control(self, event_type: str, **payload: Any) -> None:
@@ -262,6 +263,10 @@ class Bridge:
         self.going_away = False
         self.play_until = 0.0
         self.stop_call = asyncio.Event()
+        self.cadence_enabled = channel.trace_cadence is True
+        self.cadence_origin = time.monotonic()
+        self.packet_times: list[tuple[int, int, int]] = []
+        self.max_loop_delay_ms = 0
 
     def spawn(self, work: Awaitable[Any]) -> asyncio.Task[Any]:
         async def run() -> Any:
@@ -583,7 +588,23 @@ class Bridge:
             await self.channel.control("model_audio_latency",ms=ms,turn=self.turn.number,
                                        measuredFrom="latest-provider-transcription" if self.turn.number else "opening-request")
 
+    async def measure_loop_delay(self) -> None:
+        while True:
+            started = time.monotonic()
+            await asyncio.sleep(.1)
+            self.max_loop_delay_ms = max(self.max_loop_delay_ms, round((time.monotonic() - started - .1) * 1000))
+
+    def report_cadence(self, reason: str) -> None:
+        if self.packet_times:
+            # Relative arrival time, encoded duration and socket write latency. No audio or transcript.
+            print(json.dumps({"event": "voice_pcm_cadence", "call": hashlib.sha256(self.sid.encode()).hexdigest()[:16],
+                              "reason": reason, "maxLoopDelayMs": self.max_loop_delay_ms,
+                              "packets": self.packet_times}), flush=True)
+        self.packet_times.clear()
+        self.max_loop_delay_ms = 0
+
     async def handle(self, msg: types.LiveServerMessage) -> None:
+        received_at = time.monotonic()
         if msg.go_away:
             self.going_away = True
         update = msg.session_resumption_update
@@ -596,6 +617,8 @@ class Bridge:
         c = msg.server_content
         if c:
             if c.interrupted:
+                if self.cadence_enabled:
+                    self.report_cadence("interrupted")
                 self.turn.response_ended = True
                 self.playing = False
                 self.play_until = 0
@@ -613,10 +636,17 @@ class Bridge:
                             self.playing = True
                             await self.channel.control("audio_start", source="gemini-native", voice=VOICE_NAME)
                         await self.channel.output(blob.data)
+                        if self.cadence_enabled:
+                            self.packet_times.append((round((received_at - self.cadence_origin) * 1000),
+                                                      round(len(blob.data) / 48), round((time.monotonic() - received_at) * 1000)))
+                            if len(self.packet_times) == 256:
+                                self.report_cadence("continued")
                         self.play_until = max(time.monotonic(),self.play_until)+len(blob.data)/48000
                 if c.output_transcription and c.output_transcription.text:
                     self.agent.append(c.output_transcription.text)
             if c.turn_complete:
+                if self.cadence_enabled:
+                    self.report_cadence("turn_complete")
                 if self.playing:
                     await self.channel.control("audio_end", source="gemini-native", voice=VOICE_NAME, turn=self.turn.number)
                 if self.playing or self.agent:
@@ -667,10 +697,15 @@ class Bridge:
 
     async def run(self) -> None:
         try:
-            await first(self.read_caller(), self.read_model(), self.watch_status(), self.stop_call.wait())
+            loops = [self.read_caller(), self.read_model(), self.watch_status(), self.stop_call.wait()]
+            if self.cadence_enabled:
+                loops.append(self.measure_loop_delay())
+            await first(*loops)
             if self.stop_call.is_set():
                 raise CallEnded
         finally:
+            if self.cadence_enabled:
+                self.report_cadence("closed")
             self.commit_input()
             self.flush_agent()
             self.closed = True
@@ -845,6 +880,7 @@ async def serve_browser(service: Desk, ws: WebSocket) -> None:
         if (auth.get("type") != "auth" or not isinstance(auth.get("sessionId"), str)
                 or not isinstance(auth.get("token"), str)):
             raise ValueError("Missing session authorization")
+        channel.trace_cadence = auth.get("diagnostics") is True
         await _session(service, channel, auth["sessionId"], auth["token"], identity["uid"],
                        audio_handshake=True, client_key=auth.get("clientId", "") if re.fullmatch(
                            r"[a-f0-9]{32}", str(auth.get("clientId", ""))) else "")

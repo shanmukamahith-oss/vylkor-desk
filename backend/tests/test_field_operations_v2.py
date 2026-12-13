@@ -130,6 +130,9 @@ async def test_invite_contains_real_calendar_attachment_and_approved_copies(desk
     ready_html = second.get_body(preferencelist=("html",)).get_content()
     assert "Answer Call Now" in ready_html and "&amp;answer=1" in ready_html
     assert "answer=1" not in first_html and b"answer=1" not in next(first.iter_attachments()).get_payload(decode=True)
+    assert b"answer=1" in next(second.iter_attachments()).get_payload(decode=True)
+    assert b"SEQUENCE:2" in next(first.iter_attachments()).get_payload(decode=True)
+    assert b"SEQUENCE:3" in next(second.iter_attachments()).get_payload(decode=True)
     assert first["Message-ID"]!=second["Message-ID"]
 
 
@@ -271,6 +274,24 @@ async def test_calendar_event_attendee_verifies_and_conflict_adopts_same_generat
     assert sent["transparency"]=="transparent"
 
 
+@pytest.mark.parametrize("wrong_attendee", [False, True])
+async def test_complete_calendar_insert_receipt_checks_ownership_without_another_round_trip(monkeypatch, wrong_attendee):
+    monkeypatch.setenv("GOOGLE_CALENDAR_ID", "owned@example.invalid")
+    row = {"id":"c"*32, "slot":future(), "generation":1, "email":"caller@example.invalid"}
+    async def insert(_gateway, method, _url, **opts):
+        assert method == "POST"
+        event = {**opts["body"], "htmlLink":"https://calendar.google.com/calendar/event?eid=example"}
+        if wrong_attendee:
+            event["attendees"] = [{"email":"other@example.invalid"}]
+        return event
+    monkeypatch.setattr(callbacks.Gateway, "workspace", insert)
+    if wrong_attendee:
+        with pytest.raises(ValueError, match="could not confirm"):
+            await callbacks.calendar(row)
+    else:
+        assert (await callbacks.calendar(row))["eventId"] == callbacks.generation_id(row)
+
+
 async def test_field_ledger_changes_only_owned_public_status_cell(desk,monkeypatch):
     ref=await seed_job(desk)
     record=desk.store.resources["bookings",ref]
@@ -341,6 +362,19 @@ async def test_voice_callback_uses_original_spoken_time_replays_once_and_moves_s
         await callbacks.execute_voice_callback(desk, sid, {"slot":future()}, "Don't call me after two minutes.", "decline", "en")
 
 
+async def test_open_priority_case_allows_explicit_callback_until_customer_goodbye(desk, providers):
+    sid = (await desk.create(customer_profile=profile()))["id"]
+    words = "Please call me after two minutes."
+    await desk.input_text(sid, words, "verified-callback")
+    await desk.store.update(sid, lambda d: d.update(status="escalated", escalation={"contactMode":"priority_follow_up"}))
+    result = await callbacks.execute_voice_callback(desk, sid, {}, words, "verified-callback", "en")
+    assert result["emailSent"] and providers["calendar"] == 1
+    await desk.store.update(sid, lambda d: d.update(_customerWorkflowEnded=True))
+    with pytest.raises(HTTPException, match="verified active"):
+        await callbacks.execute_voice_callback(desk, sid, {}, words, "verified-callback", "en")
+    assert providers["calendar"] == 1
+
+
 def test_callback_clocks_use_the_real_india_turn_including_midnight():
     from backend.text_intent import requested_callback_slot
     instant = datetime.fromisoformat("2026-12-12T23:49:04+05:30")
@@ -350,7 +384,7 @@ def test_callback_clocks_use_the_real_india_turn_including_midnight():
         assert requested_callback_slot(words, late).isoformat() == "2026-12-13T00:01:04+05:30"
 
 
-async def test_phone_records_and_schedules_first_request_with_verified_background_gmail(desk, providers, monkeypatch):
+async def test_phone_records_and_schedules_first_request_with_verified_gmail(desk, providers, monkeypatch):
     from backend.phone import PhoneCall
     from backend.field_data import doc_read
     monkeypatch.setenv("VYLKOR_FCR_TASK_QUEUE", "production-queue")
@@ -366,8 +400,8 @@ async def test_phone_records_and_schedules_first_request_with_verified_backgroun
     call.turn = "2"
     result = await call.caller_turn("Can you call me right after two minutes?", "")
     receipt = result["callbackReceipt"]
-    assert receipt["status"] == "scheduled" and receipt["emailStatus"] == "pending" and not receipt["emailSent"]
-    assert queued == [(receipt["id"], 1, False), (receipt["id"], 1, True)] and providers == {"calendar":1}
+    assert receipt["status"] == "scheduled" and receipt["emailStatus"] == "accepted" and receipt["emailSent"]
+    assert queued == [(receipt["id"], 1, False), (receipt["id"], 1, True)] and providers == {"calendar":1, "invite":1}
     await callbacks.confirm_email(desk.store, receipt["id"], 1)
     await callbacks.confirm_email(desk.store, receipt["id"], 1)
     assert providers == {"calendar":1, "invite":1}

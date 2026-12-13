@@ -174,3 +174,76 @@ async def test_budget_preflight_and_resumption_are_read_only(monkeypatch):
     with pytest.raises(HTTPException) as err:
         await connectivity.reserve_customer_call(store, check_only=True)
     assert err.value.status_code == 429
+
+
+def test_empty_transcript_on_admitted_reconnect_does_not_replay_welcome(sockets):
+    client, _, call, native, _, _ = sockets
+    with client.websocket_connect("/ws/voice", headers=ORIGIN) as first:
+        authenticate(first, call)
+        first.send_json({"type":"audio_ready"})
+        until(first,"ready")
+        first.send_json({"type":"ping"})
+        until(first,"pong")
+        first.close(code=1001)
+    with client.websocket_connect("/ws/voice", headers=ORIGIN) as retry:
+        authenticate(retry, call)
+        retry.send_json({"type":"audio_ready"})
+        assert until(retry, "ready")["resumed"] is True
+        retry.send_json({"type":"ping"})
+        until(retry,"pong")
+        retry.send_json({"type":"stop"})
+    assert native.send_client_content.await_count == 1
+
+
+def test_provider_go_away_resumes_on_same_browser_socket_and_admission(sockets):
+    from google.genai import types
+
+    client, _, call, native, admit, contexts = sockets
+    first_receive = True
+
+    async def rotate():
+        nonlocal first_receive
+        if first_receive:
+            first_receive = False
+            yield types.LiveServerMessage(go_away=types.LiveServerGoAway(time_left="10s"),
+                                          session_resumption_update=types.LiveServerSessionResumptionUpdate(
+                                              resumable=True, new_handle="fresh-test-handle"))
+        else:
+            await asyncio.Future()
+
+    native.receive = rotate
+    with client.websocket_connect("/ws/voice", headers=ORIGIN) as socket:
+        authenticate(socket, call)
+        socket.send_json({"type":"audio_ready"})
+        until(socket,"ready")
+        event = until(socket,"provider_resumed")
+        assert event["voice"] == "Kore" and event["nativeHandle"] and contexts[-1]["_resumeHandle"] == "fresh-test-handle"
+        socket.send_json({"type":"ping"})
+        until(socket, "pong")
+        socket.send_json({"type":"stop"})
+    assert native.send_client_content.await_count == 1
+    admit.assert_awaited_once()
+
+def test_provider_context_and_deadline_come_from_the_winning_claim(sockets, monkeypatch):
+    import time
+
+    client, desk, call, native, _, contexts = sockets
+    claim = desk.claim_voice
+    expires = time.time() + 130
+
+    async def previous_worker_finishes(sid, token, **options):
+        await desk.store.update(sid, lambda doc: doc.update(_resumeHandle="late-provider-handle", _voiceConnected=True,
+                                _voiceLanguage="hi", _voiceDeadline=expires, transcript=[{"speaker":"caller","text":"फ्रिज"}]))
+        return await claim(sid, token, **options)
+
+    monkeypatch.setattr(desk, "claim_voice", previous_worker_finishes)
+    with client.websocket_connect("/ws/voice", headers=ORIGIN) as socket:
+        authenticate(socket, call)
+        assert contexts[0]["_resumeHandle"] == "late-provider-handle"
+        assert contexts[0]["lockedLanguage"] == "hi"
+        assert contexts[0]["recentConversation"] == [{"speaker":"caller","text":"फ्रिज"}]
+        socket.send_json({"type":"audio_ready"})
+        assert until(socket, "ready")["resumed"]
+        socket.send_json({"type":"stop"})
+    native.send_client_content.assert_not_awaited()
+    assert client.portal.call(desk.store.get,call["id"])["_voiceDeadline"] == expires

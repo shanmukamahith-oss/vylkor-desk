@@ -49,19 +49,29 @@ async def test_denied_zendesk_tenant_is_typed_and_field_ticket_stays_owned(monke
             await Zendesk(client).verify_connection()
 
 
-async def test_safety_phone_prepares_mandatory_supervisor_transfer(monkeypatch):
-    monkeypatch.setenv("SUPERVISOR_FORWARD_NUMBER","+12025550145")
+async def test_safety_phone_keeps_caller_with_agent_and_routes_to_emergency_queue():
     desk=Desk(MemoryStore())
     call=PhoneCall(desk,"v2-safety-case","","1")
     outcome=await call.caller_turn("My appliance is sparking and smoke is coming out.","")
-    assert outcome["prepareTransfer"]=="supervisor"
-    assert (await call.prepare_transfer())["transferStatus"]=="transfer_requested"
+    assert outcome["queue"] == "Safety & Field Emergency Supervisor" and outcome["priority"] == "urgent"
+    assert outcome["callerConnected"] and not (await desk.store.get(call.sid)).get("_phoneEnded")
 
 
-def test_reported_three_way_request_and_following_blind_transfer_are_distinct():
+def test_explicit_requests_for_staff_map_to_their_follow_up_queues():
     from backend.call_menu import conference_request
     for line in ("Can you loop supervisor into this call? I mean, keep supervisor in this conference.",
                  "No, no, no. Add him in the conference. Add supervisor in the conference."):
-        assert conference_request(line) and not selected_option(line)
+        assert conference_request(line) and selected_option(line) == "6"
     assert selected_option("Okay, okay then call live technical specialist.") == "5"
     assert not selected_option("Don't call a technical specialist.")
+
+
+@pytest.mark.parametrize("utterance,option", [
+    ("My refrigerator is broken. I need a technical specialist to call me back.", "5"),
+    ("I need to speak with your supervisor right now", "6"),
+    ("Please ask a supervisor to email me", "6"),
+    ("Will my technician call me?", ""),
+    ("Do not ask a specialist to call me back", ""),
+])
+def test_explicit_mid_call_contact_requests(utterance, option):
+    assert selected_option(utterance) == option

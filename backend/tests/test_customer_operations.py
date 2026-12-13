@@ -102,7 +102,9 @@ async def test_end_to_end_customer_booking_lookup_and_parallel_mails(desk,monkey
         return
     customer, field=messages["send_receipt"],messages["send_dispatch"]
     assert customer["To"]==PROFILE["email"] and field["To"]=="field@example.invalid"
-    assert customer["Cc"]==field["Cc"]=="shanmukamahith@gmail.com"
+    assert [addr.addr_spec for addr in customer["Cc"].addresses] == [
+        "shanmukamahith@gmail.com", "support@hcltechnologies-17985.zendesk.com"]
+    assert field["Cc"] == "shanmukamahith@gmail.com"
     html=customer.get_body(preferencelist=("html",)).get_content()
     if fail_mirror:
         assert "pending verification" in html.casefold() and "eid=publicopaque" not in html and result["status"]=="partial"
@@ -191,7 +193,7 @@ async def test_latest_booking_preserves_type_among_newer_unrelated_cases(desk):
     assert exact["found"] and "Assigned to" not in exact["confirmation"]
 
 
-async def test_direct_visit_queues_one_idempotent_paperwork_job_after_booking(desk, monkeypatch):
+async def test_direct_visit_awaits_paperwork_and_keeps_one_recovery_job(desk, monkeypatch):
     import backend.service as service
     from unittest.mock import AsyncMock
     monkeypatch.setenv("VYLKOR_FCR_TASK_QUEUE", "demo-receipts")
@@ -216,8 +218,8 @@ async def test_direct_visit_queues_one_idempotent_paperwork_job_after_booking(de
     await desk.input_text(sid, text, "customer-request")
     receipt = await desk.book_requested_visit(sid, {"slot":"2001-02-11T15:00:00+05:30", "appliance":"television"},
                                               "customer-request", text)
-    assert receipt["bookingVerified"] and receipt["workspaceStatus"] == "pending" and receipt["slot"] == SLOT
-    assert names == ["book_dispatch"] and not receipt.get("messageId")
+    assert receipt["bookingVerified"] and receipt["workspaceStatus"] == "complete" and receipt["slot"] == SLOT
+    assert names[0] == "book_dispatch" and receipt["messageId"] == "receipt" and receipt["dispatchMessageId"] == "dispatch"
     enqueued.assert_awaited_once_with(sid, "demo-receipts", visit_work=True)
     await desk.store.update(sid, lambda doc: doc.update(status="completed"))
     assert await desk.finish_visit_paperwork(sid) == {"status":"complete"}

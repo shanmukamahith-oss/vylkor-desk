@@ -35,7 +35,7 @@ async def test_incomplete_tamil_request_keeps_caller_words_without_injected_spok
     said = "கூல் ஆகல. நாளைக்கு காலைல 10 மணிக்கு டெக்னீஷியன் அனுப்புங்க."
     await b.transcription(types.Transcription(text=said, finished=True))
     await b.turn.save
-    desk.input_text.assert_awaited_once_with("case", said, b.turn.id, wait_dispatch=False)
+    desk.input_text.assert_awaited_once_with("case", said, b.turn.id, wait_dispatch=True)
     assert b.lang == "ta"
     desk.invoke.assert_not_awaited()
     live.send_client_content.assert_not_awaited()

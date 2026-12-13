@@ -56,29 +56,31 @@ async def test_specialist_selection_replays_and_closing_do_not_duplicate_deliver
     pending = await desk.input_text(sid, "talk to specialist", "voice-turn", final=False)
     assert not pending.get("forwarding")
     result = await desk.input_text(sid, "talk to specialist", "voice-turn", final=True)
-    card = result["forwarding"]
-    assert card["telUrl"] == "tel:" + test_number and card["queue"] == "Technical Specialist Live Transfer"
-    assert card["ticketId"].startswith("VKT-") and card["zendeskTicketId"] == "82"
+    card = result["priorityContact"]
+    assert "telUrl" not in card and card["queue"] == "Technical Specialist Priority Desk"
+    assert card["priority"] == "urgent" and card["alertAccepted"] and card["customerAlertAccepted"]
+    assert card["reference"].startswith("ESC-") and card["zendeskTicketId"] == "82"
     assert test_number not in str(await desk.store.get(sid))
     await desk.request_forward(sid, "specialist", turn_id="clicked-again")
     await asyncio.gather(desk.end_voice(sid), Desk(desk.store).end_voice(sid))
     assert calls[("TECHNICAL_SPECIALIST", "customer_email")] == calls[("TECHNICAL_SPECIALIST", "gmail")] == 1
 
 
-async def test_safety_case_requires_separate_transport_consent_and_keeps_priority(workflow):
+async def test_safety_and_independent_specialist_route_both_stay_urgent(workflow):
     desk, calls = workflow
     sid = (await desk.create(customer_profile=PROFILE))["id"]
     state = await desk.input_text(sid, "The AC is giving off smoke.")
-    assert state["handoffOffer"]["active"] and not state.get("forwarding")
+    assert not state["handoffOffer"]["active"] and not state.get("forwarding")
     assert state["escalation"]["route"] == "Safety & Field Emergency Supervisor"
     await desk.request_forward(sid, "continue")
     after_decline = await desk.input_text(sid, "Thanks for recording that.")
     assert not after_decline["handoffOffer"]["active"]
     chosen = await desk.request_forward(sid, "specialist")
-    assert chosen["forwarding"]["queue"] == "Technical Specialist Live Transfer"
+    assert chosen["priorityContact"]["queue"] == "Technical Specialist Priority Desk"
+    assert chosen["specialistCase"]["reference"] != chosen["escalation"]["reference"]
     assert chosen["escalation"]["route"] == state["escalation"]["route"]
     await desk.end_voice(sid)
-    assert calls[("TECHNICAL_SPECIALIST", "customer_email")] == 1 and calls[("SAFETY_HAZARD", "customer_email")] == 0
+    assert calls[("TECHNICAL_SPECIALIST", "customer_email")] == 1 and calls[("SAFETY_HAZARD", "customer_email")] == 1
     assert calls[("TECHNICAL_SPECIALIST", "zendesk")] == calls[("SAFETY_HAZARD", "zendesk")] == 1
 
 
@@ -134,19 +136,45 @@ async def test_late_phone_pairing_keeps_existing_ticket_and_only_sends_one_new_c
     # PhoneCall.lookup alone supplies this identity after successful proof of control.
     await desk.store.update(sid, lambda row: row.update(customerUid=PROFILE["uid"], customerProfile=PROFILE.copy()))
     await asyncio.gather(desk.reconcile_phone_pairing(sid), Desk(desk.store).reconcile_phone_pairing(sid))
-    assert calls[(case["reason"], "customer_email")] == 0
+    assert calls[(case["reason"], "customer_email")] == 1
     await desk.select_menu(sid, 6)
     assert (await desk.get(sid))["serviceMenu"]["option"] == "6"
     after = desk.store.resources["tickets", ticket]
-    assert after["sessionId"] == sid and after["customerUid"] == PROFILE["uid"] and after["priority"] == "high"
+    assert after["sessionId"] == sid and after["customerUid"] == PROFILE["uid"] and after["priority"] == "urgent"
     assert before["customerUid"] == "" and after["zendeskTicketId"] == before["zendeskTicketId"]
     for channel in ("gmail","customer_email","pairing","zendesk","ledger","document"):
         assert calls[(case["reason"],channel)] == 1
 
-async def test_safety_unanswered_choice_still_emails_once_at_end(workflow):
+async def test_safety_immediately_sends_customer_mail_once(workflow):
     desk,calls=workflow
     sid=(await desk.create(customer_profile=PROFILE))["id"]
     await desk.input_text(sid,"The fridge is producing smoke")
-    assert calls[("SAFETY_HAZARD","gmail")]==1 and calls[("SAFETY_HAZARD","customer_email")]==0
+    assert calls[("SAFETY_HAZARD","gmail")]==1 and calls[("SAFETY_HAZARD","customer_email")]==1
     await asyncio.gather(desk.end_voice(sid),Desk(desk.store).end_voice(sid))
     assert calls[("SAFETY_HAZARD","customer_email")]==1
+
+async def test_independent_technician_reply_and_resolution_stay_with_specialist_ticket(workflow, monkeypatch):
+    from backend import staff_updates
+    from backend.call_outcomes import service_ticket_id
+    desk, _ = workflow
+    sid = (await desk.create(customer_profile=PROFILE))["id"]
+    supervisor = (await desk.input_text(sid, "The refrigerator is smoking"))["escalation"]
+    specialist = (await desk.select_menu(sid, 5))["specialistCase"]
+    assert (await desk.inbox(1, technical=True))[0]["reference"] == specialist["reference"]
+    args = {"case_reason": specialist["reason"]}
+    accepted = await desk.takeover(sid, **args)
+    assert accepted["escalation"]["reference"] == specialist["reference"]
+    assert accepted["escalation"]["status"] == "accepted"
+    notices = []
+    async def update(store, context, status, message, event):
+        case = context["escalation"]
+        notices.append((case["reference"], service_ticket_id(sid, case), status))
+    monkeypatch.setattr(staff_updates, "case_update", update)
+    await desk.supervisor_text(sid, "The technical service team is reviewing this.", request_id="qa-message", **args)
+    await desk.resolve(sid, **args)
+    assert notices == [(specialist["reference"], service_ticket_id(sid,specialist), status)
+                       for status in ("In review", "Resolved")]
+    assert service_ticket_id(sid,specialist) != service_ticket_id(sid,supervisor)
+    current = await desk.get(sid)
+    assert current["escalation"]["reference"] == supervisor["reference"]
+    assert current["escalation"]["status"] == "waiting" and current["specialistCase"]["status"] == "resolved"

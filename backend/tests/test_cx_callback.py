@@ -192,18 +192,20 @@ def test_phone_release_updates_only_the_existing_number_bound_version(monkeypatc
     assert patches == [("app_version", {"appVersion": "new"})]
 
 
-def test_native_forward_uses_only_prepared_backend_receipt_and_keeps_fallback_open(monkeypatch):
+def test_priority_selection_reports_service_facts_and_accepts_another_turn(monkeypatch):
     ctx = Context(Part(text="<context>user pressed 5 on keypad.</context>"))
-    assert [item[0] for item in run(monkeypatch, ctx)] == ["record_call_turn"]
+    assert run(monkeypatch, ctx)[0][0] == "record_call_turn"
     receipt = Part(function_response=SimpleNamespace(name="record_call_turn", response={
-        "verifiedAccount": True, "prepareTransfer": "specialist"}))
-    assert run(monkeypatch, ctx, [receipt]) == [("prepare_phone_transfer", {})]
-    def result(data):
-        return run(monkeypatch, ctx, [Part(function_response=SimpleNamespace(name="prepare_phone_transfer", response=data))])
-    assert result({"transferStatus": "callback_requested", "confirmation": "Our team has your case."}) is None
-    reply = result({"transferStatus": "transfer_requested", "target": "specialist", "destination": "+12025550144",
-                    "confirmation": "Our team has your case. Here is their direct number."})
-    assert len(reply) == 1 and reply[0][0] == "end_session"
-    assert reply[0][1]["session_escalated"] is True
-    assert reply[0][1]["params"]["telephonyTransferCall"] == ctx.state["telephonyTransferCall"] == {"phoneNumber": "+12025550144"}
-    assert set(reply[0][1]["params"]) == {"telephonyTransferCall"} and "escalationMessage" not in ctx.state
+        "verifiedAccount":True, "announcePriority":True, "queue":"Technical Specialist Priority Desk",
+        "reference":"ESC-123456ABCDEF", "priority":"urgent", "routing":"verified",
+        "supervisorAlertAccepted":True, "customerAlertAccepted":False, "zendeskTicketId":"37"}))
+    hidden = []
+    config = SimpleNamespace(system_instruction=SimpleNamespace(parts=[]), hide_tool=hidden.append)
+    assert callbacks.before_model_callback(ctx, SimpleNamespace(config=config, contents=[SimpleNamespace(parts=[receipt])])) is None
+    prompt = config.system_instruction.parts[-1][1]
+    assert "ESC-123456ABCDEF" in prompt and '"customerAlertAccepted": false' in prompt
+    assert "phone or email" in prompt and "Keep this call open" in prompt
+    assert "end_session" in hidden and "telephonyTransferCall" not in ctx.state
+    ctx.event_id = "2"
+    ctx.part = Part(text="What is my reference?")
+    assert run(monkeypatch, ctx)[0][0] == "record_call_turn"

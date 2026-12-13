@@ -32,7 +32,7 @@ async def test_routing_inbox_and_takeover_stream_across_service_instances(phrase
         if len(seen) == 2:
             arrived.set()
         await asyncio.wait_for(arrived.wait(), 2)
-        return {"externalId": channel + "42", "url": "https://docs.google.com/spreadsheets/d/s" if channel == "ledger" else None}
+        return {"externalId": channel + "42", "routingVerified": channel == "zendesk", "url": "https://docs.google.com/spreadsheets/d/s" if channel == "ledger" else None}
     monkeypatch.setattr(Desk, "_notify", notify)
     sid = (await live.create(live=True))["id"]
     second = Desk(live.store)
@@ -43,10 +43,10 @@ async def test_routing_inbox_and_takeover_stream_across_service_instances(phrase
     queue = await asyncio.wait_for(anext(stream), 1)
     assert queue[0]["sessionId"] == sid and queue[0]["reason"] == expected
     routed = await live.escalate(sid)
-    assert sorted(seen) == ["gmail", "ledger"] and routed["escalation"]["routingStatus"] == "verified"
+    assert sorted(seen) == ["document", "gmail", "ledger", "ticket", "zendesk"] and routed["escalation"]["routingStatus"] == "verified"
     assert routed["escalation"]["alertAccepted"] and first_ref == routed["escalation"]["reference"]
     again = await second.invoke(sid, "escalate_to_supervisor", {"reason": expected})
-    assert again["success"] and again["externalId"] == first_ref and len(seen) == 2
+    assert again["success"] and again["externalId"] == first_ref and len(seen) == 5
     assert any(a["tool"] == "escalate_to_supervisor" and a["status"] == "Escalated" for a in routed["actions"])
     wait = await live.input_text(sid, "I am still here", turn_id="new")
     assert wait["status"] == "escalated"
@@ -72,15 +72,16 @@ async def test_escalation_failure_is_explicit_callback_can_be_added_once(live, m
     sid = (await live.create(live=True))["id"]
     state = await live.escalate(sid)
     assert state["escalation"]["routingStatus"] == "partial" and not state["escalation"]["alertAccepted"]
-    assert "pending confirmation" in state["escalation"]["confirmation"]
+    assert "URGENT" in state["escalation"]["confirmation"]
+    assert not state["priorityContact"]["alertAccepted"]
     await live.escalate(sid, callback=True)
     await live.escalate(sid, callback=True)
-    assert calls == {"gmail": 1, "ledger": 1, "calendar": 1}
+    assert calls == {"gmail": 1, "ledger": 1, "calendar": 1, "document": 1, "ticket": 1, "zendesk": 1}
 
 
 async def test_thresholds_verified_before_typed_or_model_escalation(live, monkeypatch):
     async def accept(self, channel, doc):
-        return {"externalId": channel + "-42"}
+        return {"externalId": channel + "-42", "routingVerified": channel == "zendesk"}
     monkeypatch.setattr(Desk, "_notify", accept)
     sid = (await live.create(live=True))["id"]
     low = await live.message(sid, "I request a refund of 4500")

@@ -20,7 +20,6 @@ TOOLS = {
     "schedule_callback",
     "escalate_to_supervisor",
     "end_phone_call",
-    "prepare_phone_transfer",
     "record_first_contact_fix",
 }
 
@@ -226,12 +225,10 @@ async def test_phone_uses_requested_relative_date_and_confirmed_offer(monkeypatc
 
 
 @pytest.mark.parametrize("option", list("1234567"))
-async def test_real_ces_keypad_envelope_selects_service_and_scopes_transfer(option, monkeypatch):
+async def test_real_ces_keypad_envelope_selects_service_with_continued_conversation(option):
     from backend.phone import PhoneCall
-    from backend.service import Desk, DeskError
+    from backend.service import Desk
 
-    monkeypatch.setenv("TECHNICAL_SPECIALIST_FORWARD_NUMBER", "+12025550144")
-    monkeypatch.setenv("SUPERVISOR_FORWARD_NUMBER", "+12025550145")
     desk = Desk(MemoryStore())
     call = PhoneCall(desk, "keypad-" + option, "", "1")
     response = await call.caller_turn(f"<context>user pressed {option} on keypad.</context>", "")
@@ -239,19 +236,14 @@ async def test_real_ces_keypad_envelope_selects_service_and_scopes_transfer(opti
     doc = await desk.store.get(call.sid)
     assert doc["serviceMenu"]["option"] == option and len([t for t in doc["transcript"] if t["speaker"] == "caller"]) == 1
     if option in {"5", "6"}:
-        target = "specialist" if option == "5" else "supervisor"
-        assert response["prepareTransfer"] == target
-        relay = await call.prepare_transfer()
-        assert relay["destination"] == ("+12025550144" if option == "5" else "+12025550145")
-        assert relay["transferStatus"] == "transfer_requested" and relay["reference"]
-        assert (await desk.store.get(call.sid))["_phoneEnded"]
+        expected = "Technical Specialist Priority Desk" if option == "5" else "Frontline Escalation Supervisor"
+        assert response["queue"] == expected and response["priority"] == "urgent"
+        assert response["announcePriority"] and response["callerConnected"] and response["reference"].startswith("ESC-")
+        assert not response["customerAlertAccepted"] and not doc.get("_phoneEnded")
         later = PhoneCall(desk, "keypad-" + option, "", "2")
-        with pytest.raises(DeskError, match="choose"):
-            await later.prepare_transfer()
-    else:
-        assert "prepareTransfer" not in response
-        with pytest.raises(DeskError, match="choose"):
-            await call.prepare_transfer()
+        reply = await later.caller_turn("What is my reference?", "Can I help you with anything else?")
+        assert reply["reference"] == response["reference"] and not reply["announcePriority"]
+    assert "prepareTransfer" not in response and "destination" not in response
 
 
 async def test_real_keypad_challenge_pairs_account_without_becoming_a_menu_choice(monkeypatch):
@@ -282,11 +274,10 @@ async def test_complete_spoken_human_choice_is_consent_not_an_offer(choice, targ
     phone = PhoneCall(desk, "spoken-" + target, "", "1")
     offer = await phone.caller_turn("I already tried those checks and it still doesn't work.", "")
     assert offer["offerHumanChoice"] and "prepareTransfer" not in offer
-    with pytest.raises(DeskError, match="choose"):
-        await phone.prepare_transfer()
     phone.turn = "2"
     result = await phone.caller_turn(choice, "Would you like a technical specialist or a supervisor?")
-    assert result["prepareTransfer"] == target
+    assert result["priority"] == "urgent" and result["announcePriority"] and result["callerConnected"]
+    assert result["queue"] == ("Technical Specialist Priority Desk" if target == "specialist" else "Frontline Escalation Supervisor")
 
 
 async def test_model_cannot_open_an_unsolicited_supervisor_case_from_a_reference_label():
@@ -300,3 +291,50 @@ async def test_model_cannot_open_an_unsolicited_supervisor_case_from_a_reference
     with pytest.raises(DeskError, match="Ask the caller"):
         await phone.action("escalate_to_supervisor", {"reason": "MANUAL_REQUEST"})
     assert not (await desk.store.get(phone.sid)).get("escalation")
+
+
+async def test_parallel_specialist_case_is_announced_only_on_the_new_request():
+    from backend.phone import PhoneCall
+    from backend.service import Desk
+
+    desk = Desk(MemoryStore())
+    phone = PhoneCall(desk, "both-priority-routes", "", "1")
+    supervisor = await phone.caller_turn("6", "")
+    phone.turn = "2"
+    specialist = await phone.caller_turn("5", "")
+    assert specialist["reference"] != supervisor["reference"] and specialist["announcePriority"]
+    phone.turn = "3"
+    followup = await phone.caller_turn("Can you suggest another safe step?", "")
+    assert followup["reference"] == specialist["reference"] and not followup["announcePriority"]
+
+
+async def test_paired_phone_can_schedule_a_portal_callback_after_urgent_followup(monkeypatch):
+    from unittest.mock import AsyncMock
+    from backend import callbacks
+    from backend.phone import PhoneCall
+    from backend.service import Desk
+
+    desk = Desk(MemoryStore())
+    phone = PhoneCall(desk, "paired-priority-callback", "+12025550144", "1")
+    profile = {"uid": "member", "name": "Sam", "email": "sam@example.net", "phone": phone.ani}
+    code = "158302"
+    desk.store.resources["users", profile["uid"]] = profile
+    desk.store.resources["vylkor_phone_codes", profile["uid"]] = {
+        "digest": auth.mac("phone-code", "|".join((profile["uid"], phone.ani, code))),
+        "expires": int(time.time()) + 120,
+    }
+    assert (await phone.lookup(code))["verified"]
+    case = await phone.caller_turn("5", "")
+    assert case["callerConnected"]
+    phone.turn = "2"
+    scheduled = AsyncMock(side_effect=lambda store, uid, body, **kw: {
+        "id": "callback-case", "slot": body.slot, "calendarUrl": "https://calendar.google.com/example",
+        "emailSent": True, "emailStatus": "accepted",
+    })
+    monkeypatch.setattr(callbacks, "schedule", scheduled)
+    followup = await phone.caller_turn("Please call me in two minutes about my refrigerator.", "")
+    receipt = followup["callbackReceipt"]
+    assert receipt["id"] == "callback-case" and receipt["status"] == "scheduled"
+    assert "portal" in receipt["deliveryDetails"] and "Calendar invite" in receipt["deliveryDetails"]
+    assert followup["callerConnected"] and followup["reference"] == case["reference"]
+    scheduled.assert_awaited_once()

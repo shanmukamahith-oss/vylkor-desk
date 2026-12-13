@@ -337,7 +337,7 @@ async def send_customer_escalation(gateway: Gateway, session: str, case: JSON, c
         rows.append(("Service receipt ID", marker))
         receipt_proof["receiptMarker"] = marker
     text = format_receipt(msg, intro, rows, links, thread)
-    if receipt_proof:
+    if receipt_proof or not closing and thread:
         html = msg.get_body(preferencelist=("html",))
         if html is None:
             raise ToolError("First-contact receipt HTML could not be verified.")

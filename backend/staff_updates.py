@@ -107,7 +107,11 @@ async def send_pending(store: Store, doc_id: str) -> Doc:
         if not result.get("messageId"):
             raise ValueError("Gmail acknowledgement missing.")
         return result
-    await effect(store, COLLECTION, doc_id, "email", send)
+    receipt = await effect(store, COLLECTION, doc_id, "email", send)
+    if ticket.get("priority") == "urgent":
+        from .urgent_receipts import queue_receipt
+        case: Doc = next((c for c in (context.get("escalation"), context.get("_specialistCase")) if c and c["reference"] == row["reference"]), {})
+        await queue_receipt(store, context, case, receipt)
     return {**public(row), "emailStatus": "accepted"}
 
 

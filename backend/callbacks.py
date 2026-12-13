@@ -331,9 +331,15 @@ async def schedule(store: Store, uid: str, body: Appointment, *, defer_notice: b
     return await provision(store, await store.resource(CALLBACKS, i, reserve), defer_notice=defer_notice)
 
 
+class AppointmentNotProvisioned(HTTPException):
+    """A known voice request can resume its original provider journal before moving it."""
+
+
 async def reschedule(store: Store, uid: str, i: str, slot: str, *, defer_notice: bool = False) -> Doc:
     when = parse_slot(slot).isoformat()
     def move(row: Doc) -> None:
+        if not row:
+            raise AppointmentNotProvisioned(404, "Callback unavailable.")
         authorized(row, uid)
         if row["status"] not in {"scheduled", "ringing"}:
             raise HTTPException(409, "This callback has already been answered.")
@@ -350,7 +356,7 @@ async def reschedule(store: Store, uid: str, i: str, slot: str, *, defer_notice:
             if old > 1:
                 required.append(f"cancel-{old-1}")
         if any(effects.get(key, {}).get("state") != "done" for key in required):
-            raise HTTPException(409, "The previous appointment is still being confirmed.")
+            raise AppointmentNotProvisioned(409, "The previous appointment is still being confirmed.")
         row.update(generation=row["generation"] + 1, status="scheduled", slot=when, updatedAt=now(),
                    _namedProvision=bool(os.getenv("VYLKOR_FCR_TASK_QUEUE")))
         for key in ("calendarUrl","sessionId","answerChannel"):
@@ -417,12 +423,13 @@ async def answer(desk: Desk, uid: str, i: str) -> Doc:
 
 
 async def execute_voice_callback(desk: Desk, sid: str, args: Doc, caller_text: str,
-                                 turn_id: str, language: str) -> Doc:
+                                 turn_id: str, language: str, *, recorded: Doc | None = None) -> Doc:
     """Authorize from the recorded customer turn and replay the same provider journal on retry."""
     from .call_outcomes import verified_profile
     from .text_intent import NO_ACTION, appliance_in, callback_requested, confirmed, requested_callback_slot
 
-    session = await desk.store.get(sid)
+    # Both voice adapters already persist this transcript. The transaction below checks it again.
+    session = recorded if recorded is not None and recorded.get("id") == sid else await desk.store.get(sid)
     def authorized_call(record: Doc) -> bool:
         return verified_profile(record) and (record["status"] in {"ready", "active"} or active_priority_followup(record))
     if not authorized_call(session):
@@ -492,11 +499,11 @@ async def execute_voice_callback(desk: Desk, sid: str, args: Doc, caller_text: s
                        language=initial["language"], requestId=request_key)
     if bound["slot"] != initial["slot"]:
         appointment_id = fingerprint(customer + "/" + request_key)[:32]
-        existing = await doc_read(desk.store, CALLBACKS, appointment_id)
-        if not existing or not (existing.get("calendarUrl") and existing.get("_effects", {}).get(
-                f"task-{existing['generation']}", {}).get("state") == "done"):
+        try:
+            result = await reschedule(desk.store, customer, appointment_id, bound["slot"])
+        except AppointmentNotProvisioned:
             await schedule(desk.store, customer, body, _profile=profile)
-        result = await reschedule(desk.store, customer, appointment_id, bound["slot"])
+            result = await reschedule(desk.store, customer, appointment_id, bound["slot"])
     else:
         result = await schedule(desk.store, customer, body, _profile=profile)
         # A customer can move a revised appointment back to the original time.

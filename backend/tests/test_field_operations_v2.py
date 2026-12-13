@@ -362,6 +362,16 @@ async def test_voice_callback_uses_original_spoken_time_replays_once_and_moves_s
         await callbacks.execute_voice_callback(desk, sid, {"slot":future()}, "Don't call me after two minutes.", "decline", "en")
 
 
+async def test_cached_voice_turn_cannot_authorize_callback_after_a_new_customer_turn(desk, providers):
+    sid = (await desk.create(customer_profile=profile()))["id"]
+    words = "Please call me back in two minutes."
+    stale = await desk.input_text(sid, words, "original")
+    await desk.input_text(sid, "Never mind. Do not schedule a callback.", "changed")
+    with pytest.raises(HTTPException, match="authorized customer turn changed"):
+        await callbacks.execute_voice_callback(desk, sid, {}, words, "original", "en", recorded=stale)
+    assert not providers
+
+
 async def test_open_priority_case_allows_explicit_callback_until_customer_goodbye(desk, providers):
     sid = (await desk.create(customer_profile=profile()))["id"]
     words = "Please call me after two minutes."

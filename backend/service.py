@@ -191,6 +191,9 @@ class Desk:
 
     async def get(self, sid: str) -> Doc:
         doc = await self.store.get(sid)
+        if doc.get("_urgentQueuePending"):
+            from .urgent_receipts import recover_queued
+            await recover_queued(self.store, doc)
         await self._queue_visit_paperwork(doc)
         return await self.snapshot(doc)
 
@@ -785,6 +788,12 @@ class Desk:
                 receipt = self._handoff_result({**current, "escalation": record})
                 self._finish_action(action, receipt, "Escalated" if receipt["success"] else "Review needed")
         settled = await self.store.update(sid, settle)
+        if urgent and verified_profile(settled):
+            from .urgent_receipts import queue_receipt
+            current_case = settled[case_key]
+            for item in current_case["dispatches"]:
+                if item["name"] == "customer_email" and item.get("success") and item["reason"] == route_reason:
+                    await queue_receipt(self.store, settled, current_case, item["data"])
         if identified and not confirm_customer and final_email_due(settled, settled[case_key]):
             return await self._dispatch_routes(sid, case_key)
         if (settled[case_key].get("pairedAfterCreation") and "pairing" not in channels and zendesk_enabled() and verified_profile(settled)):

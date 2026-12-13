@@ -247,3 +247,18 @@ def test_provider_context_and_deadline_come_from_the_winning_claim(sockets, monk
         socket.send_json({"type":"stop"})
     native.send_client_content.assert_not_awaited()
     assert client.portal.call(desk.store.get,call["id"])["_voiceDeadline"] == expires
+
+async def test_same_reference_announces_each_new_priority_route_once():
+    desk = Desk(MemoryStore())
+    bridge = voice.Bridge(desk, "session", AsyncMock(), AsyncMock())
+    bridge.send_context = AsyncMock()
+    case = {"reference":"ESC-TEST", "contactMode":"priority_follow_up", "priority":"urgent"}
+    for reason, target, queue in [("TECHNICAL_SPECIALIST", "specialist", "Technical Specialist Priority Desk"),
+                                  ("CUSTOMER_REQUEST", "supervisor", "Frontline Escalation Supervisor")]:
+        saved = asyncio.get_running_loop().create_future()
+        saved.set_result({"escalation":{**case, "reason":reason, "route":queue}, "_priorityTarget":target})
+        for _ in range(2):
+            await bridge.announce_priority(bridge.turn, saved, target)
+    assert bridge.send_context.await_count == 2
+    assert "Technical Specialist Priority Desk" in bridge.send_context.await_args_list[0].args[0]
+    assert "Frontline Escalation Supervisor" in bridge.send_context.await_args_list[1].args[0]

@@ -28,7 +28,7 @@ def eligible(doc: Doc) -> bool:
             and doc.get("mode") == "live" and case.get("sessionId") == doc.get("id") and verified_profile(doc))
 
 
-async def enqueue(sid: str, queue: str, *, field_receipt: bool = False, phone_phase: str = "", staff_email: bool = False, visit_work: bool = False) -> None:
+async def enqueue(sid: str, queue: str, *, field_receipt: bool = False, phone_phase: str = "", staff_email: bool = False, visit_work: bool = False, urgent_route: bool = False) -> None:
     project = os.environ["GOOGLE_CLOUD_PROJECT"]
     location = os.environ["GOOGLE_CLOUD_LOCATION"]
     origin = urlsplit(os.environ["PUBLIC_BASE_URL"])
@@ -54,6 +54,11 @@ async def enqueue(sid: str, queue: str, *, field_receipt: bool = False, phone_ph
             raise ValueError("Visit paperwork requires a dedicated receipt task.")
         tag = purpose = "visit-paperwork"
         path = "/internal/visit-paperwork"
+    if urgent_route:
+        if field_receipt or phone_phase or staff_email or visit_work:
+            raise ValueError("Urgent email routing requires a dedicated receipt task.")
+        tag = purpose = "urgent-email-route"
+        path = "/internal/urgent-email-route"
     name = f"{parent}/tasks/{tag}-{sid}"
     ticket = signed(purpose, sid, 2 * 86400)
     task = {"name": name, "scheduleTime": (datetime.now(UTC) + timedelta(seconds=15)).isoformat(),
@@ -147,5 +152,16 @@ def receipt_router(store: Store) -> APIRouter:
         if state == "waiting_for_support_copy":
             raise HTTPException(503, "Waiting for the support copy.")
         return Response(status_code=204, headers={"Cache-Control": "no-store"})
+
+    @router.post("/internal/urgent-email-route", include_in_schema=False)
+    async def urgent_email_route(request: Request) -> Response:
+        from .urgent_receipts import reconcile as reconcile_urgent
+        auth = request.headers.get("Authorization", "")
+        key = opened("urgent-email-route", auth[7:]) if auth.startswith("Bearer ") else ""
+        if not os.getenv("VYLKOR_FCR_TASK_QUEUE") or not re.fullmatch(r"[a-f0-9]{32}", key):
+            raise HTTPException(403, "Priority receipt authentication required.")
+        if await reconcile_urgent(store, key) == "waiting_for_support_copy":
+            raise HTTPException(503, "Waiting for the priority support copy.")
+        return Response(status_code=204)
 
     return router

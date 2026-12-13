@@ -17,7 +17,7 @@ if TYPE_CHECKING:
 Doc = dict[str, Any]
 Change = Callable[[Doc], None]
 FIELDS = ("calls", "completed", "knownOutcomes", "fixed", "latencySum", "latencyCount")
-RESOURCE_COLLECTIONS = {"vylkor_staff_updates", "tickets", "bookings", "vylkor_dispatch_slots", "appliances", "appliance_diagnostics",
+RESOURCE_COLLECTIONS = {"vylkor_staff_updates", "vylkor_urgent_email_routes", "tickets", "bookings", "vylkor_dispatch_slots", "appliances", "appliance_diagnostics",
                         "vylkor_admin", "vylkor_resolutions", "vylkor_staff", "scheduled_callbacks", "users", "vylkor_phone_activity", "vylkor_phone_codes", "vylkor_geocode_limits"}
 
 

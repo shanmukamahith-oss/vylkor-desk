@@ -1,3 +1,5 @@
+declare const __VYLKOR_WORKLET_URL__: string
+
 export type VoiceState = 'connecting' | 'listening' | 'speaking' | 'interrupted' | 'closed'
 export interface VoiceToolEvent {
   type: 'tool_started' | 'tool_completed'
@@ -182,7 +184,7 @@ export async function connectVoice(options: VoiceOptions, unlocked: ReturnType<t
       throw new DOMException('Call cancelled.', 'AbortError')
     }
     options.onCaptureSettings?.(stream.getAudioTracks()[0]?.getSettings() ?? {})
-    await context.audioWorklet.addModule('/vylkor-audio.js')
+    await context.audioWorklet.addModule(__VYLKOR_WORKLET_URL__)
     if (stopped) throw new DOMException('Call cancelled.', 'AbortError')
     playback = new AudioWorkletNode(context, 'vylkor-pcm-playback', {numberOfInputs: 0, outputChannelCount: [1]})
     playback.connect(output)

@@ -11,7 +11,7 @@ from typing import Any
 import httpx
 
 from .common import ToolError, fingerprint, slot_time
-from .first_contact import changes_to, field_receipt_metadata, only_status_repair, service_solve, support_copy
+from .first_contact import changes_to, receipt_html_proof, field_receipt_metadata, only_status_repair, service_solve, support_copy
 from .mail import OPERATIONS_CC, ZendeskThread, action_proofs, customer_details, customer_profile, maps_link, workspace_links
 from .schema import JSON
 
@@ -304,6 +304,64 @@ class Zendesk:
                 "tags": ["vylkor-desk", "technical-specialist-visit"]})
         await self._verify_requester(row, profile["email"])
         return self._receipt(row)
+
+    async def reconcile_urgent_group(self, binding: JSON, case: JSON, email: str, receipt: JSON) -> JSON:
+        """Undo only this verified email's reset of this urgent case to its default Zendesk group."""
+        protected = {"state":"protected_external_edit"}
+        waiting = {"state":"waiting_for_support_copy"}
+        number = numeric_id(binding.get("zendeskTicketId"))
+        reference = binding.get("zendeskExternalId", "")
+        expected = numeric_id(binding.get("groupId"))
+        proof = receipt.get("receiptHtmlSha256", "")
+        if (binding.get("zendeskTenant") != self.tenant or binding.get("route") != case.get("route")
+                or str(receipt.get("zendeskTicketId")) != number or receipt.get("delivery") != "accepted-by-gmail"
+                or not receipt.get("messageId") or not re.fullmatch(r"[0-9a-f]{64}", proof)
+                or not re.fullmatch(r"(?:ESC-[0-9A-F]{12}|VKT-[0-9A-F]{14})", reference)):
+            return protected
+        ticket = await self._ticket(number, reference)
+        await self._verify_requester(ticket, email)
+        if (ticket.get("status") in {"solved","closed"} or ticket.get("priority") != "urgent"
+                or not {"vylkor-desk", GROUP_TAG[case["reason"]]} <= set(ticket.get("tags", []))):
+            return protected
+        audits = (await self._request("GET", f"tickets/{number}/audits.json",
+                                      params={"sort_order":"desc","per_page":"100"})).get("audits", [])
+        audits.sort(key=lambda a: (a["created_at"], int(a["id"])), reverse=True)
+        def our_copy(audit: JSON) -> bool:
+            if (audit.get("via") or {}).get("channel") != "email":
+                return False
+            comments = [e for e in audit.get("events", []) if e.get("type") == "Comment"]
+            return (len(comments) == 1 and str(comments[0].get("author_id")) == str(audit.get("author_id"))
+                    and case["reference"] in str(comments[0].get("body", ""))
+                    and receipt_html_proof(str(comments[0].get("html_body", ""))) == proof)
+        copy = next((audit for audit in audits if our_copy(audit)), None)
+        if not copy:
+            return waiting
+        author = numeric_id(copy["author_id"])
+        sender = (await self._request("GET", f"users/{author}.json")).get("user") or {}
+        if str(sender.get("email", "")).casefold() != OPERATIONS_CC.casefold():
+            return protected
+        observed = {"state":"assigned", "supportCopyAuditId":str(copy["id"]), "groupId":expected}
+        if str(ticket.get("group_id")) == expected:
+            return observed
+        change = next(((audit, event) for audit in audits for event in reversed(audit.get("events", []))
+                       if event.get("field_name") == "group_id"), None)
+        if not change:
+            return protected
+        audit, event = change
+        actual = numeric_id(ticket.get("group_id"))
+        if (audit["id"] != copy["id"] or event.get("type") != "Change" or event.get("via")
+                or str(event.get("previous_value")) != expected or str(event.get("value")) != actual
+                or not ticket.get("updated_at")):
+            return protected
+        default_group = (await self._request("GET", f"groups/{actual}.json", scope=GROUP_SCOPE)).get("group") or {}
+        if default_group.get("default") is not True:
+            return protected
+        await self._request("PUT", f"tickets/{number}.json", body={"ticket":{
+            "group_id":int(expected), "safe_update":True, "updated_stamp":ticket["updated_at"]}})
+        checked = await self._ticket(number, reference)
+        if str(checked.get("group_id")) != expected or checked.get("requester_id") != ticket.get("requester_id"):
+            return protected
+        return {**observed, "restored": True}
 
     async def _restore_pairing_group(self, row: JSON, group: int, email: str) -> JSON:
         """Restore only a group reset caused by our verified-requester update."""

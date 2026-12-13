@@ -320,7 +320,7 @@ class PhoneCall:
             raise DeskError("A recorded caller turn is required.", 409)
         try:
             return await execute_voice_callback(self.desk, self.sid, {"slot":slot, "appliance":appliance, "issue":issue,
-                                                "language":language}, caller["text"], turn_id, language)
+                                                "language":language}, caller["text"], turn_id, language, recorded=doc)
         except HTTPException as exc:
             raise DeskError(str(exc.detail), exc.status_code) from exc
 
@@ -399,7 +399,7 @@ class PhoneCall:
             if (callers and callers[-1]["id"] == turn_key and any(callback_requested(r["text"]) for r in callers)
                     and requested_callback_slot(utterance, datetime.fromisoformat(callers[-1]["time"]))):
                 try:
-                    receipt = await execute_voice_callback(self.desk, self.sid, {}, utterance, turn_key, preferred)
+                    receipt = await execute_voice_callback(self.desk, self.sid, {}, utterance, turn_key, preferred, recorded=state)
                     result["callbackReceipt"] = {k: receipt[k] for k in ("id", "status", "slot", "localDate", "localTime", "localDay", "emailSent", "emailStatus", "delivery", "deliveryDetails")}
                 except HTTPException as exc:
                     result["callbackError"] = str(exc.detail)

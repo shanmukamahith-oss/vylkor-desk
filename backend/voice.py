@@ -248,7 +248,7 @@ class Bridge:
         self.send_lock = asyncio.Lock()
         self.write_tail: asyncio.Task[Any] | None = None
         self.jobs: set[asyncio.Task[Any]] = set()
-        self.announced_cases: set[str] = set()
+        self.announced_cases: set[tuple[str, str]] = set()
         self.operations: dict[tuple[str, str, str], asyncio.Task[Doc]] = {}
         self.answered_ids: set[str] = set()
         self.cancelled: set[str] = set()
@@ -318,9 +318,10 @@ class Bridge:
             return
         receipt = self.service.priority_receipt(state, target)
         ref = str(receipt.get("reference") or "")
-        if not ref or ref in self.announced_cases or "escalate_to_supervisor" in turn.native_tools:
+        receipt_key = (ref, str(receipt.get("route") or ""))
+        if not ref or receipt_key in self.announced_cases or "escalate_to_supervisor" in turn.native_tools:
             return
-        self.announced_cases.add(ref)
+        self.announced_cases.add(receipt_key)
         await self.send_context("The customer requested priority help. The following is verified case data. "
                                 "In the caller's language acknowledge the urgency, the reference, who will follow up by "
                                 "phone or email, and only the emails actually accepted. Ask how else you can help. "
@@ -342,7 +343,9 @@ class Bridge:
         # idempotent operation as its function handler.
         if not requested_callback_slot(turn.text, turn.observed_at):
             return
-        await asyncio.sleep(.35)
+        if not turn.asr_finished:
+            # A partial clock may still receive a minute or AM/PM suffix from Gemini.
+            await asyncio.sleep(.35)
         if "schedule_callback" in turn.native_tools:
             return
         result = await self.operation(turn, "schedule_callback", {}, turn.id + "-callback")
@@ -499,10 +502,10 @@ class Bridge:
             state = await turn.save if turn.save else {}
             receipt = self.service.priority_receipt(state) if name == "escalate_to_supervisor" and isinstance(state, dict) else {}
             if receipt:
-                self.announced_cases.add(receipt["reference"])
+                self.announced_cases.add((receipt["reference"], receipt["route"]))
                 result = {**receipt, "externalId":receipt["reference"], "success":True, "status":receipt["routingStatus"]}
             elif name == "schedule_callback":
-                result = await execute_voice_callback(self.service, self.sid, args, turn.text, turn.id, self.lang)
+                result = await execute_voice_callback(self.service, self.sid, args, turn.text, turn.id, self.lang, recorded=state)
             elif name == "book_service_visit":
                 result = await self.service.book_requested_visit(self.sid, args, turn.id, turn.text)
             elif name in CUSTOMER_TOOLS:
@@ -771,7 +774,7 @@ async def _session(service: Desk, channel: AudioChannel, sid: str, token: str, u
                         if resumed or rotation:
                             prior = service.priority_receipt(saved)
                             if prior.get("reference"):
-                                bridge.announced_cases.add(prior["reference"])
+                                bridge.announced_cases.add((prior["reference"], prior["route"]))
                         if not resumed and rotation == 0:
                             await bridge.open(bool(context.get("scheduledCallback")))
                         try:

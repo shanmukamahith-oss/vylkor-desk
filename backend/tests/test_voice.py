@@ -206,7 +206,8 @@ async def test_timed_callback_fallback_and_native_tool_share_one_receipt(bridge,
     statement = "Please call me back in two minutes about the refrigerator."
     await heard(bridge, statement)
     await settle(bridge)
-    callback.assert_awaited_once_with(bridge.service, "session", {}, statement, bridge.turn.id, "en")
+    callback.assert_awaited_once_with(bridge.service, "session", {}, statement, bridge.turn.id, "en",
+                                      recorded=bridge.service.input_text.return_value)
     data = bridge.live.send_client_content.await_args.kwargs["turns"].parts[0].text
     assert "CB-1" in data and "Shall" not in data
     await bridge.handle(invoke("schedule_callback"))
@@ -305,6 +306,7 @@ async def test_booking_function_accounts_for_late_caller_clock_suffix(monkeypatc
     await bridge.handle(content(turn_complete=True))
     await heard(bridge, ":52 PM tonight.", finished=True)
     await settle(bridge)
-    callback.assert_awaited_once_with(bridge.service, "session", {}, "Schedule my callback at 11:52 PM tonight.", "voice-1", "en")
+    callback.assert_awaited_once_with(bridge.service, "session", {}, "Schedule my callback at 11:52 PM tonight.", "voice-1", "en",
+                                      recorded=bridge.service.input_text.return_value)
     reply = bridge.live.send_tool_response.await_args.kwargs["function_responses"][0].response
     assert reply["localDay"] == "today" and reply["localTime"] == "11:52 PM IST"

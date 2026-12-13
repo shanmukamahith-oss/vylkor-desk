@@ -57,12 +57,15 @@ async def send(email: str, subject: str, message_id: str, intro: str, fields: li
         fields = [*fields, ("Receipt verification",marker)]
         proof = {"receiptMarker":marker,"zendeskTicketId":thread.number}
     summary = format_receipt(message, intro, fields, links, thread, primary)
-    if proof and binding:
+    if binding and (proof or thread and binding.get("priority") == "urgent"):
         html = message.get_body(preferencelist=("html",))
         if html is None:
             raise ValueError("Invoice HTML is unavailable.")
         proof["receiptHtmlSha256"] = receipt_html_proof(str(html.get_content()))
-        message.add_attachment(summary,subtype="plain",charset="utf-8",filename=binding["zendeskExternalId"]+"-service-summary.txt")
+        if thread:
+            proof["zendeskTicketId"] = thread.number
+        if invoice:
+            message.add_attachment(summary,subtype="plain",charset="utf-8",filename=binding["zendeskExternalId"]+"-service-summary.txt")
     if ics:
         message.add_attachment(ics, maintype="text", subtype="calendar", filename="vylkor-callback.ics")
     async with httpx.AsyncClient(timeout=15, follow_redirects=False) as client:

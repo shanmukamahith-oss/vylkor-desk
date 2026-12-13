@@ -274,3 +274,88 @@ async def test_ended_customer_leg_stays_closed_while_staff_case_is_open():
     state = await desk.snapshot(doc)
     assert state["status"] == "escalated" and state["customerCallEnded"]
     assert not await desk.start_voice(sid, created["accessToken"], transport="new-leg", client_key="same-browser")
+
+
+def test_farewell_last_pcm_then_drain_then_normal_close_before_slow_finalization(sockets, monkeypatch):
+    from google.genai import types
+
+    client, desk, call, native, _, _ = sockets
+    tail = b"\x01\x00" * 240
+    release_bookkeeping = asyncio.Event()
+    original_end = desk.end_voice
+
+    async def slow_end(*args, **kwargs):
+        await release_bookkeeping.wait()
+        return await original_end(*args, **kwargs)
+
+    async def farewell():
+        yield types.LiveServerMessage(server_content=types.LiveServerContent(
+            input_transcription=types.Transcription(text="Thank you. Goodbye.", finished=True),
+            model_turn=types.Content(parts=[types.Part(inline_data=types.Blob(data=tail, mime_type="audio/pcm;rate=24000"))]),
+            output_transcription=types.Transcription(text="Goodbye."), turn_complete=True))
+        await asyncio.Future()
+
+    monkeypatch.setattr(desk, "end_voice", slow_end)
+    native.receive = farewell
+    with client.websocket_connect("/ws/voice", headers=ORIGIN) as ws:
+        ws.send_json({"type":"auth","sessionId":call["id"],"token":call["accessToken"],"lifecycle":1})
+        until(ws, "setup_complete")
+        ws.send_json({"type":"audio_ready"})
+        until(ws, "ready")
+        until(ws, "audio_start")
+        assert ws.receive_bytes() == tail
+        until(ws, "audio_end")
+        assert until(ws, "ended")["drain"] is True
+        assert not client.portal.call(desk.store.get,call["id"]).get("_customerWorkflowEnded")
+        ws.send_json({"type":"playback_drained"})
+        with pytest.raises(WebSocketDisconnect) as closed:
+            ws.receive_json()
+        assert closed.value.code == 1000
+        client.portal.call(release_bookkeeping.set)
+
+
+def test_rollover_survives_old_request_deadline_with_same_admission_and_native_context(sockets):
+    import time
+
+    client, desk, call, native, _, contexts = sockets
+    sid = call["id"]
+    key = "f" * 32
+    deadline = time.time() + 1
+    client.portal.call(desk.store.update, sid, lambda d: d.update(_voiceDeadline=deadline))
+    # Bound the old request in the test, keeping the deployed 60-second headroom
+    # policy. The new request runs after that old absolute cutoff.
+    auth = {"type":"auth","sessionId":sid,"token":call["accessToken"],"lifecycle":1,"clientId":key}
+    from google.genai import types
+
+    async def with_checkpoint():
+        yield types.LiveServerMessage(session_resumption_update=types.LiveServerSessionResumptionUpdate(
+            resumable=True, new_handle="previous-vertex-session"))
+        await asyncio.Future()
+
+    native.receive = with_checkpoint
+    with client.websocket_connect("/ws/voice", headers=ORIGIN) as ws:
+        ws.send_json(auth)
+        until(ws, "setup_complete")
+        ws.send_json({"type":"audio_ready"})
+        assert until(ws, "ready")["resumed"] is False
+        until(ws, "transport_rollover")
+        with pytest.raises(WebSocketDisconnect) as old_closed:
+            ws.receive_json()
+        assert old_closed.value.code == 1000
+    saved = client.portal.call(desk.store.get, sid)
+    assert saved["_voiceRollovers"] == 1 and not saved.get("_customerWorkflowEnded")
+    assert saved["_voiceDeadline"] > deadline + 800
+    time.sleep(max(0, deadline - time.time()) + .01)
+    with client.websocket_connect("/ws/voice", headers=ORIGIN) as fresh:
+        fresh.send_json(auth)
+        until(fresh, "setup_complete")
+        fresh.send_json({"type":"audio_ready"})
+        assert until(fresh, "ready")["resumed"] is True
+        assert contexts[-1]["_resumeHandle"] == "previous-vertex-session"
+        fresh.send_json({"type":"ping"})
+        until(fresh, "pong")
+        fresh.send_json({"type":"stop"})
+        with pytest.raises(WebSocketDisconnect) as final:
+            fresh.receive_json()
+        assert final.value.code == 1000
+    native.send_client_content.assert_awaited_once()

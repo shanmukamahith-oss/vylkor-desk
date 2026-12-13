@@ -144,3 +144,20 @@ test('learns the 779ms delivery burst, protects a repeat, and decays after stabl
   control({flush:1})
   assert.ok(r.render().every(x=>x===0))
 })
+
+test('only the terminal drain confirms when the last farewell sample has rendered', () => {
+  const r = renderer(24000)
+  const control = data => r.processor.port.onmessage({data})
+  control({end: true})
+  assert.equal(r.messages.at(-1).drainedAt, undefined)
+  control({start: true})
+  r.push(80)
+  control({end: true, drain: true})
+  assert.ok(r.messages.every(message => message.drainedAt === undefined))
+  const output = []
+  for (let n = 0; n < 32; n++) output.push(...r.render())
+  assert.equal(output.filter(sample => sample > 0).length, 3840)
+  assert.deepEqual(r.messages.filter(x => x.drainedAt !== undefined).map(x => x.drainedAt), [.08])
+  control({end: true})
+  assert.equal(r.messages.at(-1).drainedAt, undefined)
+})

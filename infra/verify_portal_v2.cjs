@@ -119,6 +119,7 @@ async function main() {
   const browser=await chromium.launch({executablePath:process.env.CHROMIUM_PATH||undefined,
     headless:true,args:['--use-fake-device-for-media-stream','--use-fake-ui-for-media-stream','--autoplay-policy=no-user-gesture-required']})
   const errors=[],external=[]
+  const lifecycle = {sockets:[], auth:[], drained:0, stops:0}
   async function capture(page,name) {
     if (!process.env.PORTAL_SCREENSHOTS) return
     fs.mkdirSync(process.env.PORTAL_SCREENSHOTS,{recursive:true})
@@ -149,10 +150,19 @@ async function main() {
     await context.routeWebSocket('**/ws/**',ws=>{
       assert.equal(new URL(ws.url()).host,new URL(origin).host)
       assert.equal(new URL(ws.url()).pathname,'/ws/voice','only customers open voice sockets')
+      if (capability === 'lifecycle') lifecycle.sockets.push(ws)
       ws.onMessage(raw=>{
         if(typeof raw!=='string')return
         const message=JSON.parse(raw)
         const respond=m=>ws.send(JSON.stringify(m))
+        if (capability === 'lifecycle') {
+          if (message.type === 'auth') lifecycle.auth.push(message)
+          if (message.type === 'stop') lifecycle.stops++
+          if (message.type === 'playback_drained') {
+            lifecycle.drained++
+            ws.close({code:1000,reason:'Farewell'})
+          }
+        }
         if(message.type==='auth') {fixture.customerSocket=ws;respond({type:'setup_complete'})}
         if(message.type==='audio_ready') respond({type:'ready',resumed:true})
         if(message.type==='menu_select') fixture.menu.push(message.option)
@@ -307,11 +317,41 @@ async function main() {
       await history.page.getByText(message,{exact:true}).waitFor()
     }
     await history.context.close()
+    const voiceTest = await open('customer','/',false,'lifecycle')
+    const vp = voiceTest.page
+    await button(vp,'Start call').click()
+    await vp.getByText('Connected · Listening',{exact:true}).waitFor()
+    assert.equal(lifecycle.auth[0].lifecycle,1)
+    const first = lifecycle.sockets[0]
+    first.send(JSON.stringify({type:'transport_rollover'}))
+    first.close({code:1000,reason:'Renew transport'})
+    await eventually(()=>lifecycle.auth.length===2,'planned transport renewal')
+    await vp.waitForFunction(()=>performance.getEntriesByName('vylkor.ready').length===2)
+    for(const key of ['clientId','sessionId','token']) assert.equal(lifecycle.auth[0][key],lifecycle.auth[1][key])
+    const second = lifecycle.sockets[1]
+    const control = (type, fields={}) => second.send(JSON.stringify({type,...fields}))
+    control('audio_start',{source:'gemini-native',voice:'Kore'})
+    second.send(Buffer.alloc(24000))
+    control('clear',{source:'gemini-interrupted'})
+    await vp.waitForFunction(()=>performance.getEntriesByName('vylkor.native-interrupt').length===1)
+    control('audio_start',{source:'gemini-native',voice:'Kore'})
+    second.send(Buffer.alloc(24000))
+    control('audio_end')
+    control('ended',{drain:true})
+    await button(vp,'Start call').waitFor()
+    assert.equal(lifecycle.drained,1);assert.equal(lifecycle.stops,0);assert.equal(lifecycle.sockets.length,2)
+    const closure = await vp.evaluate(()=>{
+      const at=name=>performance.getEntriesByName('vylkor.'+name).at(-1)
+      return {drainMs:at('playback-drained').startTime-at('terminal-drain').startTime, code:at('socket-close').detail.code}
+    })
+    assert.ok(closure.drainMs>=400,'500 ms tail must play before acknowledgement: '+closure.drainMs)
+    assert.equal(closure.code,1000)
+    await voiceTest.context.close()
     assert.deepEqual(errors,[]);assert.deepEqual(external,[])
     console.log(JSON.stringify({result:'PASS',browser:browser.version(),origin:'loopback fixture',productionRequests:0,
       coverage:['customer-role navigation','US and India profile normalization','controlled browser GPS detection and map pin persistence','mobile width','IST scheduling','reschedule',
         'Firestore-event projection into ring dialog','email deep link, user-initiated answer, permission/autoplay/hidden/anonymous fallback and automatic ready-email answer','seven menu frames',
-        'active-call logout and anonymous refresh','ticket OTP display','four technician stages','OTP failure and cost closure',
+        'transport rollover with same call and client','server-triggered interruption and rendered farewell drain with 1000 close','active-call logout and anonymous refresh','ticket OTP display','four technician stages','OTP failure and cost closure',
         'restricted technician inbox','email-only staff replies and customer history','admin settings, staff, QA and ring','Zendesk failover badge']},null,2))
   } catch (e) {
     for(const ctx of browser.contexts()) for(const page of ctx.pages()) {

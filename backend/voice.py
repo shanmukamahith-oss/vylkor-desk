@@ -40,6 +40,9 @@ from .text_intent import callback_requested, requested_callback_slot
 from .phone import finished_caller
 
 MAX_CALL_SECONDS = 900
+TRANSPORT_ROLLOVER_SECONDS = 840
+ROLLOVER_TURN_GRACE = 25
+PLAYBACK_DRAIN_TIMEOUT = 38
 HEARTBEAT_SECONDS = 15
 HEARTBEAT_TIMEOUT = 45
 VOICE_NAME = "Kore"
@@ -172,6 +175,10 @@ class ProviderLost(Exception):
     """The upstream may be reopened without closing the customer socket."""
 
 
+class TransportRollover(Exception):
+    """Move an admitted call to a fresh Cloud Run request."""
+
+
 class AudioChannel:
     def __init__(self, ws: WebSocket):
         self.ws = ws
@@ -180,14 +187,32 @@ class AudioChannel:
         self.disconnect_code: int | None = None
         self.trace_cadence = False
         self.send_lock = asyncio.Lock()
+        self.opened_at = time.monotonic()
+        self.lifecycle = False
+        self.ending = False
+        self.rolling_over = False
+        self.playback_drained = asyncio.Event()
+        self.rollover_at: float | None = None
 
     async def control(self, event_type: str, **payload: Any) -> None:
         async with self.send_lock:
-            await self.ws.send_json({"type": event_type, **payload})
+            if not (self.ending or self.rolling_over) or event_type in {"ended", "transport_rollover"}:
+                await self.ws.send_json({"type": event_type, **payload})
 
     async def output(self, pcm24: bytes) -> None:
         async with self.send_lock:
-            await self.ws.send_bytes(pcm24)
+            if not (self.ending or self.rolling_over):
+                await self.ws.send_bytes(pcm24)
+
+    async def finish_playback(self, message: str) -> None:
+        if not self.ending:
+            self.ending = True
+            await self.control("ended", message=message, **({"drain": True} if self.lifecycle else {}))
+        if self.lifecycle:
+            # The worklet, not server wall time, knows when its final sample has played.
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self.playback_drained.wait(), PLAYBACK_DRAIN_TIMEOUT)
+            await _safe_close(self.ws)
 
     async def next_input(self) -> tuple[str, bytes]:
         if self.incoming is not None:
@@ -204,8 +229,20 @@ class AudioChannel:
     async def pump(self) -> None:
         assert self.incoming is not None
         while True:
-            kind, data = await self.read_input()
-            if kind == "ping":
+            try:
+                kind, data = await self.read_input()
+            except TransportLost:
+                if not (self.ending or self.rolling_over):
+                    raise
+                # Uvicorn signals disconnect to the reader on our own close.
+                # Let the relay finish its in-flight writes and cancel this pump.
+                await asyncio.Future[None]()
+                return
+            if kind == "playback_drained" and self.ending:
+                self.playback_drained.set()
+            elif self.ending or self.rolling_over:
+                continue
+            elif kind == "ping":
                 await self.control("pong")
             elif kind != "pong":
                 await self.incoming.put((kind, data))
@@ -215,6 +252,7 @@ class AudioChannel:
         self.last_input = time.monotonic()
         if message["type"] == "websocket.disconnect":
             self.disconnect_code = message.get("code")
+            self.playback_drained.set()
             raise TransportLost("browser_disconnect")
         data = message.get("bytes")
         if data is not None:
@@ -236,9 +274,15 @@ class AudioChannel:
             return kind, str(event["target"]).encode()
         if kind == "customer_text" and isinstance(event.get("text"), str) and 0 < len(event["text"].strip()) <= 2400:
             return kind, event["text"].strip().encode()
+        if kind == "playback_drained" and self.lifecycle:
+            return kind, b""
         if kind not in {"interrupt", "end_input", "stop", "ping", "pong"}:
             raise ValueError("Unknown voice control")
         if event["type"] == "stop":
+            self.ending = True
+            self.playback_drained.set()
+            if self.lifecycle:
+                await _safe_close(self.ws)
             raise CallEnded
         return event["type"], b""
 
@@ -819,10 +863,13 @@ class Bridge:
             raise ProviderLost("provider_go_away")
 
     async def end_after_playback(self, turn: CallerTurn) -> None:
-        await asyncio.sleep(max(0,self.play_until-time.monotonic())+.25)
-        if self.turn is turn:
-            await self.channel.control("ended",message="Call ended.")
-            self.stop_call.set()
+        try:
+            await asyncio.sleep(max(0,self.play_until-time.monotonic())+.25)
+            if self.turn is turn:
+                await self.channel.finish_playback("Call ended.")
+                self.stop_call.set()
+        finally:
+            self.finish_job = None
 
     async def persist_resume(self) -> None:
         while self.resume_handle != self.resume_saved:
@@ -838,9 +885,38 @@ class Bridge:
             if self.lease and document.get("_voiceClaim") != self.lease and not document.get("_customerWorkflowEnded"):
                 raise TransportLost("lease_replaced")
             if not active_priority_followup(document) and document["status"] in {"supervisor", "resolved", "completed"}:
-                await self.channel.control("ended", message="This voice call has ended. Service updates are available by email.")
+                await self.channel.finish_playback("This voice call has ended. Service updates are available by email.")
                 self.stop_call.set()
                 return
+
+    async def rollover_transport(self, at: float) -> None:
+        await asyncio.sleep(max(0, at - time.monotonic()))
+        # Prefer the next quiet turn, leaving time for writes and provider shutdown
+        # even if the customer is speaking continuously near Cloud Run's deadline.
+        while time.monotonic() < at + ROLLOVER_TURN_GRACE:
+            quiet = (not self.playing and not self.pending_audio and not self.jobs
+                     and (not self.turn.number or self.turn.response_ended))
+            if quiet:
+                break
+            await asyncio.sleep(.2)
+        if self.finish_job:
+            await asyncio.shield(self.finish_job)
+        if self.channel.ending:
+            await self.stop_call.wait()
+            raise CallEnded
+        def checkpoint(doc: Doc) -> None:
+            if doc.get("_voiceClaim") != self.lease or doc.get("_customerWorkflowEnded"):
+                raise TransportLost("lease_replaced")
+            doc["_voiceDeadline"] = time.time() + MAX_CALL_SECONDS
+            doc["_voiceRollovers"] = int(doc.get("_voiceRollovers", 0)) + 1
+            if self.resume_handle:
+                doc["_resumeHandle"] = self.resume_handle
+        await self.service.store.update(self.sid, checkpoint)
+        self.channel.rolling_over = True
+        await self.channel.control("transport_rollover")
+        print(json.dumps({"event":"voice_transport_rollover","call":hashlib.sha256(self.sid.encode()).hexdigest()[:16],
+                          "elapsedMs":round((time.monotonic() - self.channel.opened_at) * 1000)}), flush=True)
+        raise TransportRollover
 
     async def read_model(self) -> None:
         while True:
@@ -854,6 +930,8 @@ class Bridge:
     async def run(self) -> None:
         try:
             loops = [self.read_caller(), self.read_model(), self.watch_status(), self.stop_call.wait()]
+            if self.channel.lifecycle is True and self.channel.rollover_at is not None:
+                loops.append(self.rollover_transport(self.channel.rollover_at))
             if self.cadence_enabled:
                 loops.append(self.measure_loop_delay())
             await first(*loops)
@@ -867,6 +945,15 @@ class Bridge:
             self.abandon_unheard()
             self.flush_agent()
             self.closed = True
+            if self.channel.rolling_over is True:
+                # The successor can now claim this same authenticated call. Bound
+                # upstream shutdown so a slow tool cannot run out the old request.
+                try:
+                    async with asyncio.timeout(2):
+                        await self.live.close()
+                except (TimeoutError, OSError, ProviderConnectionClosed):
+                    pass
+                await _safe_close(self.channel.ws)
             if self.jobs:
                 await asyncio.gather(*list(self.jobs),return_exceptions=True)
 
@@ -953,6 +1040,11 @@ async def _session(service: Desk, channel: AudioChannel, sid: str, token: str, u
                 resumed = await reserve_customer_call(service.store, sid, lease=lease, deadline=deadline)
                 admitted = True
                 await channel.control("ready", voice=VOICE_NAME, resumed=resumed)
+                if channel.lifecycle:
+                    # A transport reconnect retains the original allowance and cutoff
+                    # until a live, lease-owning connection checkpoints a planned handoff.
+                    channel.rollover_at = min(channel.opened_at + TRANSPORT_ROLLOVER_SECONDS,
+                                              time.monotonic() + deadline - time.time() - 60)
                 # The actor owning inbound frames survives Vertex rotations and services
                 # heartbeat messages independently of tools, provider setup and writes.
                 channel.incoming = asyncio.Queue(maxsize=350)
@@ -974,6 +1066,8 @@ async def _session(service: Desk, channel: AudioChannel, sid: str, token: str, u
                             await bridge.run()
                             return
                         except (ProviderLost, ProviderConnectionClosed, genai_errors.APIError, OSError) as exc:
+                            if channel.rolling_over:
+                                raise TransportRollover from exc
                             if isinstance(exc, genai_errors.APIError) and exc.code in {400, 401, 403, 404}:
                                 raise
                             reason = str(exc) if isinstance(exc, ProviderLost) else type(exc).__name__
@@ -990,27 +1084,41 @@ async def _session(service: Desk, channel: AudioChannel, sid: str, token: str, u
                 await first(relay(), channel.pump(), channel.heartbeat(), renew())
     except CallEnded:
         finished = True
+    except TransportRollover:
+        code = 1000
     except HTTPException as exc:
         await _notice(channel, str(exc.detail))
         code = 1008 if exc.status_code == 429 else 1013
     except (WebSocketDisconnect, TransportLost) as exc:
-        print(json.dumps({"event":"voice_transport_closed", "reason":str(exc) if isinstance(exc, TransportLost) else "browser_disconnect",
-                          "code":channel.disconnect_code or getattr(exc,"code",None)}), flush=True)
-        code = 1012
+        if channel.ending or channel.rolling_over:
+            code = 1000
+        else:
+            print(json.dumps({"event":"voice_transport_closed", "reason":str(exc) if isinstance(exc, TransportLost) else "browser_disconnect",
+                              "code":channel.disconnect_code or getattr(exc,"code",None)}), flush=True)
+            code = 1012
     except TimeoutError:
-        finished = admitted and time.time() >= deadline
-        code = 1000 if finished else 1013
+        finished = admitted and not channel.rolling_over and time.time() >= deadline
+        code = 1000 if finished or channel.rolling_over else 1013
         if finished:
             await channel.control("ended", message="This call reached its time limit. Your service record is saved.")
     except Exception as exc:
         print(json.dumps({"event":"voice_transport_error","exception":type(exc).__name__}),flush=True)
         code = 1013
     finally:
-        if finished:
-            await service.end_voice(sid, token, transport=lease)
-        else:
-            await service.release_voice_transport(sid, lease, admitted)
-        await _safe_close(channel.ws, code)
+        if channel.ending and admitted:
+            finished = True
+            code = 1000
+        # Send the negotiated close before slow business effects publish their
+        # terminal snapshots. Chrome must receive an actual RFC 6455 close frame.
+        if channel.lifecycle and finished:
+            await _safe_close(channel.ws, code)
+        try:
+            if finished:
+                await service.end_voice(sid, token, transport=lease)
+            else:
+                await service.release_voice_transport(sid, lease, admitted)
+        finally:
+            await _safe_close(channel.ws, code)
 
 
 async def _small_json(ws: WebSocket) -> Doc:
@@ -1024,6 +1132,7 @@ async def _small_json(ws: WebSocket) -> Doc:
 
 
 async def serve_browser(service: Desk, ws: WebSocket) -> None:
+    channel = AudioChannel(ws)
     try:
         if not origin_allowed(ws):
             raise HTTPException(403)
@@ -1032,13 +1141,13 @@ async def serve_browser(service: Desk, ws: WebSocket) -> None:
         await ws.close(code=1008)
         return
     await ws.accept()
-    channel = AudioChannel(ws)
     try:
         auth = await _small_json(ws)
         if (auth.get("type") != "auth" or not isinstance(auth.get("sessionId"), str)
                 or not isinstance(auth.get("token"), str)):
             raise ValueError("Missing session authorization")
         channel.trace_cadence = auth.get("diagnostics") is True
+        channel.lifecycle = auth.get("lifecycle") == 1
         await _session(service, channel, auth["sessionId"], auth["token"], identity["uid"],
                        audio_handshake=True, client_key=auth.get("clientId", "") if re.fullmatch(
                            r"[a-f0-9]{32}", str(auth.get("clientId", ""))) else "")

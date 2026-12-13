@@ -135,9 +135,10 @@ class PcmPlayback extends AudioWorkletProcessor {
       }
       if (data.end) {
         this.ended = true
+        if (data.drain) this.drainRequested = true
         // A queued final packet can still contain speech after a measured mid-turn gap.
         if (!this.available) this.starvedAt = -1
-        if (!this.available && !this.playing) this.port.postMessage({idle: true})
+        if (!this.available && !this.playing) this.idle(currentFrame)
         return
       }
       if (!(data.pcm instanceof ArrayBuffer)) return
@@ -183,7 +184,14 @@ class PcmPlayback extends AudioWorkletProcessor {
       this.available += packet.length
     }
   }
+  idle(frame) {
+    if (this.drainRequested) {
+      this.drainRequested = false
+      this.port.postMessage({idle: true, drainedAt: frame / sampleRate})
+    } else this.port.postMessage({idle: true})
+  }
   reset() {
+    this.drainRequested = false
     this.head = 0
     this.available = 0
     this.fraction = 0
@@ -225,7 +233,7 @@ class PcmPlayback extends AudioWorkletProcessor {
     for (let i = 0; i < out.length; i++) {
       if (!this.available) {
         this.playing = false
-        if (this.ended) this.port.postMessage({idle: true})
+        if (this.ended) this.idle(currentFrame + i)
         else this.starvedAt = currentFrame + i
         break
       }

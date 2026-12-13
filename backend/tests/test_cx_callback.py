@@ -302,9 +302,12 @@ def test_empty_requested_daypart_offers_a_different_time_without_inventing_slots
 
 def test_google_playback_interruption_sideband_never_becomes_caller_intent(monkeypatch):
     meta = "<context>agent speaking was interrupted. user only heard 'book a visit at five' in the last agent response.</context>"
+    unheard = "<context>agent speaking was interrupted. user did not hear the last agent response.</context>"
     keypad = "<context>user pressed 3 on keypad.</context>"
     for supplied, expected in (
         ([Part(text=keypad), Part(text=meta)], keypad),
+        ([Part(transcript="Book a technical visit."), Part(text=unheard)], "Book a technical visit."),
+        ([Part(text=unheard + " " + keypad)], keypad),
         ([Part(text="<context>user pressed 012345# on keypad.</context>"), Part(text=meta)],
          "<context>user pressed 012345# on keypad.</context>"),
         ([Part(text=meta), Part(transcript="Actually, goodbye.")], "Actually, goodbye."),

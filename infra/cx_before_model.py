@@ -16,7 +16,7 @@ def before_model_callback(callback_context, llm_request):
         pieces = []
         for part in parts:
             value = part.text_or_transcript() or ""
-            value = re.sub(r"<context>agent speaking was interrupted\.(?:\s*user only heard\b.*?)?</context>",
+            value = re.sub(r"<context>agent speaking was interrupted\.(?:(?!</?context>).)*</context>",
                            "", value, flags=re.I | re.S).strip()
             if value:
                 pieces.append(value)

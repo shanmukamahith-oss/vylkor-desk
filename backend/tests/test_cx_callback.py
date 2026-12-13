@@ -305,6 +305,8 @@ def test_google_playback_interruption_sideband_never_becomes_caller_intent(monke
     keypad = "<context>user pressed 3 on keypad.</context>"
     for supplied, expected in (
         ([Part(text=keypad), Part(text=meta)], keypad),
+        ([Part(text="<context>user pressed 012345# on keypad.</context>"), Part(text=meta)],
+         "<context>user pressed 012345# on keypad.</context>"),
         ([Part(text=meta), Part(transcript="Actually, goodbye.")], "Actually, goodbye."),
         ([Part(text="My fan is slow. " + meta)], "My fan is slow."),
         ([Part(transcript="My television says the agent speaking was interrupted.")], "My television says the agent speaking was interrupted."),

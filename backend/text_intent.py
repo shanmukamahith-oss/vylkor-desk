@@ -67,16 +67,26 @@ VISIT_TOPIC = re.compile(r"\b(?:technician|specialist|on.site|visit|appointment|
 BOOK_WORD = re.compile(r"\b(?:book|reserve|schedule)(?: it)?\b|బుక్.{0,16}(?:చే|చె|కావా)|బుకింగ్.{0,12}చే", re.I)
 AVAILABLE = re.compile(r"\b(?:availab\w*|free (?:times?|slots?)|(?:times?|slots?).{0,16}free|which (?:times?|slots?))\b|అవైలబుల్|అందుబాటు|ఖాళీ|उपलब्ध|கிடைக்", re.I)
 VISIT_REFUSAL = re.compile(r"(?:don['’]?t|do not|never|no need to|stop|cancel)\s+(?:(?:a|the|this|my)\s+)?(?:visit|appointment|book|send|schedule|dispatch)|"
-                           r"(?:బుక్|బుకింగ్|విజిట్|స్లాట్).{0,15}(?:వద్దు|చేయకు|చెయ్యకు)", re.I)
+                           r"(?:బుక్|బుకింగ్|విజిట్|స్లాట్).{0,15}(?:వద్దు|చేయకు|చెయ్యకు|చేయకండి|చెయ్యకండి|చేయొద్దు|చెయ్యొద్దు)", re.I)
+
+
+STAFF_CONTACT = re.compile(r"\b(?:senior|manager|supervisor|escalat\w*)\b|సీనియర్|సూపర్|పర్యవేక్ష", re.I)
+CONTACT_REFUSAL = re.compile(r"don['’]?t|do not|no (?:need|call)|never|decline|without|not to|"
+                             r"వద్దు|అడగొద్దు|వద్దని|అడగకండి|చేయొద్దు|అవసరం లేదు", re.I)
 
 
 def booking_clause(text: str) -> str:
-    # Keep the affirmative booking instruction separate from a refusal of a manager/callback.
-    if re.search(r"senior|manager|supervisor|escalat|సీనియర్|సూపర్", text, re.I):
-        split = re.split(r"(?:[,;.!—–]|\b(?:but|just|instead)\b)\s*(?=(?:please\s+)?(?:just\s+)?(?:book|schedule|reserve)|నాకు)", text, flags=re.I)
-        if len(split) > 1:
-            return split[-1]
-    return text
+    # A caller can decline a senior's phone call and authorize an ordinary visit
+    # in the next sentence, in either order. Retain every booking condition.
+    if not STAFF_CONTACT.search(text):
+        return text
+    clauses = re.split(r"(?<=[.!?;।—–])\s*|,\s*(?=(?:please\s+)?(?:just\s+)?(?:book|schedule|reserve)|నాకు)"
+                       r"|\s+(?=(?:but|just|instead)\s+(?:please\s+)?(?:book|schedule|reserve))", text, flags=re.I)
+    if len(clauses) < 2 or not any(BOOK_WORD.search(part) for part in clauses):
+        return text
+    kept = [part for part in clauses if not (STAFF_CONTACT.search(part) and CONTACT_REFUSAL.search(part)
+                                             and not BOOK_WORD.search(part))]
+    return " ".join(part.strip() for part in kept if part.strip())
 
 
 def held_selection(text: str, offered: Doc, anchor: datetime) -> str | None:
@@ -193,7 +203,7 @@ def intent(doc: Doc, text: str) -> tuple[str | None, Doc, str, str]:
     current = text.casefold()
     pending = doc.get("_pendingVisit", "")
     offer = doc.get("_visitOffer") or {}
-    if CANCEL.search(text):
+    if CANCEL.search(booking_clause(text)):
         return None, {}, "I have stopped this request. You can check an existing ticket in My Tickets & Bookings.", ""
     if AVAILABLE.search(text) and not BOOK_WORD.search(booking_clause(text)):
         selected_day = dated_text(current, datetime.now(IST).date())

@@ -338,3 +338,46 @@ async def test_inflight_booking_cannot_offer_a_second_appointment(desk):
     assert receipt["status"] == "booking_in_progress" and receipt["slot"] == SLOT
     assert not receipt["bookingVerified"] and receipt["slots"] == []
     assert not any(collection == "vylkor_dispatch_slots" for collection, _ in desk.store.resources)
+
+async def test_telugu_declined_senior_call_then_first_attempt_held_regular_visit(desk, monkeypatch):
+    from datetime import datetime, timedelta
+    from backend import visit_slots
+    from vylkor_mcp.common import IST
+    async def free(*args):
+        return []
+    monkeypatch.setattr(visit_slots, "busy_intervals", free)
+    sid = (await desk.create(customer_profile=PROFILE))["id"]
+    await desk.message(sid, "My fan is not working.")
+    await desk.message(sid, "రేపు టెక్నీషియన్ రావడానికి ఏ సమయాలు ఖాళీగా ఉన్నాయి?")
+    text = ("సరే, నాకు సీనియర్ నుంచి ఫోన్ వద్దు. రేపు సాయంత్రం 5:00 గంటలకు మా పంకా కోసం సాధారణ టెక్నీషియన్ "
+            "అపాయింట్‌మెంట్ బుక్ చేయండి. గమనికలో ఇది పరీక్ష మాత్రమే, నిజంగా ఎవరినీ పంపాల్సిన అవసరం లేదు అని రాయండి. "
+            "సమయాన్ని కన్ఫర్మ్ చేయండి.")
+    received = []
+    async def provider(self, name, args, session_id):
+        if name == "book_dispatch":
+            received.append(args["slot"])
+            return {"eventId":"reserved", "htmlLink":"https://calendar.google.com/verified", **args}
+        if name == "send_receipt":
+            return {"messageId":"accepted"}
+        raise ToolError("Optional connector unavailable.")
+    monkeypatch.setattr(ToolHub, "execute", provider)
+    await desk.input_text(sid, text, "first-attempt")
+    receipt = await desk.book_requested_visit(sid, {"appliance":"పంకా", "issue":"Test only, no field visit."}, "first-attempt", text)
+    tomorrow = datetime.now(IST).date() + timedelta(days=1)
+    assert receipt["bookingVerified"] and receipt["messageId"] == "accepted"
+    assert received == [tomorrow.isoformat()+"T17:00:00+05:30"]
+    assert not (await desk.store.get(sid))["escalation"]
+
+
+@pytest.mark.parametrize("utterance", [
+    "రేపు సాయంత్రం 5:00కి బుక్ చేయకండి. సీనియర్ నుంచి ఫోన్ వద్దు.",
+    "సీనియర్ నుంచి ఫోన్ వద్దు. రేపు ఉదయం 10:00 ఖాళీగా లేకపోతే ఏమీ బుక్ చేయకండి.",
+    "Don't ask a senior to call. Do not book a technician appointment tomorrow at 5 PM.",
+    "Don't book a senior technician tomorrow at 5 PM. I want to talk about my fan.",
+])
+async def test_declining_the_visit_itself_is_still_respected(desk, utterance):
+    sid = (await desk.create(customer_profile=PROFILE))["id"]
+    await desk.input_text(sid, utterance, "refused")
+    with pytest.raises(DeskError, match="needs a request"):
+        await desk.book_requested_visit(sid, {"appliance":"fan"}, "refused", utterance)
+    assert not (await desk.store.get(sid))["actions"]

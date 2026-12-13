@@ -909,7 +909,7 @@ class Desk:
         doc = await self.store.get(sid)
         current = self._visit_turn(doc, caller_id, caller_text)
         clause = booking_clause(caller_text)
-        if VISIT_REFUSAL.search(caller_text) or NO_ACTION.search(clause) or callback_requested(clause):
+        if VISIT_REFUSAL.search(clause) or NO_ACTION.search(clause) or callback_requested(clause):
             raise DeskError("A technician visit needs a request from the customer.", 422)
         anchor = datetime.fromisoformat(current["time"]).astimezone(IST)
         slot = visit_slot(clause, anchor.date())

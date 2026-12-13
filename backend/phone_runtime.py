@@ -29,7 +29,7 @@ from .field_data import settings
 from .call_outcomes import verified_profile
 from .phone_periods import requested_daypart
 from . import visit_slots
-from .device_intent import telemetry_intent
+from .phone_device_intent import phone_telemetry_intent
 from .text_intent import AVAILABLE, BOOK_WORD, appliance_in, callback_requested, visit_slot
 from .operations import active_priority_followup, is_connected, normalized, safe_failure
 from .service import Desk, DeskError, allow_agent
@@ -214,7 +214,7 @@ class PhoneDesk(Desk):
                 and verified_profile(doc) and not doc.get("risks") and case.get("status") == "waiting"
                 and case.get("callerConnected") is True and case.get("reason") in {"MANUAL_REQUEST","TECHNICAL_SPECIALIST"}):
             latest: Doc = next((r for r in reversed(doc.get("transcript", [])) if r["speaker"] == "caller"), {})
-            if (latest and call_id == latest["id"] + "-" + name and telemetry_intent(latest["text"]) == args.get("operation")):
+            if (latest and call_id == latest["id"] + "-" + name and phone_telemetry_intent(latest["text"]) == args.get("operation")):
                 category = appliance_in(latest["text"])
                 if not category:
                     prior: Doc = next((a for a in reversed(doc.get("actions", [])) if a.get("success") and a["tool"] == name), {})

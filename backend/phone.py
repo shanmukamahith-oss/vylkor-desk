@@ -38,6 +38,9 @@ REDACT_CODE = re.compile(r"(?<!\d)(?:\d[ -]?){5}\d(?!\d)")
 CODE_CONTEXT = re.compile(r"code|digits|\bpin\b|verification|otp|कोड|குறியீடு|கோடு", re.I)
 MONEY_CONTEXT = re.compile(r"refund|rupees?|रुप|ரூபாய்|₹|Rs\.?\s*\d", re.I)
 KEYPAD = re.compile(r"<context>user pressed ([0-9*#]+) on keypad\.</context>", re.I)
+# CES can append speech-interruption information to the raw customer text. Never
+# let a quotation from the agent become a customer instruction, even if truncated.
+_CES_SIDEBAND = re.compile(r"<context>\s*agent speaking was interrupted\b.*?(?:</context>|$)", re.I | re.S)
 CALL_WINDOW = 2 * 3600
 
 
@@ -358,7 +361,8 @@ class PhoneCall:
             raise DeskError("A platform turn index is required.", 422)
         initial = await self.start()
         turn_key = "cx-" + self.turn
-        keyed = KEYPAD.fullmatch(utterance.strip())
+        utterance = _CES_SIDEBAND.sub(" ", utterance).strip()
+        keyed = KEYPAD.fullmatch(utterance)
         if keyed:
             utterance = keyed[1].removesuffix("#")
         pair_code = ""

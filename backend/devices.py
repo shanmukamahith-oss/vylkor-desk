@@ -264,8 +264,13 @@ async def diagnose_or_reset(store: Store, state: Doc, args: Doc, session: str) -
     if not owner or appliance not in CATEGORIES or operation not in ("diagnose", "soft_reset"):
         raise ToolError("A verified appliance owner and valid operation are required.")
     caller = next((t["text"] for t in reversed(state.get("transcript", [])) if t["speaker"] == "caller"), "")
-    if operation == "soft_reset" and (telemetry_intent(caller) != operation or state.get("risks")):
-        raise ToolError("Ask the customer to explicitly request a telemetry-node restart.")
+    if operation == "soft_reset":
+        classify = telemetry_intent
+        if state.get("sourceChannel") == "google-cx":
+            from .phone_device_intent import phone_telemetry_intent
+            classify = phone_telemetry_intent
+        if classify(caller) != operation or state.get("risks"):
+            raise ToolError("Ask the customer to explicitly request a telemetry-node restart.")
     sdm = binding(owner, appliance)
     if sdm:
         if operation == "soft_reset":

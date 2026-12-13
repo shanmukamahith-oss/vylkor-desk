@@ -456,7 +456,14 @@ async def execute_voice_callback(desk: Desk, sid: str, args: Doc, caller_text: s
         if not re.search(r"\d|minutes?|weeks?|hours?|tomorrow|morning|afternoon|evening|मिनट|घंट|बजे|மணி|நிமிட|గంట|నిమిష|ನಿಮಿಷ|മിനിറ്റ്", original_timing, re.I):
             raise HTTPException(422, "Ask for the requested callback time.")
         clock = parse_slot(str(args.get("slot") or ""), False)
-    slot = clock.astimezone(IST).replace(microsecond=0).isoformat()
+    selected = clock.astimezone(IST).replace(microsecond=0)
+    if session.get("sourceChannel") == "google-cx":
+        # A spoken clock is presented at minute precision. Keep a very near relative
+        # request in its intended minute when rounding would already be too late.
+        minute = selected.replace(second=0)
+        if minute > anchor + timedelta(seconds=5):
+            selected = minute
+    slot = selected.isoformat()
     history = [r["text"] for r in turns[-16:]]
     appliance = str(appliance_in(" ".join(history)) or args.get("appliance") or "Appliance service")[:90]
     subject = next((t for t in history if appliance_in(t) and len(t.split()) > 4 and not callback_requested(t)), "")
@@ -485,6 +492,9 @@ async def execute_voice_callback(desk: Desk, sid: str, args: Doc, caller_text: s
         if prior and not separate:
             same_request = (affirmative and not stated_clock) or (relative_seconds is not None and prior.get("relativeSeconds") == relative_seconds)
             prior.update(turn=turn_id, source=latest_request["id"])
+            if row.get("sourceChannel") == "google-cx" and prior.get("slot"):
+                # Older phone journals and very short relative requests can include seconds.
+                same_request |= parse_slot(prior["slot"], False).replace(second=0, microsecond=0) == selected.replace(second=0)
             if not same_request:
                 prior.update(slot=slot, relativeSeconds=relative_seconds)
             return

@@ -321,7 +321,4 @@ def before_model_callback(callback_context, llm_request):
         r"\b(?:availab\w*|free (?:times?|slots?)|which (?:times?|slots?)|book(?:ing)?|reserve|confirm (?:that|the|my) (?:time|visit|slot))\b|check (?:my|the) (?:ticket|complaint)|"
         r"(?:connect|speak|talk).{0,35}(?:supervisor|specialist)|schedule.{0,20}call.?back|"
         r"అందుబాటులో|బుక్|பதிவு செய்|கிடைக்கும் நேர|उपलब्ध समय|बुक करो", low)))
-    response = LlmResponse.from_parts(([Part.from_text(phrase(4))] if waiting else []) + [record])
-    if waiting:
-        response.partial = True
-    return response
+    return LlmResponse.from_parts(([Part.from_text(phrase(4))] if waiting else []) + [record])

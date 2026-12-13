@@ -84,7 +84,7 @@ async def test_end_to_end_customer_booking_lookup_and_parallel_mails(desk,monkey
     await desk.message(sid,"Yes please book it.")
     state=await desk.store.get(sid)
     result=next(a["payload"]["result"] for a in state["actions"] if a["tool"]=="book_service_visit")
-    assert result["bookingVerified"] and result["success"] is (not fail_doc and not fail_mirror) and result["workspaceToolMs"]>=0
+    assert result["bookingVerified"] and result["success"] and result["workspaceToolMs"]>=0
     tid=result["ticketId"];ref=public_ref(sid)
     assert (await desk.store.public_visit(ref))=={"reference":ref,"slot":SLOT,"status":"scheduled"}
     history=await desk.store.read_customer_records(PROFILE["uid"])
@@ -97,9 +97,8 @@ async def test_end_to_end_customer_booking_lookup_and_parallel_mails(desk,monkey
     assert not (await desk.invoke(other,"get_ticket_status",{"user_email":PROFILE["email"]}))["success"]
     same=await desk.invoke(sid,"book_service_visit",{"appliance":"television","slot":SLOT})
     assert same["ticketId"]==tid and all(v==1 for v in attempts.values())
-    if fail_doc:
-        assert result["status"]=="partial" and messages=={}
-        return
+    assert ("create_service_document" in result["optionalIssues"]) is fail_doc
+    assert ("publish_visit_reference" in result["optionalIssues"]) is fail_mirror
     customer, field=messages["send_receipt"],messages["send_dispatch"]
     assert customer["To"]==PROFILE["email"] and field["To"]=="field@example.invalid"
     assert [addr.addr_spec for addr in customer["Cc"].addresses] == [
@@ -107,11 +106,11 @@ async def test_end_to_end_customer_booking_lookup_and_parallel_mails(desk,monkey
     assert field["Cc"] == "shanmukamahith@gmail.com"
     html=customer.get_body(preferencelist=("html",)).get_content()
     if fail_mirror:
-        assert "pending verification" in html.casefold() and "eid=publicopaque" not in html and result["status"]=="partial"
+        assert "pending verification" in html.casefold() and "eid=publicopaque" not in html and result["status"]=="success"
     else:
         assert "Public Calendar event" in html and "eid=publicopaque" in html
     for needle in ("Nila Kumar","Lake Street","+12025550161","Chennai","television","2099",ref,tid,"calendar.google.com/calendar/render?",
-                   "doc11","drive.google.com/drive/folders/public-proof","presentation/d/week","spreadsheets/d/ledger","https://www.google.com/maps/search/","event?eid=verified"):
+                   "drive.google.com/drive/folders/public-proof","presentation/d/week","spreadsheets/d/ledger","https://www.google.com/maps/search/","event?eid=verified"):
         assert needle in html
     ics,summary=list(customer.iter_attachments())
     assert summary.get_filename()==tid+"-service-summary.txt" and PROFILE["phone"] in summary.get_content()
@@ -119,7 +118,8 @@ async def test_end_to_end_customer_booking_lookup_and_parallel_mails(desk,monkey
     assert ics.get_filename().endswith(".ics")
     assert b"DTSTART:20990211T043000Z" in ics.get_payload(decode=True)
     assert field["Subject"].startswith("[VYLKOR DISPATCH]") and "tel:+12025550161" in field.get_body(preferencelist=("html",)).get_content()
-    assert "tv-procedure" in field.get_body(preferencelist=("html",)).get_content()
+    assert ("tv-procedure" in field.get_body(preferencelist=("html",)).get_content()) is (not fail_doc)
+    assert ("doc11" in html) is (not fail_doc)
 
 
 async def test_changed_profile_requires_new_agreement_before_any_provider_write(desk):
@@ -231,3 +231,110 @@ async def test_direct_visit_awaits_paperwork_and_keeps_one_recovery_job(desk, mo
     with pytest.raises(DeskError):
         await desk.invoke(sid, "send_receipt", {"ticketId":"some-other-ticket", "slot":SLOT},
                           _within_booking=True, _receipt_work=True)
+
+
+@pytest.mark.parametrize("kind", ["calendar", "dispatch_claim", "uncertain_write"])
+async def test_occupied_then_different_visit_in_same_call(desk, monkeypatch, kind):
+    from vylkor_mcp.common import SlotUnavailable
+    attempts = Counter()
+    attempted_slots = []
+    async def provider(self, name, args, sid):
+        attempts[name] += 1
+        if name == "book_dispatch":
+            attempted_slots.append(args["slot"])
+            if args["slot"] == SLOT and kind == "calendar":
+                raise SlotUnavailable("Calendar confirms another visit.")
+            if kind == "uncertain_write":
+                raise ToolError("Calendar write needs reconciliation.")
+            return {"eventId":"verified-event", "ticketId":args["ticketId"], "slot":args["slot"],
+                    "htmlLink":"https://calendar.google.com/verified"}
+        if name == "send_receipt":
+            return {"messageId":"accepted-customer-receipt"}
+        raise ToolError("Optional connector unavailable.")
+    monkeypatch.setattr(ToolHub, "execute", provider)
+    if kind == "dispatch_claim":
+        await desk._reserve_slot("other-customer", SLOT)
+    sid = (await desk.create(customer_profile=PROFILE))["id"]
+    async def request(hour, turn):
+        text = f"Please book a technician for my ceiling fan on 2099-02-11 at {hour}."
+        await desk.input_text(sid, text, turn)
+        return await desk.book_requested_visit(sid, {"appliance":"ceiling fan"}, turn, text)
+    first = await request("10 AM", "original")
+    assert not first["success"]
+    if kind == "uncertain_write":
+        with pytest.raises(DeskError, match="already requested"):
+            await request("5 PM", "alternative")
+        assert attempted_slots == [SLOT] and not attempts["send_receipt"]
+        query = "Which other times are free?"
+        await desk.input_text(sid, query, "after-uncertainty")
+        pending = await desk.available_visit_slots(sid, "tomorrow", "after-uncertainty", query)
+        assert pending["status"] == "booking_needs_review" and pending["slots"] == [] and not pending["bookingVerified"]
+        return
+    assert first["errorCode"] == "slot_unavailable"
+    second = await request("5 PM", "alternative")
+    assert second["success"] and second["bookingVerified"] and second["slot"] == SLOT.replace("10:", "17:")
+    assert attempts["send_receipt"] == 1 and "generate_slides" in second["optionalIssues"]
+    assert (await desk.store.public_visit(public_ref(sid)))["slot"] == second["slot"]
+    with pytest.raises(DeskError, match="already requested"):
+        await request("12 PM", "second-appointment")
+    assert attempts["send_receipt"] == 1
+
+
+async def test_choices_read_busy_calendar_and_hold_selected_telugu_time(desk, monkeypatch):
+    from datetime import datetime, timedelta
+    from backend import visit_slots
+    from vylkor_mcp.common import IST
+    calls = []
+    async def read_busy(sid, start, end):
+        calls.append((sid, start, end))
+        noon = start.replace(hour=12).timestamp()
+        return [(noon, noon+3600)]
+    monkeypatch.setattr(visit_slots, "busy_intervals", read_busy)
+    day = datetime.now(IST).date() + timedelta(days=1)
+    customer = (await desk.create(customer_profile=PROFILE))["id"]
+    await desk.message(customer, "My ceiling fan is not working.")
+    offered = await desk.message(customer, "రేపు ఏ టైమ్ స్లాట్లు అందుబాటులో ఉన్నాయి?")
+    reply = offered["transcript"][-1]["text"]
+    assert "10:00 AM" in reply and "5:00 PM" in reply and "12:00 PM" not in reply and "7:00 PM" not in reply
+    state = await desk.store.get(customer)
+    assert state["_availableVisits"]["date"] == day.isoformat() and len(calls) == 1
+    second = (await desk.create(customer_profile=PROFILE))["id"]
+    text = "Which times are free tomorrow?"
+    await desk.input_text(second, text, "other")
+    other = await desk.available_visit_slots(second, "1990-01-01", "other", text)
+    assert not {x["slot"] for x in other["slots"]} & {x["slot"] for x in state["_availableVisits"]["slots"]}
+    async def provider(self, name, args, sid):
+        if name == "book_dispatch":
+            return {"eventId":"calendar-event", "slot":args["slot"], "ticketId":args["ticketId"],
+                    "htmlLink":"https://calendar.google.com/verified"}
+        if name == "send_receipt":
+            return {"messageId":"gmail-receipt"}
+        raise ToolError("Optional connector unavailable.")
+    monkeypatch.setattr(ToolHub, "execute", provider)
+    await desk.message(customer, "అయితే సరే, 10:00 కి బుక్ చేయండి.")
+    booked = await desk.store.public_visit(public_ref(customer))
+    assert booked["slot"] == day.isoformat() + "T10:00:00+05:30"
+    query = "Which other times are free tomorrow?"
+    await desk.input_text(customer, query, "after-booking")
+    same_call = await desk.available_visit_slots(customer, day.isoformat(), "after-booking", query)
+    assert same_call["status"] == "already_booked" and same_call["reference"] == public_ref(customer)
+    assert same_call["slot"] == booked["slot"] and same_call["slots"] == [] and len(calls) == 2
+    assert same_call["messageId"] == "gmail-receipt" and same_call["bookingVerified"]
+    rows = desk.store.resources["vylkor_dispatch_slots", visit_slots.schedule_key()]["visits"]
+    assert len([r for r in rows if r["sessionId"] == customer]) == 1
+    later_offers = await visit_slots.offer(desk.store, "later-session", day, {"workingStart":"09:00","workingEnd":"18:00"},
+                                           datetime.now(IST) + timedelta(minutes=12))
+    assert "5:00 PM" in [r["localTime"] for r in later_offers["slots"]]
+    assert "10:00 AM" not in [r["localTime"] for r in later_offers["slots"]]
+
+async def test_inflight_booking_cannot_offer_a_second_appointment(desk):
+    sid = (await desk.create(customer_profile=PROFILE))["id"]
+    text = "Which times are available tomorrow?"
+    await desk.input_text(sid, text, "lookup")
+    def start(record):
+        record["actions"].append({"tool":"book_service_visit", "status":"Running", "payload":{"arguments":{"slot":SLOT}}})
+    await desk.store.update(sid, start)
+    receipt = await desk.available_visit_slots(sid, "tomorrow", "lookup", text)
+    assert receipt["status"] == "booking_in_progress" and receipt["slot"] == SLOT
+    assert not receipt["bookingVerified"] and receipt["slots"] == []
+    assert not any(collection == "vylkor_dispatch_slots" for collection, _ in desk.store.resources)

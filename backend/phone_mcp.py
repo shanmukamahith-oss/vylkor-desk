@@ -17,6 +17,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 from .phone import PhoneCall
 from .service import Desk, DeskError
 from .storage import Doc
+from .voice_facts import error_reason
 
 
 class PhoneEndpoint:
@@ -75,9 +76,11 @@ def phone_mcp(desk: Desk) -> tuple[FastMCP[Any], PhoneEndpoint]:
         )
         try:
             result = await fn(call)
-        except DeskError:
+        except DeskError as exc:
             if tool not in {"end_phone_call", "get_phone_handoff"}:
                 await call.activity(tool, "declined", {})
+            if tool in {"book_technician_visit", "get_available_visit_slots", "create_ticket", "escalate_to_supervisor"}:
+                return {"success": False, "status": "error", "reasonCode": error_reason(str(exc))}
             raise
         if "verified" in result:
             status = "verified" if result["verified"] else "verification required"
@@ -127,6 +130,11 @@ def phone_mcp(desk: Desk) -> tuple[FastMCP[Any], PhoneEndpoint]:
                 "diagnose_or_reset_appliance", {"appliance": appliance, "operation": operation}
             ),
         )
+
+    @server.tool()
+    async def get_available_visit_slots(date: str) -> Doc:
+        """List actual IST visit times held briefly for this verified caller. Accept a date or a relative day."""
+        return await run("get_available_visit_slots", lambda c: c.action("get_available_visit_slots", {"date": date}))
 
     @server.tool()
     async def book_technician_visit(appliance: str, slot: str, issue: str, confirm: bool = True) -> Doc:

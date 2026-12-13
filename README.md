@@ -4,7 +4,7 @@
 
 Vylkor Desk helps customers troubleshoot appliances, arrange a technical specialist visit, and track an existing complaint by voice or text. Genz Innovators built the service for Build with Google Gemini, PS 03.
 
-The final release report records the voice incident, urgent case routing, live test results and remaining verification limits. [December 13 final release](docs/final-v2-2026-12-13.md)
+The December 13 visit incident report traces five failed bookings from the customer conversation through the backend consent check. [Visit incident and verification](docs/december-13-visit-incident.md) · [Earlier voice release](docs/final-v2-2026-12-13.md)
 
 The original submission report includes the judge walkthrough and historical customer journeys. [Submission readiness report](docs/submission-readiness.md)
 
@@ -13,7 +13,7 @@ The original submission report includes the judge walkthrough and historical cus
 ## Getting service
 
 1. Open the customer portal and choose **Sign in with Google**. The customer client uses basic Google identity. Enter your service phone number and address. **Detect my location** adds a navigation pin and suggests an address for you to review. You can also preview your typed address in Maps.
-2. Start a call or type an issue. The representative uses your profile and recent service records, asks diagnostic questions and offers safe checks. For a visit or callback, give the requested time. The desk uses the contact details saved on your profile. For a previous complaint, ask about its ticket ID or your latest booking.
+2. Start a call or type an issue. The representative uses your profile and recent service records, asks diagnostic questions and offers safe checks. For a visit, ask which times are available or give a preferred date and time in India. For a callback, give the requested time. The desk uses the contact details saved on your profile. For a previous complaint, ask about its ticket ID or your latest booking.
 3. A confirmed visit creates a Firestore ticket, a linked Zendesk ticket, a Calendar appointment, a Google Doc and a service-ledger row. It also refreshes the weekly operations deck. The customer’s confirmation includes a calendar invite, a service summary attachment and proof links. An unscheduled complaint receives a complaint summary with its visit status. Customer mail goes to the verified account and copies the service owner and Zendesk support. Dispatch staff receive the job details separately.
 4. On the web and hotline, options 5 and 6 open an urgent specialist or supervisor case and keep the conversation open. Safety hazards and refunds above the configured threshold also open urgent cases. Staff receive a private alert and the customer receives an acknowledgement with a case reference. Written staff replies and field updates appear in the customer’s private ticket history.
 

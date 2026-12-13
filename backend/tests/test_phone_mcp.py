@@ -14,6 +14,7 @@ TOOLS = {
     "record_call_turn",
     "create_ticket",
     "get_ticket_status",
+    "get_available_visit_slots",
     "get_phone_handoff",
     "diagnose_or_reset_appliance",
     "book_technician_visit",
@@ -208,6 +209,7 @@ async def test_phone_uses_requested_relative_date_and_confirmed_offer(monkeypatc
         invocations.append((name, args, call_id))
         return {"success": True}
 
+    original_invoke = desk.invoke
     monkeypatch.setattr(desk, "invoke", invoke)
     await call.action("prepare_service_visit", old_args)
     requested_args = {**old_args, "slot": result["requestedSlotIST"]}
@@ -219,12 +221,37 @@ async def test_phone_uses_requested_relative_date_and_confirmed_offer(monkeypatc
     assert invocations[-1] == ("book_service_visit", requested_args, "cx-2-book_service_visit")
     call.turn = "3"
     await call.caller_turn("Can you tell me how to open a ticket?", "")
+    monkeypatch.setattr(desk, "invoke", original_invoke)
     with pytest.raises(DeskError, match="complaint"):
         await call.action("create_ticket", {"appliance": "AC", "issue": "Warm air"})
     call.turn = "4"
     await call.caller_turn("Please file a complaint for my AC.", "")
+    monkeypatch.setattr(desk, "invoke", invoke)
     await call.action("create_ticket", {"appliance": "AC", "issue": "Warm air"})
     assert invocations[-1][0] == "create_ticket"
+
+
+async def test_phone_availability_needs_pairing_and_an_actual_recorded_turn(monkeypatch):
+    from backend.phone import PhoneCall
+    from backend.service import Desk, DeskError
+
+    desk = Desk(MemoryStore())
+    call = PhoneCall(desk, "availability-call", "", "1")
+    words = "రేపు అందుబాటులో ఉన్న సమయాలు చెప్పండి"
+    await call.caller_turn(words, "")
+    with pytest.raises(DeskError, match="Verify"):
+        await call.action("get_available_visit_slots", {"date": "tomorrow"})
+    await desk.store.update(call.sid, lambda doc: doc.update(customerUid="paired-availability-user"))
+
+    async def availability(sid, date, caller_id, caller_text):
+        assert (sid, date, caller_id, caller_text) == (call.sid, "tomorrow", "cx-1", words)
+        return {"status": "ok", "slots": [{"localTime": "10:00 AM"}]}
+
+    monkeypatch.setattr(desk, "available_visit_slots", availability)
+    assert (await call.action("get_available_visit_slots", {"date": "tomorrow"}))["slots"]
+    call.turn = "2"
+    with pytest.raises(DeskError, match="Record"):
+        await call.action("get_available_visit_slots", {"date": "tomorrow"})
 
 
 @pytest.mark.parametrize("option", list("1234567"))

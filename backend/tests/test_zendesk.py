@@ -84,6 +84,9 @@ class Tenant:
         elif path == "groups/autocomplete.json":
             assert request.url.params["name"] == self.group
             result = {"groups": [{"id": self.group_id, "name": self.group}] if self.group_exists else []}
+        elif path == "tickets.json" and request.method == "GET":
+            assert request.url.params["external_id"] == self.ticket["external_id"]
+            result = {"tickets":[self.ticket]}
         elif path == "tickets.json" and request.method == "POST":
             assert request.headers["Idempotency-Key"]
             self.ticket = {**json.loads(request.content)["ticket"], "id": 381, "status": "open", "requester_id": 12,
@@ -225,9 +228,10 @@ async def test_urgent_supervisor_ticket_and_queue_require_readback(desk, tenant,
 async def test_submitted_booking_with_lost_zendesk_response_is_not_recreated(desk, tenant, monkeypatch):
     tenant.fail_create_after_commit = True
     sid, receipt, mails = await book(desk, monkeypatch)
-    assert receipt["bookingVerified"] and receipt["status"] == "partial" and "zendeskTicketId" not in receipt
-    assert set(mails) == {"send_dispatch"}  # The unthreaded customer copy would create another provider ticket.
-    assert all("Pending verification" in m.get_body(preferencelist=("plain",)).get_content() for m in mails.values())
+    assert receipt["bookingVerified"] and receipt["success"] and receipt["zendeskTicketId"] == "381"
+    assert set(mails) == {"send_dispatch", "send_receipt"}
+    assert mails["send_receipt"]["X-Vylkor-Zendesk-Ticket"] == "ZD-381"
+    assert tenant.requests["GET", "tickets.json"] == 1
     await desk.invoke(sid, "book_service_visit", {"appliance": "television", "slot": SLOT})
     assert tenant.requests["POST", "tickets.json"] == 1
 
@@ -430,7 +434,7 @@ def test_legacy_api_token_configuration_does_not_enable_oauth(desk, monkeypatch)
     assert not zendesk.enabled()
 
 
-async def test_existing_booking_is_updated_in_exact_frontline_queue_for_sustained_anger(desk, tenant, monkeypatch):
+async def test_frustrated_customer_can_choose_to_request_supervisor_for_existing_booking(desk, tenant, monkeypatch):
     sid, receipt, _ = await book(desk, monkeypatch)
     assert receipt["zendeskTicketId"] == "381"
     lookup = await desk.invoke(sid, "get_ticket_status", {"ticket_id": "#ZD-381"})
@@ -444,11 +448,13 @@ async def test_existing_booking_is_updated_in_exact_frontline_queue_for_sustaine
     monkeypatch.setattr(Desk, "_notify", notify)
     await desk.input_text(sid, "I am furious about the service.", turn_id="first")
     call = await desk.input_text(sid, "I am still angry about the service.", turn_id="second")
+    assert not call["escalation"]
+    call = await desk.input_text(sid, "I want to speak to a supervisor.", turn_id="explicit")
     case = call["escalation"]
     assert case["route"] == tenant.group and case["routingStatus"] == "verified"
     assert case["zendeskTicketId"] == "381" and tenant.ticket["group_id"] == tenant.group_id
     assert tenant.requests["POST", "tickets.json"] == tenant.requests["PUT", "tickets/381.json"] == 1
-    assert tenant.ticket["priority"] == "urgent" and {"high-anger", "technical-specialist-visit"} <= set(tenant.ticket["tags"])
+    assert tenant.ticket["priority"] == "urgent" and {"human-request", "technical-specialist-visit"} <= set(tenant.ticket["tags"])
 
 
 @pytest.mark.parametrize("our_pairing", [True,False])

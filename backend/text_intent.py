@@ -1,11 +1,11 @@
 """Conservative text entry for verified actions using the same tools as voice."""
 from __future__ import annotations
 
-from calendar import day_name, month_abbr, month_name
-from datetime import date, datetime, time, timedelta
+from datetime import datetime, time, timedelta
 import re
 
-from vylkor_mcp.common import IST, slot_time
+from vylkor_mcp.common import IST
+from vylkor_mcp.appointment_time import CLOCK_WORD, COMPOUND_CLOCK, CLOCK_MINUTES, HOUR_WORDS, dated_text, visit_slot as visit_slot
 from vylkor_mcp.categories import CATEGORIES
 
 from .device_intent import telemetry_intent
@@ -13,13 +13,42 @@ from .storage import Doc
 
 APPLIANCES = {alias:name for name,(aliases, _, _) in CATEGORIES.items() for alias in (name.casefold(), *aliases)}
 APPLIANCES.update({name: "AC" for name in ("एसी", "ए.सी.", "ஏசி", "ஏ.சி.", "ஏ சி", "ఏసీ", "ఏసి", "ఎసి", "ఏ సీ", "ఏసిలు", "ఏసీలో", "ಎಸಿ", "ಎಸಿ ಯಂತ್ರ")})
-CONSENT = re.compile(r"^(?:yes|yeah|yep|sure|ok(?:ay)?|confirm(?:ed)?|please (?:book|schedule|proceed)|go ahead|book it|haan|hanji|ji haan|theek hai|aama|seri|ஆம்|சரி|हाँ|हां|ठीक है)(?:[.! ,]|$)", re.I)
+CONSENT = re.compile(r"^(?:yes|yeah|yep|sure|ok(?:ay)?|confirm(?:ed)?|please (?:book|schedule|proceed)|go ahead|book it|haan|hanji|ji haan|theek hai|aama|seri|ஆம்|சரி|हाँ|हां|ठीक है|(?:అయితే )?సరే|అవును|అలాగే)(?:[.! ,]|$)", re.I)
 FIXED = re.compile(r"(?:\b(?:works now|working (?:normally|now|again)|(?:is|it's|that) (?:now )?(?:fixed|resolved)|that fixed it|problem is gone|issue is gone|that worked|it works|ab (?:theek|thik) hai|sari aayiduchu)\b|ठीक हो गया|சரி ஆகிவிட்டது)", re.I)
 NEGATIVE = re.compile(r"\b(?:no|not|still|never|don't|do not|but|except|isn't|isn.t|cancel|different|instead|maybe|wait|change|unless|if|nahi|nahin|illai)\b|नहीं|இல்லை", re.I)
 
 
 def confirmed(text: str) -> bool:
     return bool(CONSENT.search(text.strip()) and not NEGATIVE.search(text))
+
+
+COMPLAINT_REQUEST = re.compile(
+    r"\b(?:open|create|file|raise|log|register|lodge|record|submit|make)\b.{0,38}\b(?:ticket|complaint|case)\b"
+    r"|\b(?:ticket|complaint) (?:register|open|file|pannu|karo|kar do)\b"
+    r"|शिकायत.{0,18}दर्ज|புகார்.{0,18}பதிவு|(?:ఫిర్యాదు|టికెట్).{0,22}(?:నమోదు|తెరవ|ఓపెన్)"
+    r"|(?:ದೂರು|ಟಿಕೆಟ್).{0,20}(?:ದಾಖಲಿ|ನೋಂದಾ|ತೆರೆ)", re.I)
+COMPLAINT_DECLINED = re.compile(
+    r"\b(?:no need|never|don['’]?t|do not|without|cancel|not to)\b.{0,35}\b(?:open|creat|rais|fil|log|register|lodge|ticket|complaint)"
+    r"|వద్దు|చేయొద్దు|नहीं|मत करो|வேண்டாம்|ಬೇಡ", re.I)
+COMPLAINT_INFORMATION = re.compile(
+    r"\b(?:how|when|why|where|whether|what happens if|tell me (?:about|if)|if I)\b.{0,60}"
+    r"\b(?:open|create|raise|file|log|register|lodge|submit|ticket|complaint)\b", re.I)
+
+
+def complaint_authorized(transcript: list[Doc]) -> bool:
+    conversation = [t for t in transcript if t["speaker"] in {"agent", "caller"}]
+    index = next((i for i in range(len(conversation) - 1, -1, -1) if conversation[i]["speaker"] == "caller"), -1)
+    if index < 0:
+        return False
+    latest = conversation[index]["text"]
+    if COMPLAINT_DECLINED.search(latest) or COMPLAINT_INFORMATION.search(latest):
+        return False
+    if COMPLAINT_REQUEST.search(latest):
+        return True
+    prior = conversation[index - 1] if index else {}
+    answer = confirmed(latest) or bool(re.fullmatch(r"(?:అవును|సరే|ಹೌದು|ಸರಿ)[.! ]*", latest.strip()))
+    return bool(answer and prior.get("speaker") == "agent" and "?" in prior["text"]
+                and COMPLAINT_REQUEST.search(prior["text"]) and not COMPLAINT_INFORMATION.search(prior["text"]))
 
 
 def resolved_text(text: str) -> bool:
@@ -34,6 +63,44 @@ CANCEL = re.compile(r"\b(?:cancel|never mind|nevermind|no need (?:for|to)|mat bh
                     r"(?:don't|do not)\s+(?:book|send|schedule|proceed|dispatch))\b", re.I)
 
 
+VISIT_TOPIC = re.compile(r"\b(?:technician|specialist|on.site|visit|appointment|slots?)\b|స్లాట్|విజిట్|టెక్నీషి|సాంకేతిక నిపుణ", re.I)
+BOOK_WORD = re.compile(r"\b(?:book|reserve|schedule)(?: it)?\b|బుక్.{0,16}(?:చే|చె|కావా)|బుకింగ్.{0,12}చే", re.I)
+AVAILABLE = re.compile(r"\b(?:availab\w*|free (?:times?|slots?)|(?:times?|slots?).{0,16}free|which (?:times?|slots?))\b|అవైలబుల్|అందుబాటు|ఖాళీ|उपलब्ध|கிடைக்", re.I)
+VISIT_REFUSAL = re.compile(r"(?:don['’]?t|do not|never|no need to|stop|cancel)\s+(?:(?:a|the|this|my)\s+)?(?:visit|appointment|book|send|schedule|dispatch)|"
+                           r"(?:బుక్|బుకింగ్|విజిట్|స్లాట్).{0,15}(?:వద్దు|చేయకు|చెయ్యకు)", re.I)
+
+
+def booking_clause(text: str) -> str:
+    # Keep the affirmative booking instruction separate from a refusal of a manager/callback.
+    if re.search(r"senior|manager|supervisor|escalat|సీనియర్|సూపర్", text, re.I):
+        split = re.split(r"(?:[,;.!—–]|\b(?:but|just|instead)\b)\s*(?=(?:please\s+)?(?:just\s+)?(?:book|schedule|reserve)|నాకు)", text, flags=re.I)
+        if len(split) > 1:
+            return split[-1]
+    return text
+
+
+def held_selection(text: str, offered: Doc, anchor: datetime) -> str | None:
+    """Resolve a short answer only against the exact, recently held choices."""
+    if not offered.get("slots") or datetime.fromisoformat(offered["holdExpiresAt"]) <= anchor:
+        return None
+    day = datetime.fromisoformat(offered["date"]).date()
+    clean = CLOCK_WORD.sub(lambda hit: str(HOUR_WORDS.index(hit[0]) + 1), text.casefold())
+    explicit_day = dated_text(clean, anchor.date())
+    if explicit_day and explicit_day[0] != day:
+        return None
+    clean = explicit_day[1] if explicit_day else clean
+    clocks = re.findall(r"(?<![\d:])(\d{1,2})(?::(\d{2}))?(?![\d:])", clean)
+    if len(clocks) == 1:
+        normalized = visit_slot(day.isoformat() + " " + clean, anchor.date())
+        if normalized:
+            return normalized if any(x["slot"] == normalized for x in offered["slots"]) else None
+        hour, minute = int(clocks[0][0]), int(clocks[0][1] or "0")
+        match = [x["slot"] for x in offered["slots"] if (clock := datetime.fromisoformat(x["slot"])).minute == minute
+                 and (clock.hour == hour or (1 <= hour <= 12 and (clock.hour % 12 or 12) == hour))]
+        return match[0] if len(match) == 1 else None
+    return None
+
+
 def appliance_in(history: str) -> str | None:
     # Live ASR chunks may meet without whitespace ("Deskएसी" or "என்AC").
     # Split script transitions for name matching while preserving the source transcript.
@@ -43,28 +110,6 @@ def appliance_in(history: str) -> str | None:
     return APPLIANCES[hits[-1]] if hits else None
 
 
-HOUR_WORDS = "one two three four five six seven eight nine ten eleven twelve".split()
-ORDINALS = (
-    "first second third fourth fifth sixth seventh eighth ninth tenth eleventh twelfth "
-    "thirteenth fourteenth fifteenth sixteenth seventeenth eighteenth nineteenth twentieth"
-).split() + ["twenty " + n for n in "first second third fourth fifth sixth seventh eighth ninth".split()] + ["thirtieth", "thirty first"]
-MONTHS = {label.casefold(): number for number in range(1, 13) for label in (month_name[number], month_abbr[number])}
-MONTH_WORD = "|".join(sorted(MONTHS, key=len, reverse=True))
-DAY_WORD = r"\d{1,2}(?:st|nd|rd|th)?|" + "|".join(sorted(ORDINALS, key=len, reverse=True))
-NAMED_DATE = re.compile(
-    rf"\b(?:(?P<month>{MONTH_WORD})\.?\s+(?:the\s+)?(?P<day>{DAY_WORD})|"
-    rf"(?P<reverse_day>{DAY_WORD})\s+(?:of\s+)?(?P<reverse_month>{MONTH_WORD})\.?)"
-    r"\b(?:,?\s+(?P<year>\d{4})\b)?"
-)
-WEEKDAYS = {word.casefold(): index for index, word in enumerate(day_name)}
-CLOCK_WORD = re.compile(r"\b(" + "|".join(HOUR_WORDS) + r")\b")
-CLOCK_UNITS = ["", *HOUR_WORDS[:9]]
-CLOCK_MINUTES = {word: n for n, word in enumerate(["ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen",
-                                             "sixteen", "seventeen", "eighteen", "nineteen"], 10)}
-for tens, tens_word in enumerate(("twenty", "thirty", "forty", "fifty"), 2):
-    CLOCK_MINUTES.update({(tens_word + " " + unit).strip(): 10 * tens + n for n, unit in enumerate(CLOCK_UNITS)})
-CLOCK_MINUTES.update({"oh " + word: n for n, word in enumerate(CLOCK_UNITS) if word})
-COMPOUND_CLOCK = re.compile(r"\b(" + "|".join(HOUR_WORDS) + r")\s+(" + "|".join(sorted(CLOCK_MINUTES, key=len, reverse=True)) + r")\b")
 STATUS = re.compile(
     r"\b(?:status|track(?:ing)?|update on|what happened to|when is|who is assigned|"
     r"(?:latest|last|recent|existing) (?:service request|ticket|complaint|visit|appointment|booking)|"
@@ -72,81 +117,6 @@ STATUS = re.compile(
     r"|(?:स्थिति|நிலை)", re.I
 )
 REFERENCE = re.compile(r"\b(?:VKT|ESC|VD|ZD)-[a-zA-Z0-9]+\b", re.I)
-
-
-def dated_text(text: str, today: date) -> tuple[date, str] | None:
-    """Return the chosen day and remaining clock text, excluding day and year numerals."""
-    weekday = re.search(r"\b(" + "|".join(WEEKDAYS) + r")\b", text)
-    named = NAMED_DATE.search(text)
-    iso = re.search(r"\b\d{4}-\d\d-\d\d\b", text)
-    if named:
-        number = named["day"] or named["reverse_day"]
-        digit = re.match(r"\d+", number)
-        day_of_month = int(digit[0]) if digit else ORDINALS.index(number) + 1
-        month = MONTHS[named["month"] or named["reverse_month"]]
-        year = int(named["year"]) if named["year"] else today.year + int((month, day_of_month) < (today.month, today.day))
-        day = date(year, month, day_of_month)
-        text = text[:named.start()] + " " + text[named.end():]
-    elif iso:
-        day = date.fromisoformat(iso[0])
-        text = text[:iso.start()] + " " + text[iso.end():]
-    elif re.search(r"day after tomorrow|parso", text):
-        day = today + timedelta(days=2)
-    elif re.search(r"\b(?:tomorrow|kal|naalai|naale|nalai|na+l+ai?kk?u|nalaikku)\b|कल|நாளை", text):
-        day = today + timedelta(days=1)
-    elif re.search(r"\b(?:today|aaj|indru)\b|आज|இன்று", text):
-        day = today
-    elif weekday:
-        offset = (WEEKDAYS[weekday[0]] - today.weekday()) % 7
-        if offset == 0 and re.search(r"\bnext\s+" + weekday[0], text):
-            offset = 7
-        day = today + timedelta(days=offset)
-    else:
-        return None
-    if weekday and WEEKDAYS[weekday[0]] != day.weekday():
-        return None
-    return day, text
-
-
-def visit_slot(line: str, today: date | None = None) -> str | None:
-    """Require an explicit day and an unambiguous service time in India."""
-    text = re.sub(r"(?<=[a-z])-(?=[a-z])", " ", line.casefold())
-    for word in ("दस", "பத்து", "paththu", "pattu", "das"):
-        text = re.sub(r"(?<!\w)" + word + r"(?!\w)", "10", text)
-    explicit = re.search(r"\d{4}-\d\d-\d\dt\d\d:\d\d(?::\d\d)?(?:z|[+-]\d\d:\d\d)", text)
-    try:
-        if explicit:
-            return slot_time(explicit[0].upper()).isoformat()
-        chosen = dated_text(text, today or datetime.now(IST).date())
-    except ValueError:
-        return None
-    if not chosen:
-        return None
-    day, text = chosen
-    text = COMPOUND_CLOCK.sub(lambda hit: f"{HOUR_WORDS.index(hit[1]) + 1}:{CLOCK_MINUTES[hit[2]]:02d}", text)
-    text = CLOCK_WORD.sub(lambda hit: str(HOUR_WORDS.index(hit[0]) + 1), text)
-    text = re.sub(r"\bnoon\b", "12 pm", text)
-    text = re.sub(r"\bmidnight\b", "12 am", text)
-    if re.search(r"\b(?:either|or|between)\b", text):
-        return None
-    text = re.sub(r"([ap])\s*\.\s*m\b\.?", r"\1m", text)
-    clocks = list(re.finditer(r"(?<![\d:-])\b(\d{1,2})(?::(\d\d))?\s*(am|pm|baje|mani)?(?![\d:-])", text))
-    for clock in reversed(clocks):
-        hour, minute, mark = int(clock[1]), int(clock[2] or 0), (clock[3] or "").replace(".", "")
-        if not mark or mark in {"baje", "mani"}:
-            if re.search(r"morning|subah|kaalai|सुबह|காலை", text):
-                mark = "am"
-            elif re.search(r"evening|shaam|afternoon|maalai|शाम|மாலை", text):
-                mark = "pm"
-            elif not clock[2] or 1 <= hour <= 12:
-                continue
-        if mark in {"am", "pm"}:
-            if not 1 <= hour <= 12:
-                continue
-            hour = hour % 12 + (12 if mark == "pm" else 0)
-        if hour <= 23 and minute <= 59:
-            return datetime.combine(day, time(hour, minute), IST).isoformat()
-    return None
 
 
 CALLBACK = re.compile(r"\b(?:call(?:ing)? me(?: back)?|(?:schedule|book|set up|arrange|want|need|request|give me)\b.{0,30}\b(?:a )?call ?back|"
@@ -225,6 +195,13 @@ def intent(doc: Doc, text: str) -> tuple[str | None, Doc, str, str]:
     offer = doc.get("_visitOffer") or {}
     if CANCEL.search(text):
         return None, {}, "I have stopped this request. You can check an existing ticket in My Tickets & Bookings.", ""
+    if AVAILABLE.search(text) and not BOOK_WORD.search(booking_clause(text)):
+        selected_day = dated_text(current, datetime.now(IST).date())
+        return "get_available_visit_slots", {"date":selected_day[0].isoformat() if selected_day else "requested day"}, "", ""
+    if doc.get("_availableVisits") and appliance and not VISIT_REFUSAL.search(text):
+        choice = visit_slot(booking_clause(text)) or held_selection(text, doc["_availableVisits"], datetime.now(IST))
+        if choice:
+            return "book_service_visit", {"appliance":appliance, "slot":choice}, "", ""
     if offer and confirmed(text):
         return "book_service_visit", offer["arguments"], "", ""
     reference = REFERENCE.search(text)
@@ -251,7 +228,7 @@ def intent(doc: Doc, text: str) -> tuple[str | None, Doc, str, str]:
         name = (doc.get("customerProfile") or {}).get("name", "").split()
         greeting = f"Hello {name[0]}." if name else "Hello."
         return None, {}, greeting + " Which appliance needs attention?", ""
-    if re.search(r"\b(?:open|create|raise|file|lodge|register)\b.{0,28}\b(?:complaint|ticket)\b", current):
+    if complaint_authorized(doc["transcript"]):
         return "create_ticket", {"appliance": appliance, "issue": history[-500:]}, "", ""
     if operation := telemetry_intent(text):
         return "diagnose_or_reset_appliance", {"appliance": appliance, "operation": operation}, "", ""

@@ -28,6 +28,8 @@ from vylkor_mcp.categories import CATEGORIES
 from . import voice_language as phrases
 from .call_menu import OPTIONS, SERVICE_PERSONA
 from .connectivity import reserve_customer_call
+from .guardrails import priority_kind
+from .voice_facts import error_reason, voice_facts
 from .voice_gateway import _vertex, make_voice_router as make_voice_router, voice_configured
 from .customer_auth import identity_from_connection, origin_allowed
 from .service import Desk, DeskError
@@ -40,10 +42,17 @@ MAX_CALL_SECONDS = 900
 HEARTBEAT_SECONDS = 15
 HEARTBEAT_TIMEOUT = 45
 VOICE_NAME = "Kore"
-CUSTOMER_TOOLS = {"book_service_visit", "escalate_to_supervisor", "get_ticket_status", "get_warranty",
+CUSTOMER_TOOLS = {"get_available_visit_slots", "book_service_visit", "escalate_to_supervisor", "get_ticket_status", "get_warranty",
                   "search_sop", "record_first_contact_fix", "create_ticket", "diagnose_or_reset_appliance"}
 VOICE_POLICY = (
     "Respond in your own words in one to three short sentences. Do not read tool JSON or describe your process. "
+    "If a caller asks which times are free, call get_available_visit_slots for their date, and offer only the returned times. "
+    "When the caller chooses a returned time, call book_service_visit immediately, reusing the selected slot. "
+    "Do not speculate about availability or offer to contact staff after a failed booking. "
+    "For an affirmative urgent staff request or mandatory safety/refund escalation, call escalate_to_supervisor "
+    "to get the verified reference. For a service complaint, create_ticket requires explicit permission to log a complaint. "
+    "In Telugu use Telugu script only. Use only Devanagari for Hindi, Tamil script for Tamil, Kannada script for Kannada. "
+    "Stay in that language after tools and delays. Explain facts in everyday words. Do not translate internal status labels. "
     "During tool execution, wait for the result; do not fill silence or repeat a question. "
     "Use get_ticket_status for live status. Execute a requested callback, visit, diagnostic or escalation immediately "
     "when its necessary details are available. The customer's direct request authorizes the requested action. "
@@ -112,7 +121,7 @@ async def _connect_gemini(dialect: str, context: Doc) -> AsyncIterator[AsyncSess
         realtime_input_config=types.RealtimeInputConfig(automatic_activity_detection=types.AutomaticActivityDetection(
             disabled=False, start_of_speech_sensitivity=types.StartSensitivity.START_SENSITIVITY_LOW,
             end_of_speech_sensitivity=types.EndSensitivity.END_SENSITIVITY_LOW,
-            prefix_padding_ms=250, silence_duration_ms=800),
+            prefix_padding_ms=250, silence_duration_ms=1300),
             activity_handling=types.ActivityHandling.START_OF_ACTIVITY_INTERRUPTS))
     async with client.aio as api:
         async with api.live.connect(model=os.getenv("GEMINI_LIVE_MODEL") or "gemini-3.8-live", config=config) as live:
@@ -131,6 +140,17 @@ async def first(*work: Awaitable[Any]) -> None:
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+
+
+def server_callsite(exc: BaseException) -> str:
+    frame = exc.__traceback__
+    site = ""
+    while frame:
+        module = str(frame.tb_frame.f_globals.get("__name__", ""))
+        if module.startswith(("backend.", "vylkor_mcp.")):
+            site = f"{module}.{frame.tb_frame.f_code.co_name}:{frame.tb_lineno}"
+        frame = frame.tb_next
+    return site
 
 
 class CallEnded(Exception):
@@ -230,6 +250,8 @@ class CallerTurn:
         self.asr_finished = False
         self.asr_update = asyncio.Event()
         self.response_ended = False
+        self.language_retries = 0
+        self.priority_pending = False
 
 
 class Bridge:
@@ -243,6 +265,11 @@ class Bridge:
         self.lease = lease
         self.turn = CallerTurn(0, turn_prefix)
         self.agent: list[str] = []
+        self.pending_audio: list[tuple[bytes, float]] = []
+        self.pending_bytes = 0
+        self.audio_overflow = False
+        self.playback_job: asyncio.Task[Any] | None = None
+        self.codemixed = dialect.upper() in {"HINGLISH", "TANGLISH"}
         self.new_input = asyncio.Event()
         self.closed = False
         self.playing = False
@@ -276,7 +303,7 @@ class Bridge:
         def finished(done: asyncio.Task[Any]) -> None:
             self.jobs.discard(done)
             if not done.cancelled() and (exc := done.exception()) is not None:
-                print(json.dumps({"event": "voice_background_error", "exception": type(exc).__name__}), flush=True)
+                print(json.dumps({"event": "voice_background_error", "exception": type(exc).__name__, "site": server_callsite(exc)}), flush=True)
         task.add_done_callback(finished)
         return task
 
@@ -310,8 +337,12 @@ class Bridge:
             return
         turn.persisted = text
         turn.save = self.write(lambda: self.service.input_text(self.sid, text, turn.id, wait_dispatch=True))
-        self.spawn(self.announce_priority(turn, turn.save))
+        if priority_kind([text]):
+            turn.priority_pending = True
+            self.spawn(self.announce_priority(turn, turn.save))
         lang = phrases.language(self.dialect, text, self.lang if self.language_locked else None)
+        if phrases.REQUEST_VERB.search(text) and any(re.search(names, text, re.I) for names in phrases.NATIVE_REQUESTS.values()):
+            self.codemixed = False
         if lang != self.lang or not self.language_locked:
             self.language_locked = True
             self.lang = lang
@@ -319,18 +350,29 @@ class Bridge:
 
     async def announce_priority(self, turn: CallerTurn, saved: asyncio.Task[Any], target: str = "") -> None:
         state = await saved
-        if not isinstance(state, dict) or self.closed:
+        if not isinstance(state, dict) or self.closed or self.turn is not turn or self.playing or turn.response_ended:
             return
+        if not target:
+            callers = [row["text"] for row in state.get("transcript", []) if row.get("speaker") == "caller"]
+            kind = priority_kind(callers)
+            if not callers or callers[-1] != turn.text or not kind:
+                turn.priority_pending = False
+                return
+            target = "specialist" if kind == "specialist" else "supervisor"
         receipt = self.service.priority_receipt(state, target)
         ref = str(receipt.get("reference") or "")
         receipt_key = (ref, str(receipt.get("route") or ""))
-        if not ref or receipt_key in self.announced_cases or "escalate_to_supervisor" in turn.native_tools:
+        if not ref or receipt_key in self.announced_cases:
+            turn.priority_pending = False
             return
+        if "escalate_to_supervisor" in turn.native_tools:
+            return
+        turn.priority_pending = False
         self.announced_cases.add(receipt_key)
         await self.send_context("The customer requested priority help. The following is verified case data. "
                                 "In the caller's language acknowledge the urgency, the reference, who will follow up by "
                                 "phone or email, and only the emails actually accepted. Ask how else you can help. "
-                                "Stay on the call. " + json.dumps(receipt, ensure_ascii=False))
+                                "Stay on the call. " + json.dumps(voice_facts(receipt), ensure_ascii=False))
 
     def commit_input(self) -> None:
         turn = self.turn
@@ -361,6 +403,7 @@ class Bridge:
                                 "do not repeat an executed action. " + json.dumps(self.model_result(result), ensure_ascii=False))
 
     def next_turn(self) -> CallerTurn:
+        self.abandon_unheard()
         self.flush_agent()
         self.turn = CallerTurn(self.turn.number + 1, self.prefix)
         self.audio_clock = self.model_clock = time.monotonic()
@@ -377,6 +420,12 @@ class Bridge:
         if value is None:
             return
         fragment = value.text or ""
+        if fragment.strip() and self.playback_job and not self.playback_job.done():
+            # Native ASR proves new caller speech even when Gemini has already completed
+            # the generated turn that the client is still listening to.
+            await self.stop_protected_playback()
+            await self.channel.control("clear", source="gemini-interrupted")
+            self.spawn(self.service.interrupt(self.sid))
         if fragment.strip() and (not self.turn.number or self.turn.asr_finished or self.turn.response_ended):
             self.next_turn()
             await self.channel.control("caller_turn")
@@ -413,6 +462,9 @@ class Bridge:
             elif kind == "ping":
                 await self.channel.control("pong")
             elif kind in {"menu_select","handoff_select","customer_text"}:
+                if self.playback_job and not self.playback_job.done():
+                    await self.stop_protected_playback()
+                    await self.channel.control("clear", source="gemini-interrupted")
                 self.commit_input()
                 turn = self.next_turn()
                 if kind == "customer_text":
@@ -440,26 +492,7 @@ class Bridge:
                         await self.send_context("The customer selected this item in the service menu: " + turn.text)
                 await self.channel.control("caller_turn")
 
-    @staticmethod
-    def model_result(result: Doc) -> Doc:
-        # Only customer-visible outcomes enter provider context. Raw provider responses,
-        # private routing fields, previous spoken templates and auth tokens stay server-side.
-        keys = ("success", "status", "state", "found", "operation", "sourceMode", "liveReadingAvailable",
-                "sensorReadings", "resetVerified", "answer", "delivery", "deliveryDetails", "scheduledAt", "alertAccepted", "route",
-                "priority", "contactMode", "customerAlertAccepted", "routingStatus", "queue", "target",
-                "provider", "error", "reason", "externalId", "ticketId", "reference", "id", "slot", "calendarUrl",
-                "proofUrl", "localDate", "localTime", "localDay", "localWeekday", "emailSent", "emailStatus", "deliveryStatus", "bookingVerified", "zendeskTicketId",
-                "zendeskStatus", "appliance", "source", "pending", "nextQuestion")
-        payload = {k: result[k] for k in keys if k in result}
-        if isinstance(result.get("records"), list):
-            public_fields = ("kind", "reference", "ticketId", "status", "state", "slot", "queue", "appliance",
-                             "assignedSpecialist", "zendeskTicketId")
-            payload["records"] = [{k: row[k] for k in public_fields if k in row}
-                                  for row in result["records"][:5] if isinstance(row, dict)]
-        if isinstance(result.get("sources"), list):
-            payload["sources"] = [{k: row[k] for k in ("title", "excerpt") if k in row}
-                                  for row in result["sources"][:3] if isinstance(row, dict)]
-        return payload
+    model_result = staticmethod(voice_facts)
 
     async def operation(self, turn: CallerTurn, name: str, args: Doc, call_id: str) -> Doc:
         # A fallback reruns neither the same native callback nor another provider's
@@ -505,12 +538,19 @@ class Bridge:
                 raise DeskError("A customer utterance is required before running a tool.", 422)
             self.persist(turn)
             state = await turn.save if turn.save else {}
-            receipt = self.service.priority_receipt(state) if name == "escalate_to_supervisor" and isinstance(state, dict) else {}
+            receipt = {}
+            if name == "escalate_to_supervisor" and isinstance(state, dict):
+                turns = [t["text"] for t in state.get("transcript", []) if t.get("speaker") == "caller"]
+                kind = priority_kind(turns)
+                if turns and turns[-1] == turn.text and kind:
+                    receipt = self.service.priority_receipt(state, "specialist" if kind == "specialist" else "supervisor")
             if receipt:
                 self.announced_cases.add((receipt["reference"], receipt["route"]))
                 result = {**receipt, "externalId":receipt["reference"], "success":True, "status":receipt["routingStatus"]}
             elif name == "schedule_callback":
                 result = await execute_voice_callback(self.service, self.sid, args, turn.text, turn.id, self.lang, recorded=state)
+            elif name == "get_available_visit_slots":
+                result = await self.service.available_visit_slots(self.sid, str(args.get("date") or ""), turn.id, turn.text)
             elif name == "book_service_visit":
                 result = await self.service.book_requested_visit(self.sid, args, turn.id, turn.text)
             elif name in CUSTOMER_TOOLS:
@@ -519,11 +559,11 @@ class Bridge:
                 raise DeskError("Unknown customer tool.", 422)
         except (DeskError, HTTPException, ValueError) as exc:
             detail = str(exc.detail) if isinstance(exc, HTTPException) else str(exc)
-            result = {"success": False, "status":"error", "error":detail[:240]}
-            print(json.dumps({"event":"voice_tool_error","tool":name,"exception":type(exc).__name__,
+            result = {"success": False, "status":"error", "reasonCode":error_reason(detail)}
+            print(json.dumps({"event":"voice_tool_error","tool":name,"exception":type(exc).__name__, "site":server_callsite(exc), "reasonCode":result["reasonCode"],
                               "status":getattr(exc,"status_code",getattr(exc,"status",None))}),flush=True)
         except Exception as exc:
-            print(json.dumps({"event":"voice_tool_error","tool":name,"exception":type(exc).__name__}),flush=True)
+            print(json.dumps({"event":"voice_tool_error","tool":name,"exception":type(exc).__name__,"site":server_callsite(exc),"reasonCode":"operation_unverified"}),flush=True)
             result = {"success":False,"status":"error","error":"The service could not verify the requested operation."}
         await self.tool_event("tool_completed", call_id, name, result)
         if not self.closed:
@@ -539,7 +579,7 @@ class Bridge:
                 with contextlib.suppress(TimeoutError):
                     await asyncio.wait_for(self.new_input.wait(), 2)
         turn = self.turn
-        if any(c.name in {"schedule_callback", "book_service_visit"} for c in calls) and turn.text and not turn.asr_finished:
+        if any(c.name in {"schedule_callback", "book_service_visit", "get_available_visit_slots", "create_ticket", "escalate_to_supervisor"} for c in calls) and turn.text and not turn.asr_finished:
             # A native function request and the final ASR suffix can arrive as separate
             # messages. Let a pending suffix settle before binding a clock to the journal.
             # Only this tool coroutine waits; the bidirectional PCM relay stays live.
@@ -563,6 +603,8 @@ class Bridge:
             self.answered_ids.add(call_id)
             await self.tool_event("gemini_function_call", call_id, name)
             result = await self.operation(turn, name, args, call_id)
+            if name == "escalate_to_supervisor":
+                turn.priority_pending = False
             if self.closed or call_id in self.cancelled:
                 continue
             payload = self.model_result(result)
@@ -603,6 +645,86 @@ class Bridge:
         self.packet_times.clear()
         self.max_loop_delay_ms = 0
 
+    def strict_language(self) -> str:
+        return self.lang if self.lang in phrases.STRICT_NAMES and not self.codemixed else ""
+
+    def abandon_unheard(self) -> None:
+        if self.pending_audio or self.audio_overflow or self.strict_language() and not self.playing:
+            self.agent.clear()
+        self.pending_audio.clear()
+        self.pending_bytes = 0
+        self.audio_overflow = False
+
+    async def output_audio(self, data: bytes, received_at: float) -> None:
+        await self.observe("audio")
+        if not self.playing:
+            self.playing = True
+            await self.channel.control("audio_start", source="gemini-native", voice=VOICE_NAME)
+        await self.channel.output(data)
+        if self.cadence_enabled:
+            self.packet_times.append((round((received_at - self.cadence_origin) * 1000),
+                                      round(len(data) / 48), round((time.monotonic() - received_at) * 1000)))
+            if len(self.packet_times) == 256:
+                self.report_cadence("continued")
+        self.play_until = max(time.monotonic(), self.play_until) + len(data) / 48000
+
+    async def stop_protected_playback(self) -> None:
+        job = self.playback_job
+        if job and not job.done():
+            job.cancel()
+            await asyncio.gather(job, return_exceptions=True)
+            self.playing = False
+            self.play_until = 0
+
+    async def play_validated(self, packets: list[tuple[bytes, float]], text: str, turn: CallerTurn) -> None:
+        # Feed at playback speed with a small jitter cushion. Leave the model receive
+        # loop available for caller speech and cancellation throughout the audible turn.
+        for data, stamp in packets:
+            for offset in range(0, len(data), 1920):
+                lead = self.play_until - time.monotonic() - .16
+                if lead > 0:
+                    await asyncio.sleep(lead)
+                await self.output_audio(data[offset:offset + 1920], stamp)
+        await self.channel.control("audio_end", source="gemini-native", voice=VOICE_NAME, turn=turn.number)
+        if text:
+            self.write(lambda: self.service.agent_text(self.sid, text))
+        await asyncio.sleep(max(0, self.play_until - time.monotonic()))
+        self.playing = False
+        if turn is self.turn and finished_caller(turn.text) and not self.finish_job:
+            self.finish_job = self.spawn(self.end_after_playback(turn))
+
+    async def finish_protected_audio(self, lang: str) -> None:
+        # The native output transcript arrives independently of PCM. Check the complete
+        # generation before releasing its original voice or persisting any spoken words.
+        if not self.pending_audio and not self.audio_overflow and not self.agent:
+            return
+        issue = "response_too_long" if self.audio_overflow else phrases.script_issue("".join(self.agent), lang)
+        retry = bool(issue and self.turn.language_retries < 1)
+        print(json.dumps({"event": "voice_language_gate", "locale": lang, "turn": self.turn.number,
+                          "call": hashlib.sha256(self.sid.encode()).hexdigest()[:16],
+                          "decision": "retry" if retry else "discard" if issue else "release",
+                          "reason": issue or "matching_script", "bytes": self.pending_bytes}), flush=True)
+        if issue:
+            self.abandon_unheard()
+            if retry:
+                self.turn.language_retries += 1
+                name = phrases.STRICT_NAMES[lang]
+                await self.send_context(f"Rephrase your last answer once in natural spoken {name}, "
+                                        f"using only {name} script, including for loanwords and times. "
+                                        "Use only the facts already verified. Do not call any tools again, "
+                                        "mention your instructions or translate a system status.")
+            else:
+                self.turn.response_ended = True
+                await self.channel.control("notice", message="Please repeat your last question.")
+            return
+        packets, self.pending_audio = self.pending_audio, []
+        text = "".join(self.agent).strip()
+        self.agent.clear()
+        self.pending_bytes = 0
+        if packets:
+            self.turn.response_ended = True
+            self.playback_job = self.spawn(self.play_validated(packets, text, self.turn))
+
     async def handle(self, msg: types.LiveServerMessage) -> None:
         received_at = time.monotonic()
         if msg.go_away:
@@ -617,45 +739,53 @@ class Bridge:
         c = msg.server_content
         if c:
             if c.interrupted:
+                await self.stop_protected_playback()
                 if self.cadence_enabled:
                     self.report_cadence("interrupted")
                 self.turn.response_ended = True
                 self.playing = False
                 self.play_until = 0
+                self.abandon_unheard()
                 self.flush_agent()
                 await self.channel.control("clear", source="gemini-interrupted")
                 self.spawn(self.service.interrupt(self.sid))
             await self.transcription(c.input_transcription)
-            if not c.interrupted:
+            quiet = phrases.wants_floor(self.turn.text) or self.turn.priority_pending
+            # A model's second completion is not a new caller turn. Tool-only
+            # turns are never marked as spoken, so verified tool results still play.
+            duplicate = self.turn.number > 0 and self.turn.response_ended
+            if not c.interrupted and not quiet and not duplicate:
                 for part in (c.model_turn.parts or []) if c.model_turn else []:
                     blob = part.inline_data
                     if blob and blob.data and (blob.mime_type or "").startswith("audio/pcm"):
                         self.commit_input()
-                        await self.observe("audio")
-                        if not self.playing:
-                            self.playing = True
-                            await self.channel.control("audio_start", source="gemini-native", voice=VOICE_NAME)
-                        await self.channel.output(blob.data)
-                        if self.cadence_enabled:
-                            self.packet_times.append((round((received_at - self.cadence_origin) * 1000),
-                                                      round(len(blob.data) / 48), round((time.monotonic() - received_at) * 1000)))
-                            if len(self.packet_times) == 256:
-                                self.report_cadence("continued")
-                        self.play_until = max(time.monotonic(),self.play_until)+len(blob.data)/48000
+                        if self.strict_language():
+                            self.pending_bytes += len(blob.data)
+                            if self.pending_bytes <= 2_880_000:  # one minute of 24 kHz mono PCM16
+                                self.pending_audio.append((blob.data, received_at))
+                            else:
+                                self.audio_overflow = True
+                        else:
+                            await self.output_audio(blob.data, received_at)
                 if c.output_transcription and c.output_transcription.text:
                     self.agent.append(c.output_transcription.text)
             if c.turn_complete:
+                if quiet or duplicate:
+                    self.abandon_unheard()
+                elif lang := self.strict_language():
+                    await self.finish_protected_audio(lang)
+                else:
+                    if self.playing:
+                        await self.channel.control("audio_end", source="gemini-native", voice=VOICE_NAME, turn=self.turn.number)
+                    if self.playing or self.agent:
+                        self.turn.response_ended = True
+                    self.flush_agent()
+                    self.playing = False
+                    if self.turn.text and finished_caller(self.turn.text) and not self.finish_job:
+                        self.finish_job = self.spawn(self.end_after_playback(self.turn))
                 if self.cadence_enabled:
                     self.report_cadence("turn_complete")
-                if self.playing:
-                    await self.channel.control("audio_end", source="gemini-native", voice=VOICE_NAME, turn=self.turn.number)
-                if self.playing or self.agent:
-                    self.turn.response_ended = True
                 self.commit_input()
-                self.flush_agent()
-                self.playing = False
-                if self.turn.text and finished_caller(self.turn.text) and not self.finish_job:
-                    self.finish_job = self.spawn(self.end_after_playback(self.turn))
         if msg.tool_call and msg.tool_call.function_calls:
             await self.observe("function_call")
             self.spawn(self.functions(msg.tool_call.function_calls))
@@ -706,7 +836,9 @@ class Bridge:
         finally:
             if self.cadence_enabled:
                 self.report_cadence("closed")
+            await self.stop_protected_playback()
             self.commit_input()
+            self.abandon_unheard()
             self.flush_agent()
             self.closed = True
             if self.jobs:

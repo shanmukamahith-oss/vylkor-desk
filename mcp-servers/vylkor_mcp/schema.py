@@ -21,7 +21,7 @@ def tool(provider: str, label: str, status: str, description: str, parameters: J
 APPLIANCE = {"type": "string", "enum": list(CATEGORIES)}
 TICKET = string("Ticket ID returned by create_ticket for this call.", 80)
 CUSTOMER = string("Service recipient display name.", 100)
-SLOT = string("Start of the technician visit, ISO 8601 with UTC offset.", 48)
+SLOT = string("Requested India date and time or ISO 8601 timestamp.", 48)
 QUERY = string("Appliance symptom, policy question, or troubleshooting query.", 400)
 METRICS = fields({
     "calls": {"type": "integer", "minimum": 0},
@@ -32,6 +32,9 @@ METRICS = fields({
 
 REASONS = ["SAFETY_HAZARD", "HIGH_VALUE_REFUND", "CUSTOMER_ANGER", "MANUAL_REQUEST"]
 TOOLS: dict[str, JSON] = {
+    "get_available_visit_slots": tool("Google Calendar", "Check available service visits", "Verified",
+        "Read the dispatch calendar and hold available one-hour IST visit choices for this customer. Offer only returned times.",
+        fields({"date": string("Requested day in India, for example tomorrow or YYYY-MM-DD.", 80)}, "date")),
     "prepare_service_visit": tool("Firestore", "Confirm service profile and time", "Verified",
         "After diagnostic triage, offer the specialist visit for the requested time and read the customer's saved service area and last four phone digits. Wait for explicit agreement before booking.",
         fields({"appliance": APPLIANCE, "slot": SLOT, "issue": string("Reported symptom and triage notes.", 600)}, "appliance", "slot")),

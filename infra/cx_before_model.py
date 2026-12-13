@@ -34,7 +34,7 @@ def before_model_callback(callback_context, llm_request):
             # Only platform events may record a transcript or close a connected service call.
             hidden = ["record_call_turn", "end_phone_call", "end_session"]
             if not recorded:
-                hidden += ["create_ticket", "book_technician_visit", "escalate_to_supervisor", "diagnose_or_reset_appliance", "schedule_callback"]
+                hidden += ["get_available_visit_slots", "create_ticket", "book_technician_visit", "escalate_to_supervisor", "diagnose_or_reset_appliance", "schedule_callback"]
             for name in hidden:
                 llm_request.config.hide_tool(tool(name))
         return None
@@ -89,7 +89,12 @@ def before_model_callback(callback_context, llm_request):
             return LlmResponse.from_parts([])
         instruction = llm_request.config.system_instruction if llm_request.config else None
         if raw == "record_call_turn" and instruction and instruction.parts is not None:
-            hint = "Answer only in the caller's locked language (" + locale_code() + "). Translate all tool output into that language."
+            locked = result.get("languageCode")
+            if locked in menus:
+                callback_context.set_variable("vylkor_voice_locale", locked)
+            hint = ("Reply in natural everyday speech in the caller's language (" + locale_code() + "). "
+                    "Use the correct script throughout Telugu, Hindi, Tamil and Kannada replies. "
+                    "Use service facts to answer the question. Never recite or translate backend status labels.")
             callback = result.get("scheduledCallback")
             if isinstance(callback, dict):
                 language = str(callback.get("language", "")).lower()
@@ -105,14 +110,14 @@ def before_model_callback(callback_context, llm_request):
                 receipt = result["callbackReceipt"]
                 hint += " The callback is booked. Confirm the verified local time once. It rings in the portal with an instant ready email and one-tap join; the booking email contains the Calendar invite. Use the actual email delivery state: " + json.dumps(receipt, ensure_ascii=False)
             if result.get("callbackError"):
-                hint += " Callback not confirmed: " + str(result["callbackError"]) + ". Ask only for the missing information."
+                hint += " The callback is unconfirmed. Ask for the missing information in everyday language. Reason code: " + str(result["callbackError"])
             if result.get("requestedSlotIST"):
                 hint += " Time requested on this turn: " + str(result["requestedSlotIST"]) + "."
             if result.get("pairing"):
                 if result.get("verifiedAccount"):
                     hint += " Pairing is complete. Greet the caller as " + str(result.get("firstName") or "a verified customer") + " and continue with their selected service. Do not request the code again."
                 else:
-                    hint += " Pairing did not finish: " + str(result.get("pairingMessage") or "Ask them to request a fresh portal code.") + " Never repeat digits."
+                    hint += " Pairing did not finish. Ask them to request a fresh portal code. Never repeat digits."
             if result.get("selectedOption"):
                 hint += " The verified customer selected menu option " + str(result["selectedOption"]) + ". Start just that workflow now."
             if result.get("conferenceUnavailable"):

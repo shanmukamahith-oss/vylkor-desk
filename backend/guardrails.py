@@ -5,6 +5,8 @@ import re
 import unicodedata
 from decimal import Decimal
 
+from .call_menu import selected_option
+
 CLAIM = re.compile(r"refund|reimburse|compensat|claim|money back|paise wapas|paisa wapas|रिफंड|वापस|மீளளி|ரீஃபண்ட்|రిఫండ్", re.I)
 HAZARD = re.compile(
     r"spark|burning (?:smell|odor|odour)|smell (?:of )?(?:gas|burning)|gas (?:leak|smell)|"
@@ -13,9 +15,35 @@ HAZARD = re.compile(
     r"microwave|heater|chimney|purifier|fan|pump|inverter|air conditioner|ac|tv|plug|outlet|socket|wiring|motor)"
     r"(?:['’]s| is| was| started| keeps| has started| just started) (?:still |now )?smoking\b|"
     r"chingari|chingaari|jalne ki (?:boo|badbu)|current lag|gas ki (?:boo|badbu)|"
-    r"चिंगारी|धुआँ|धुआं|गैस लीक|जलने की बदबू|மின்சாரம் தாக்க|தீப்பொறி|எரியும் வாசனை|గ్యాస్ లీక్", re.I)
-MANUAL = re.compile(r"(?:speak|talk|connect|transfer|escalate|call|need|want|bring|contact|reach).{0,30}(?:manager|supervisor|human agent)|supervisor (?:please|chahiye|se baat)|manager se baat|^(?:escalate|supervisor)(?: please)?[.! ]*$|supervisor.{0,20}(?:callback|call me back)", re.I)
-ANGRY = re.compile(r"furious|angry|outraged|unacceptable|fed up|terrible service|bahut gussa|gussa|bakwaas|गुस्सा|கோபம்", re.I)
+    r"चिंगारी|धुआँ|धुआं|गैस लीक|जलने की बदबू|மின்சாரம் தாக்க|தீப்பொறி|எரியும் வாசனை|புகை|గ్యాస్ లీక్|గ్యాస్ వాసన|పొగ|నిప్పురవ్వ|కాలిన వాసన|కరెంట్ షాక్|ಗ್ಯಾಸ್ ಸೋರಿಕೆ|ಅನಿಲದ ವಾಸನೆ|ಹೊಗೆ|ಕಿಡಿಗಳು", re.I)
+MANUAL = re.compile(
+    r"(?:^|[.!?;,]\s*)(?:please\s+)?(?:let me (?:speak|talk) (?:with|to)|"
+    r"(?:I (?:need|want|would like)(?: to (?:speak|talk) (?:to|with))?|get me|bring in)|"
+    r"(?:can|could|may) I (?:speak|talk) (?:to|with)) (?:a |the |your )?(?:manager|supervisor|human agent)"
+    r"(?: now| right (?:away|now)| please)?[.!? ]*$|^(?:supervisor (?:please|chahiye|se baat)|manager se baat)[.!? ]*$", re.I)
+STAFF = r"manager|supervisor|specialist|senior technician|human agent|సీనియర్|సూపర్వైజ|పర్యవేక్ష|నిపుణు|वरिष्ठ|पर्यवेक्षक|சீனியர்|மேற்பார்வை|ಮೇಲ್ವಿಚಾರ"
+REFUSAL = re.compile(
+    r"\b(?:do not|don['’]?t|never|without|no need|no thanks|would rather not)\b[^.!?;]{0,67}(?:" + STAFF + r")"
+    r"|\bno (?:more |other )?(?:" + STAFF + r")"
+    r"|(?:" + STAFF + r").{0,58}(?:వద్దు|అడగొద్దు|వద్దని|అడగకండి|చేయొద్దు|नहीं|मत |வேண்டாம்|ಬೇಡ)", re.I)
+
+
+def priority_declined(text: str) -> bool:
+    return bool(REFUSAL.search(text))
+
+
+def priority_kind(turns: list[str], threshold: int = 5000) -> str:
+    """Authorize a model handoff against this caller turn, never against generated tool arguments."""
+    if not turns:
+        return ""
+    kinds = dict(evaluate(turns, threshold))
+    if "safety" in kinds or "refund" in kinds:
+        return "safety" if "safety" in kinds else "refund"
+    if priority_declined(turns[-1]):
+        return ""
+    return {"5": "specialist", "6": "manual"}.get(selected_option(turns[-1]), "manual" if "manual" in kinds else "")
+
+
 AMOUNT = re.compile(r"(?<![\w.])(\d[\d,]*(?:\.\d+)?)[ \t]*(k\b|thousand\b|lakh\b|hazaar\b|hazar\b|हज़ार|हजार)?", re.I)
 WORDS = dict(zip("one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen".split(), range(1, 20)))
 WORDS.update(dict(zip("twenty thirty forty fifty sixty seventy eighty ninety".split(), range(20, 100, 10))))
@@ -51,15 +79,23 @@ def evaluate(turns: list[str], refund_threshold: int = 5000) -> list[tuple[str, 
         return []
     latest = "".join(str(unicodedata.decimal(c)) if c.isdecimal() else c for c in turns[-1])
     risks = []
-    if hazard := HAZARD.search(latest):
+    for hazard in HAZARD.finditer(latest):
+        before = latest[max(0, hazard.start() - 45):hazard.start()]
+        if re.search(r"(?:\b(?:no|without|never|isn['’]?t|not|no sign of|no signs of)\s+(?:any\s+)?)(?:(?:smoke|sparks?|gas smell)(?:,? (?:or|and) |, ))*$", before, re.I):
+            continue
+        if re.match(r"\s*(?:detector|alarm)\b", latest[hazard.end():], re.I) and not re.search(r"going off|sounding|beeping", latest[hazard.end():], re.I):
+            continue
+        if re.match(r"[^.!?;,]{0,14}(?:లేదు|రావట్లేదు|नहीं|இல்லை|ಇಲ್ಲ)", latest[hazard.end():]):
+            continue
         risks.append(("safety", f"Potential appliance hazard reported ({hazard.group()})."))
+        break
     previous = turns[-2] if len(turns) > 1 else ""
-    if CLAIM.search(latest) or (CLAIM.search(previous) and re.search(r"₹|rupee|amount|it is|it.s|^\s*[\d०-९]", latest, re.I)):
-        highest = max(_amounts(latest), default=Decimal(0))
+    claim_declined = re.search(r"(?:\bno |don['’]?t (?:need|want|request) (?:a )?|not (?:requesting|asking for) (?:a )?)refund", latest, re.I)
+    if not claim_declined and (CLAIM.search(latest) or (CLAIM.search(previous) and re.search(r"₹|rupee|amount|it is|it.s|^\s*[\d०-९]", latest, re.I))):
+        amount_text = re.sub(r"(?i)\b(?:model|reference|ticket|case|order|invoice)(?: number| id)?[ #:-]*[A-Z]*[0-9-]+", "", latest)
+        highest = max(_amounts(amount_text), default=Decimal(0))
         if highest > refund_threshold:
             risks.append(("refund", f"Requested ₹{highest:,.2f} exceeds the ₹{refund_threshold:,} approval threshold."))
-    if MANUAL.search(latest):
+    if (MANUAL.search(latest) or selected_option(latest) == "6") and not priority_declined(latest):
         risks.append(("manual", "Caller requested a supervisor."))
-    if len(turns) >= 2 and all(ANGRY.search(t) for t in turns[-2:]):
-        risks.append(("anger", "High negative sentiment in two consecutive caller turns."))
     return risks

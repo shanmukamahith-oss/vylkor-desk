@@ -16,7 +16,7 @@ ROUTES = {
     "MANUAL_REQUEST": ("Frontline Escalation Supervisor", "high"),
     "TECHNICAL_SPECIALIST": ("Technical Specialist Priority Desk", "high"),
 }
-REASON = {"safety": "SAFETY_HAZARD", "refund": "HIGH_VALUE_REFUND", "anger": "CUSTOMER_ANGER", "manual": "MANUAL_REQUEST"}
+REASON = {"safety": "SAFETY_HAZARD", "refund": "HIGH_VALUE_REFUND", "manual": "MANUAL_REQUEST"}
 CHANNELS = {"pairing": "Zendesk verified caller", "document": "Google Docs", "ticket": "Firestore ticketing", "gmail": "Gmail", "customer_email": "Gmail customer confirmation", "ledger": "Google Sheets", "calendar": "Google Calendar", "zendesk": "Zendesk Support"}
 
 

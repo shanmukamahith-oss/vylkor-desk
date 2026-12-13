@@ -32,6 +32,10 @@ class _Grant:
     denied: bool = False
 
 
+class _UncertainWrite(ToolError):
+    """The transport lost the provider response to a write."""
+
+
 class ZendeskAccessUnavailable(ToolError):
     """The tenant explicitly refused access. Firestore remains the ticket system."""
 
@@ -153,7 +157,8 @@ class Zendesk:
                 r = await self.client.request(method, self.origin + "/api/v2/" + path, json=body, params=params,
                                               headers=headers, follow_redirects=False)
             except httpx.RequestError:
-                raise ToolError("Zendesk connection interrupted. Reconcile any submitted ticket before retrying.") from None
+                error = _UncertainWrite if method in {"POST", "PUT"} else ToolError
+                raise error("Zendesk connection interrupted. Reconcile any submitted ticket before retrying.") from None
             if r.status_code != 401:
                 break
             # A late rejection for the old token cannot invalidate a newer grant.
@@ -224,8 +229,17 @@ class Zendesk:
             raise ToolError("The current Zendesk requester does not match this customer.")
 
     async def _create(self, reference: str, ticket: JSON) -> JSON:
-        created = (await self._request("POST", "tickets.json", body={"ticket": {**ticket, "external_id": reference}},
-                                      key=fingerprint(reference, "zendesk-create"))).get("ticket") or {}
+        try:
+            created = (await self._request("POST", "tickets.json", body={"ticket": {**ticket, "external_id": reference}},
+                                          key=fingerprint(reference, "zendesk-create"))).get("ticket") or {}
+        except _UncertainWrite:
+            # A lost acknowledgement may follow a successful write. Read back the stable
+            # reference and require a unique candidate before linking it to any email.
+            listed = await self._request("GET", "tickets.json", params={"external_id":reference, "per_page":"2"})
+            matches = [t for t in listed.get("tickets", []) if t.get("external_id") == reference]
+            if len(matches) != 1 or listed.get("next_page"):
+                raise
+            created = matches[0]
         return await self._ticket(numeric_id(created.get("id")), reference)
 
     async def _update(self, binding: JSON, fields: JSON, tags: list[str], email: str | None,
@@ -279,15 +293,14 @@ class Zendesk:
         ticket, calendar = proofs.get("create_ticket", {}), proofs.get("book_dispatch", {})
         doc = proofs.get("create_service_document") or {}
         tid = args["ticketId"]
-        if (ticket.get("ticketId") != tid or calendar.get("ticketId") != tid or calendar.get("slot") != args["slot"]
-                or not doc.get("url")):
-            raise ToolError("Verified Firestore, Calendar and service document receipts are required.")
+        if ticket.get("ticketId") != tid or calendar.get("ticketId") != tid or calendar.get("slot") != args["slot"]:
+            raise ToolError("Verified Firestore and Calendar receipts are required.")
         info = next(a["payload"]["arguments"] for a in context["actions"] if a["tool"] == "create_ticket")
         details = customer_details(profile) + [("Firestore ticket", tid), ("Directions", maps_link(profile)),
                   ("Appliance", info["appliance"]), ("Reported diagnosis", info["issue"]),
                   ("Scheduled visit", f"{slot_time(args['slot']):%d %B %Y at %I:%M %p IST}"),
                   ("Google Calendar event", calendar["htmlLink"])]
-        details.extend(workspace_links(doc["url"], proofs.get("append_ledger", {}).get("url", "")))
+        details.extend(workspace_links(doc.get("url", ""), proofs.get("append_ledger", {}).get("url", "")))
         if public_calendar := proofs.get("publish_visit_reference", {}).get("url"):
             details.append(("Public Calendar event", public_calendar))
         note = {"body": "\n".join(f"{k}: {v}" for k, v in details), "public": False}

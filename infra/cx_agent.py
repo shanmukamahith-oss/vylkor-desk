@@ -27,12 +27,16 @@ TOOLSET_TITLE = "Vylkor Desk tools"
 LANGUAGES = ["en-US", "en-IN", "hi-IN", "ta-IN", "te-IN", "mr-IN", "kn-IN", "ml-IN"]
 TOOL_NAMES = ("record_call_turn", "lookup_caller_profile", "create_ticket", "get_ticket_status", "book_technician_visit",
               "diagnose_or_reset_appliance", "escalate_to_supervisor", "get_phone_handoff", "end_phone_call",
-              "record_first_contact_fix", "schedule_callback")
+              "record_first_contact_fix", "schedule_callback", "get_available_visit_slots")
 INSTRUCTIONS = SERVICE_PERSONA + """
 On this telephone channel the platform records each completed caller turn and supplies current IST, menu and account
 state. Private account actions require the six-digit code from the caller's own signed-in Vylkor profile. Never speak
 that code. Paired profiles already provide the actual name and contacts. Help unpaired callers with general issues.
 For future callback requests invoke schedule_callback immediately with the requested time, issue and language.
+A symptom report starts a conversation. Ask what happens, then offer quick troubleshooting or a technician visit.
+Open a complaint only on a clear request or acceptance. When asked for times call get_available_visit_slots and
+read only the returned local times, respecting their hold expiry. Let the caller choose. A declined escalation
+leaves visit booking available. Frustration alone never requests a supervisor.
 For a requested field visit invoke book_technician_visit with confirm=true once the time and appliance are known.
 Look up complaints with get_ticket_status; use diagnose_or_reset_appliance for devices. Explicitly requested resets
 may execute; a request for diagnosis alone does not authorize a reset. Confirm a first-contact fix only when the

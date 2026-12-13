@@ -18,7 +18,7 @@ from typing import cast
 import httpx
 
 from vylkor_mcp import TOOLS, ToolError, ToolHub, validated
-from vylkor_mcp.common import IST, fingerprint, public_ref, slides_from_metrics, slot_time
+from vylkor_mcp.common import IST, SlotUnavailable, fingerprint, public_ref, slides_from_metrics, slot_time
 from datetime import datetime, timedelta
 from vylkor_mcp.live import LiveTools
 from vylkor_mcp.http import required_id
@@ -35,10 +35,13 @@ from .call_outcomes import final_case, final_email_due, public_outcome, upsert_s
 from .customer_auth import read as read_user_resource
 from .devices import diagnose_or_reset
 from .fcr_receipts import enqueue as enqueue_receipt, ensure_queued
-from .guardrails import evaluate
+from .guardrails import evaluate, priority_declined, priority_kind
 from .field_data import settings as field_settings
 from .storage import Doc, Store, now
-from .text_intent import APPLIANCES, CANCEL, INDIC_VISIT, NO_ACTION, VISIT, confirmed, intent, resolved_text, visit_slot
+from vylkor_mcp.appointment_time import dated_text
+from . import visit_slots
+from .text_intent import AVAILABLE, BOOK_WORD, VISIT_REFUSAL, VISIT_TOPIC, appliance_in, booking_clause, callback_requested, held_selection
+from .text_intent import APPLIANCES, CANCEL, INDIC_VISIT, NO_ACTION, VISIT, complaint_authorized, confirmed, intent, resolved_text, visit_slot
 
 STOPPED = {"escalated", "supervisor", "completed", "resolved"}
 class DeskError(Exception):
@@ -74,11 +77,9 @@ def caller_input(doc: Doc, text: str, turn_id: str | None = None, *, final: bool
     for kind, detail in evaluate(turns, doc.get("_refundThreshold", 5000)):
         if not final and kind != "safety":
             continue
-        if kind == "manual" and re.search(r"\b(?:do not|don['’]?t|never)\s+(?:want|need|forward|transfer|connect|escalate|call|speak|talk)\b", text, re.I):
-            continue
         if all(r["kind"] != kind for r in doc["risks"]):
             doc["risks"].append(dict(kind=kind, detail=detail, time=now()))
-    if doc["risks"] and (doc["status"] != "supervisor" or active_priority_followup(doc)):
+    if any(r["kind"] in {"safety", "refund", "manual"} for r in doc["risks"]) and (doc["status"] != "supervisor" or active_priority_followup(doc)):
         callback = bool(re.search(r"call me back|call back|callback|ring me back", text, re.I))
         attach_escalation(doc, callback=callback)
         doc["summary"] = "Supervisor review requested. " + " ".join(r["detail"] for r in doc["risks"])
@@ -87,6 +88,10 @@ def caller_input(doc: Doc, text: str, turn_id: str | None = None, *, final: bool
 def allow_agent(doc: Doc, tool: str = "") -> None:
     if doc.get("agent_state") in {"MUTING_FOR_HUMAN", "INACTIVE_HUMAN_CONFERENCE"}:
         raise DeskError("A human operator has control of this call.")
+    if (tool in {"get_available_visit_slots", "prepare_service_visit", "book_service_visit"} and
+            doc["status"] in {"escalated", "supervisor"} and not doc.get("_phoneEnded") and not doc.get("_customerWorkflowEnded")
+            and (active_priority_followup(doc) or (doc.get("escalation") or {}).get("status") == "waiting")):
+        return
     if (active_priority_followup(doc) and tool in {"", "get_ticket_status", "search_knowledge", "get_warranty", "get_known_issues"}):
         return
     if (tool == "get_ticket_status" and doc["status"] == "escalated"
@@ -323,6 +328,8 @@ class Desk:
             elif new_risk := next((r["kind"] for r in doc["risks"] if r["kind"] not in prior_risks), ""):
                 doc["_priorityTarget"] = "supervisor"
                 doc["handoffOffer"] = {"active": False, "reason": new_risk}
+            elif final and priority_declined(text):
+                doc["handoffOffer"] = {"active": False, "reason": "declined"}
             elif final and OFFER.search(text):
                 doc["handoffOffer"] = {"active": True, "reason": "unresolved"}
         doc = await self.store.update(sid, record)
@@ -478,20 +485,24 @@ class Desk:
 
     async def message(self, sid: str, text: str) -> Doc:
         doc = await self.input_text(sid, text)
-        if doc["status"] in STOPPED:
-            return doc
         current = await self.store.get(sid)
-        if current.get("_voiceClaim"):
+        if current.get("_voiceClaim") or current["status"] in {"completed", "resolved"}:
             return doc
         name, args, reply, pending = intent(current, text)
+        if current["status"] in STOPPED and name not in {"get_available_visit_slots", "book_service_visit", "prepare_service_visit"}:
+            return doc
         if name:
             try:
-                result = await self.invoke(sid, name, args)
+                if name == "book_service_visit":
+                    turn = next(r for r in reversed(current["transcript"]) if r["speaker"] == "caller")
+                    result = await self.book_requested_visit(sid, args, turn["id"], text)
+                else:
+                    result = await self.invoke(sid, name, args)
                 reply = str(result.get("confirmation") or "The action could not be verified.")
             except DeskError as exc:
                 reply = str(exc)
         def answer(state: Doc) -> None:
-            if state["status"] in STOPPED or state.get("_voiceClaim"):
+            if state["status"] in {"completed", "resolved"} or state.get("_voiceClaim") or state.get("agent_state") in {"MUTING_FOR_HUMAN", "INACTIVE_HUMAN_CONFERENCE"}:
                 return
             if pending:
                 state["_pendingVisit"] = pending
@@ -632,10 +643,12 @@ class Desk:
                 raise DeskError("This call has ended.")
             if model_args is not None:
                 bind_call(doc, call_id, "escalate_to_supervisor", model_args)
-                if reason in {"HIGH_VALUE_REFUND", "CUSTOMER_ANGER"}:
-                    needed = "refund" if reason == "HIGH_VALUE_REFUND" else "anger"
-                    if all(r["kind"] != needed for r in doc["risks"]):
-                        raise DeskError("The caller transcript has not met that escalation threshold.")
+                turns = [row["text"] for row in doc["transcript"] if row["speaker"] == "caller"]
+                kind = priority_kind(turns, doc.get("_refundThreshold", 5000))
+                permitted = {"safety": "SAFETY_HAZARD", "refund": "HIGH_VALUE_REFUND",
+                             "specialist": "TECHNICAL_SPECIALIST", "manual": "MANUAL_REQUEST"}
+                if permitted.get(kind) != reason:
+                    raise DeskError("This caller turn did not request staff follow-up or meet the safety or refund threshold.", 422)
             attach_escalation(doc, reason, callback)
         await self.store.update(sid, enter)
         return await asyncio.shield(self._schedule_dispatch(sid))
@@ -822,30 +835,115 @@ class Desk:
         return {k: item.get(k) for k in ("name", "provider", "success", "status", "externalId", "proofUrl", "timestamp", "error")
                 if item.get(k) is not None}
 
-    async def book_requested_visit(self, sid: str, args: Doc, caller_id: str, caller_text: str) -> Doc:
-        """A clear, complete request is itself consent to the saved-address appointment."""
-        doc = await self.store.get(sid)
-        turns = [r for r in doc["transcript"] if r["speaker"] == "caller"]
-        if not turns or turns[-1]["id"] != caller_id or turns[-1]["text"].strip() != caller_text.strip():
+    @staticmethod
+    def _visit_turn(doc: Doc, caller_id: str, caller_text: str) -> Doc:
+        current: Doc = next((r for r in reversed(doc["transcript"]) if r["speaker"] == "caller"), {})
+        if current.get("id") != caller_id or current.get("text", "").strip() != caller_text.strip():
             raise DeskError("The current customer request has not been recorded.", 409)
-        current = turns[-1]
-        previous = doc.get("_visitOffer") or {}
-        if previous and confirmed(caller_text) and previous.get("callerTurn") != caller_id:
-            return await self.invoke(sid, "book_service_visit", previous["arguments"], call_id=caller_id+"-book_service_visit")
-        explicit = bool(VISIT.search(caller_text) or INDIC_VISIT.search(caller_text))
-        slot = visit_slot(caller_text, datetime.fromisoformat(current["time"]).astimezone(IST).date())
-        pending = any(VISIT.search(r["text"]) or INDIC_VISIT.search(r["text"]) for r in turns[-5:-1])
-        if NO_ACTION.search(caller_text) or not (explicit or (slot and pending)):
+        return current
+
+    @staticmethod
+    def _existing_visit_availability(doc: Doc) -> Doc | None:
+        parent = next((a for a in reversed(doc["actions"]) if a["tool"] == "book_service_visit"), None)
+        if not parent:
+            return None
+        attempt = parent["payload"].get("result", {})
+        if attempt.get("errorCode") == "slot_unavailable":
+            return None
+        slot = attempt.get("slot") or parent["payload"]["arguments"].get("slot")
+        reference = public_ref(doc["id"])
+        if attempt.get("bookingVerified") or (doc.get("_visitWork") or {}).get("eventId"):
+            status, message = "already_booked", f"This call already has a confirmed specialist visit for {slot}."
+        elif parent["status"] == "Running":
+            status, message = "booking_in_progress", "Your visit request is still processing."
+        else:
+            status, message = "booking_needs_review", "The outcome of your earlier visit request needs verification."
+        result = normalized("get_available_visit_slots", {"externalId":reference, "reference":reference, "slot":slot,
+            "state":status, "slots":[], "bookingVerified":status == "already_booked",
+            "messageId":action_proofs(doc).get("send_receipt", {}).get("messageId"), "confirmation":message},
+            doc["mode"], "Firestore booking")
+        result["status"] = status
+        return result
+
+    async def available_visit_slots(self, sid: str, date_text: str, caller_id: str, caller_text: str) -> Doc:
+        doc = await self.store.get(sid)
+        turn = self._visit_turn(doc, caller_id, caller_text)
+        allow_agent(doc, "get_available_visit_slots")
+        if not verified_profile(doc):
+            raise DeskError("Sign in and complete your service profile to check available visits.", 403)
+        if existing := self._existing_visit_availability(doc):
+            return existing
+        moment = datetime.now(IST)
+        anchor = datetime.fromisoformat(turn["time"]).astimezone(IST).date()
+        # Bind the lookup to the caller's date. A follow-up may refer to the day just discussed.
+        try:
+            day = dated_text(caller_text.casefold(), anchor)
+            if not day:
+                day = next((parsed for row in reversed(doc["transcript"][-12:]) if row["speaker"] == "caller"
+                            and (parsed := dated_text(row["text"].casefold(), datetime.fromisoformat(row["time"]).astimezone(IST).date()))), None)
+            if not day and (confirmed(caller_text) or re.search(r"that day|then|ఆ రోజు", caller_text, re.I)):
+                earlier = next((row for row in reversed(doc["transcript"][:-1]) if row["speaker"] == "agent"), None)
+                if earlier:
+                    proposed = dated_text(earlier["text"].casefold(), anchor)
+                    supplied = dated_text(date_text.casefold(), anchor)
+                    day = proposed if proposed and supplied and proposed[0] == supplied[0] else None
+            if not day or day[0] < moment.date():
+                raise DeskError("Ask which future day the customer wants to check.", 422)
+            result = await visit_slots.offer(self.store, sid, day[0], await field_settings(self.store), moment)
+        except (ToolError, ValueError) as exc:
+            raise DeskError("The dispatch calendar could not confirm availability for that day.", 422) from exc
+        def remember(record: Doc) -> None:
+            self._visit_turn(record, caller_id, caller_text)
+            if self._existing_visit_availability(record) is None:
+                record["_availableVisits"] = result
+                record.pop("_visitOffer", None)
+        updated = await self.store.update(sid, remember)
+        if existing := self._existing_visit_availability(updated):
+            return existing
+        labels = ", ".join(row["localTime"] for row in result["slots"])
+        return normalized("get_available_visit_slots", {**result, "externalId": public_ref(sid),
+            "confirmation": f"Available times on {result['date']} in India: {labels}." if labels else "No available visits on that day."},
+            doc["mode"], "Google Calendar and Firestore")
+
+    async def book_requested_visit(self, sid: str, args: Doc, caller_id: str, caller_text: str) -> Doc:
+        doc = await self.store.get(sid)
+        current = self._visit_turn(doc, caller_id, caller_text)
+        clause = booking_clause(caller_text)
+        if VISIT_REFUSAL.search(caller_text) or NO_ACTION.search(clause) or callback_requested(clause):
             raise DeskError("A technician visit needs a request from the customer.", 422)
-        if not slot and explicit:
-            slot = next((known for r in reversed(turns[-5:-1]) if
-                         (known := visit_slot(r["text"], datetime.fromisoformat(r["time"]).astimezone(IST).date()))), None)
+        anchor = datetime.fromisoformat(current["time"]).astimezone(IST)
+        slot = visit_slot(clause, anchor.date())
+        held = doc.get("_availableVisits") or {}
+        if not slot:
+            slot = held_selection(clause, held, anchor)
+        nearby = doc["transcript"][-14:]
+        if not slot and held and confirmed(clause):
+            prior_agent = next((r for r in reversed(nearby[:-1]) if r["speaker"] == "agent"), None)
+            if prior_agent:
+                slot = held_selection(prior_agent["text"], held, anchor)
+        pending = bool(doc.get("_pendingVisit") or held or doc.get("_visitOffer") or
+                       any(VISIT_TOPIC.search(r["text"]) or VISIT.search(r["text"]) for r in nearby[:-1]))
+        explicit = bool(VISIT.search(clause) or INDIC_VISIT.search(clause) or (pending and BOOK_WORD.search(clause)))
+        previous = doc.get("_visitOffer") or {}
+        if previous and confirmed(clause) and previous.get("callerTurn") != caller_id:
+            for_previous = not re.search(r"\d|morning|evening|today|tomorrow|రేపు", clause, re.I)
+            if for_previous or slot == previous["arguments"]["slot"]:
+                return await self.invoke(sid, "book_service_visit", previous["arguments"], call_id=caller_id+"-book_service_visit")
+        if not (explicit or (slot and pending)) or (AVAILABLE.search(clause) and not BOOK_WORD.search(clause)):
+            raise DeskError("A technician visit needs a request from the customer.", 422)
+        if not slot and explicit and not re.search(r"\d|tomorrow|today|రేపు", clause, re.I):
+            slot = next((known for r in reversed(nearby[:-1]) if r["speaker"] == "caller" and
+                        (known := visit_slot(r["text"], datetime.fromisoformat(r["time"]).astimezone(IST).date()))), None)
         if not slot:
             raise DeskError("Ask for the requested visit day and time.", 422)
-        args = {**args, "slot":slot}
-        if not all(str(args.get(k, "")).strip() for k in ("appliance","slot")):
-            raise DeskError("Ask only for the missing appliance or visit time.", 422)
-        await self._prepare_visit(sid, args, doc, direct_turn=caller_id)
+        appliance = args.get("appliance") or appliance_in(" ".join(r["text"] for r in nearby if r["speaker"] == "caller"))
+        if not appliance:
+            raise DeskError("Ask which appliance needs a visit.", 422)
+        try:
+            args = validated("book_service_visit", {**args, "appliance":appliance, "slot":slot}, sid)
+            await self._prepare_visit(sid, args, doc, direct_turn=caller_id)
+        except ToolError as exc:
+            raise DeskError(str(exc), 422) from exc
         return await self.invoke(sid, "book_service_visit", args, call_id=caller_id+"-book_service_visit")
 
     async def _prepare_visit(self, sid: str, args: Doc, doc: Doc, *, direct_turn: str = "") -> Doc:
@@ -977,20 +1075,7 @@ class Desk:
         return response
 
     async def _reserve_slot(self, sid: str, slot: str) -> None:
-        start = slot_time(slot)
-        end = start + timedelta(hours=1)
-        low, high = start.timestamp(), end.timestamp()
-        key = fingerprint(os.getenv("GOOGLE_CALENDAR_ID", "dispatch"), "calendar")[:24]
-        def reserve(doc: Doc) -> None:
-            future = [b for b in doc.get("visits", []) if b["end"] > time.time()]
-            if any(b["sessionId"] != sid and b["start"] < high and b["end"] > low for b in future):
-                raise ToolError("This appointment overlaps another specialist visit. Choose a different time.")
-            if not any(b["sessionId"] == sid for b in future):
-                future.append({"sessionId":sid,"start":low,"end":high})
-            if len(future) > 2000:
-                raise ToolError("The dispatch schedule is full.")
-            doc["visits"] = future
-        await self.store.resource("vylkor_dispatch_slots",key,reserve)
+        await visit_slots.reserve(self.store, sid, slot_time(slot), datetime.now(IST))
 
     async def _booking_policy(self, sid: str, appliance: str) -> Doc | None:
         if os.getenv("GOOGLE_DRIVE_SOP_FOLDER_ID"):
@@ -1030,6 +1115,8 @@ class Desk:
             details = {"ticketId":tid, "slot":args["slot"]}
             booking = await step("book_dispatch",details)
             parts.append(booking)
+            if booking.get("errorCode") == "slot_unavailable":
+                await visit_slots.release_declined(self.store, sid, slot_time(args["slot"]))
             if booking.get("success"):
                 ref = public_ref(sid)
                 summary = "Specialist visit scheduled."
@@ -1050,7 +1137,7 @@ class Desk:
         await self.store.update(sid, lambda current: current.update(workspaceToolMs=elapsed))
         receipt = self._visit_result(sid, args, mode, ticket, booking, parts, elapsed)
         if os.getenv("VYLKOR_FCR_TASK_QUEUE") and booking.get("success"):
-            receipt["workspaceStatus"] = "complete" if receipt["success"] else "pending"
+            receipt["workspaceStatus"] = ("degraded" if receipt.get("optionalIssues") else "complete") if receipt["success"] else "pending"
             if receipt["success"]:
                 def completed(record: Doc) -> None:
                     record["_visitWork"].update(state="complete", updatedAt=now())
@@ -1059,7 +1146,7 @@ class Desk:
                 def finish_booking(row: Doc) -> None:
                     if row.get("sessionId") != sid or row.get("customerUid") != owner:
                         raise DeskError("Original booking ownership changed.", 409)
-                    row["workspaceStatus"] = "complete"
+                    row["workspaceStatus"] = receipt["workspaceStatus"]
                 await asyncio.gather(self.store.update(sid, completed),
                                      self.store.resource("bookings", public_ref(sid), finish_booking))
         return receipt
@@ -1083,8 +1170,8 @@ class Desk:
             try:
                 return await self.invoke(sid, name, data, call_id="visit-paperwork-" + name,
                                          _within_booking=True, _receipt_work=queued, _policy=policy)
-            except DeskError as exc:
-                return {"name":name, "success":False, "status":"error", "timestamp":now(), "error":str(exc)}
+            except Exception as exc:
+                return {"name":name, "success":False, "status":"error", "timestamp":now(), "error":safe_failure(exc, True)}
         details = {"ticketId":tid, "slot":args["slot"]}
         async def document() -> Doc:
             try:
@@ -1098,10 +1185,9 @@ class Desk:
         if os.getenv("GOOGLE_SLIDES_ID"):
             work.append(step("generate_slides", {}))
         parts = list(await asyncio.gather(*work))
-        if any(item["name"] == "create_service_document" and item["success"] for item in parts):
-            if zendesk_enabled():
-                parts.append(await step("sync_zendesk_booking", details))
-            parts.extend(await asyncio.gather(step("send_receipt", details), step("send_dispatch", details)))
+        if zendesk_enabled():
+            parts.append(await step("sync_zendesk_booking", details))
+        parts.extend(await asyncio.gather(step("send_receipt", details), step("send_dispatch", details)))
         return parts
 
     async def finish_visit_paperwork(self, sid: str) -> Doc:
@@ -1111,7 +1197,7 @@ class Desk:
             raise DeskError("A verified customer booking is required.", 403)
         if work["state"] in {"complete", "review_needed"}:
             return {"status":work["state"]}
-        parent: Doc = next((a for a in state["actions"] if a["tool"] == "book_service_visit"), {})
+        parent: Doc = next((a for a in reversed(state["actions"]) if a["tool"] == "book_service_visit"), {})
         if parent.get("status") == "Running":
             raise DeskError("Booking receipt is still being recorded.", 503)
         proofs = action_proofs(state)
@@ -1127,7 +1213,7 @@ class Desk:
         status = "complete" if receipt["success"] else "review_needed"
         def finish(doc: Doc) -> None:
             action = next(item for item in doc["actions"] if item["id"] == parent["id"])
-            receipt["workspaceStatus"] = status
+            receipt["workspaceStatus"] = "degraded" if receipt["success"] and receipt.get("optionalIssues") else status
             self._finish_action(action, receipt, TOOLS["book_service_visit"]["status"] if receipt["success"] else "Review needed")
             doc["_visitWork"].update(state=status, updatedAt=now())
             if receipt.get("messageId"):
@@ -1136,7 +1222,7 @@ class Desk:
         def booking_status(row: Doc) -> None:
             if row.get("sessionId") != sid or row.get("customerUid") != work["owner"] or row.get("eventId") != work["eventId"]:
                 raise DeskError("The paperwork receipt no longer matches the booking.", 409)
-            row["workspaceStatus"] = status
+            row["workspaceStatus"] = "degraded" if receipt["success"] and receipt.get("optionalIssues") else status
         await self.store.resource("bookings", public_ref(sid), booking_status)
         await self.store.update(sid, finish)
         return {"status":status}
@@ -1147,9 +1233,13 @@ class Desk:
         if not booking.get("success"):
             return {"name":"book_service_visit", "mode":mode, "success":False, "status":"error", "timestamp":now(),
                     "externalId":ticket.get("ticketId"), "proofUrl":None, "steps":outputs, "data":{"steps":outputs},
-                    "confirmation":"An appointment has not been verified.", "error":parts[-1].get("error","Booking failed."), "workspaceToolMs":elapsed}
+                    "confirmation":"An appointment has not been verified.", "error":parts[-1].get("error","Booking failed."),
+                    "errorCode":parts[-1].get("errorCode"), "workspaceToolMs":elapsed}
         by_name = {p["name"]:p for p in parts if p["success"]}
-        complete = len(by_name) == 7 + int(zendesk_enabled()) + int(bool(os.getenv("GOOGLE_SLIDES_ID")))
+        core_complete = bool(by_name.get("send_receipt", {}).get("messageId"))
+        optional_issues = [p["name"] for p in parts if not p["success"] and p["name"] != "send_receipt"]
+        if (by_name.get("sync_zendesk_booking") or {}).get("ticketingMode") == "FIRESTORE NATIVE":
+            optional_issues.append("sync_zendesk_booking")
         ledger = by_name.get("append_ledger",{})
         document = by_name.get("create_service_document",{})
         email = by_name.get("send_receipt",{})
@@ -1170,8 +1260,10 @@ class Desk:
         if deck := by_name.get("generate_slides"):
             raw.update(presentationId=deck["presentationId"], presentationUrl=deck.get("proofUrl"))
         result = normalized("book_service_visit",raw,mode,"Google Workspace")
-        if not complete:
-            result.update(success=False,status="partial",error="Calendar booked. One or more dependent steps require review.")
+        result["optionalIssues"] = optional_issues
+        result["data"]["optionalIssues"] = optional_issues
+        if not core_complete:
+            result.update(success=False, status="partial", error="Calendar booked. Customer email needs verification.")
         return result
 
     async def _run_provider(self, sid: str, name: str, args: Doc, doc: Doc) -> Doc:
@@ -1235,7 +1327,7 @@ class Desk:
                 "ledgerUrl": proofs.get("append_complaint_ledger", {}).get("proofUrl")}
 
     async def _complaint(self, sid: str, args: Doc, call_id: str | None) -> Doc:
-        ticket = await self.invoke(sid, "create_ticket", args, call_id, _within_booking=True)
+        ticket = await self.invoke(sid, "create_ticket", args, call_id, _within_booking=True, _standalone_complaint=True)
         if not ticket.get("success"):
             return ticket
         state = await self.store.get(sid)
@@ -1260,7 +1352,7 @@ class Desk:
         return result
 
     async def invoke(self, sid: str, name: str, args: Doc, call_id: str | None = None, *, _within_booking: bool = False, _policy: Doc | None = None,
-                     _receipt_work: bool = False) -> Doc:
+                     _receipt_work: bool = False, _standalone_complaint: bool = False) -> Doc:
         if name not in TOOLS:
             raise DeskError("Unknown tool.", 400)
         if len(json.dumps(args, ensure_ascii=False)) > 4000 or (call_id is not None and len(call_id) > 256):
@@ -1271,6 +1363,10 @@ class Desk:
             args = validated(name, args, sid)
         except ToolError as exc:
             raise DeskError(str(exc), 422) from exc
+        if name == "get_available_visit_slots":
+            current = await self.store.get(sid)
+            turn: Doc = next((r for r in reversed(current["transcript"]) if r["speaker"] == "caller"), {})
+            return await self.available_visit_slots(sid, args["date"], turn.get("id", ""), turn.get("text", ""))
         if name == "create_ticket" and not _within_booking:
             return await self._complaint(sid, args, call_id)
         if name in COMPLAINT_STEPS and not _within_booking:
@@ -1295,9 +1391,13 @@ class Desk:
         once.update(COMPLAINT_STEPS)
         semantic = {} if name in once else args
         key = fingerprint(sid, name, semantic) if name not in reads else fingerprint(sid, name, {"observation": call_id or aid})
+        def visit_workflow(current: Doc) -> bool:
+            return name in {"prepare_service_visit", "book_service_visit"} or bool(
+                _within_booking and current.get("_visitOffer") and
+                any(a["tool"] == "book_service_visit" and a["status"] == "Running" for a in current["actions"]))
         def authorize(current: Doc) -> None:
             if not _receipt_work:
-                allow_agent(current, name)
+                allow_agent(current, "book_service_visit" if visit_workflow(current) else name)
                 return
             work = current.get("_visitWork") or {}
             if (not _within_booking or work.get("owner") != current.get("customerUid") or not verified_profile(current)
@@ -1308,6 +1408,8 @@ class Desk:
                 raise DeskError("The original customer appointment does not authorize this receipt.", 403)
         def reserve(doc: Doc) -> None:
             authorize(doc)
+            if _standalone_complaint and not complaint_authorized(doc["transcript"]):
+                raise DeskError("Ask whether the caller would like a complaint opened and wait for their agreement.", 422)
             bind_call(doc, call_id, name, args)
             if name == "book_service_visit" and not any(a["tool"] == name for a in doc["actions"]):
                 offer = doc.get("_visitOffer") or {}
@@ -1316,13 +1418,7 @@ class Desk:
                         not turns or (offer.get("authorizedTurn") != turns[-1]["id"] and
                         (len(turns)<=offer.get("callerCount",0) or not confirmed(turns[-1]["text"])))):
                     raise DeskError("A confirmed visit offer and the customer's subsequent agreement are required.",422)
-            if name not in {"get_warranty", "search_sop", "get_ticket_status", "prepare_service_visit"}:
-                for item in args.values():
-                    if isinstance(item, str):
-                        for kind, detail in evaluate([item], doc.get("_refundThreshold", 5000)):
-                            if all(r["kind"] != kind for r in doc["risks"]):
-                                doc["risks"].append(dict(kind=kind, detail=detail, time=now()))
-            if doc["risks"] and name != "get_ticket_status" and not _receipt_work:
+            if doc["risks"] and name != "get_ticket_status" and not _receipt_work and not visit_workflow(doc):
                 attach_escalation(doc)
                 return
             if args.get("ticketId") and not any(a["tool"] == "create_ticket" and a["payload"].get("result", {}).get("ticketId") == args["ticketId"]
@@ -1334,10 +1430,15 @@ class Desk:
                            and a["payload"]["result"].get("slot") == args["slot"] for a in doc["actions"]):
                     raise DeskError("A matching verified Calendar event is required before issuing booking proof.", 422)
             if previous := next((a for a in doc["actions"] if a.get("requestKey") == key), None):
-                if name in {"book_service_visit", "book_dispatch"} and any(args.get(k) and previous["payload"]["arguments"].get(k)
-                        and args[k] != previous["payload"]["arguments"][k] for k in ("slot", "appliance")):
+                different = any(args.get(k) and previous["payload"]["arguments"].get(k)
+                                and args[k] != previous["payload"]["arguments"][k] for k in ("slot", "appliance"))
+                if name not in {"book_service_visit", "book_dispatch"} or not different:
+                    return
+                if previous["payload"].get("result", {}).get("errorCode") != "slot_unavailable":
                     raise DeskError("A different visit was already requested for this call.")
-                return
+                # A proven conflict preceded the Calendar write. Keep its audit record,
+                # and admit the customer's new selection under the normal booking key.
+                previous["requestKey"] = fingerprint(sid, name + "-declined", {"action":previous["id"]})
             if len(doc["actions"]) >= 32:
                 raise DeskError("Call action limit reached.", 429)
             if doc["status"] == "ready":
@@ -1346,7 +1447,7 @@ class Desk:
             item["callId"] = call_id
             doc["actions"].append(item)
         doc = await self.store.update(sid, reserve)
-        if doc["status"] == "escalated" and name != "get_ticket_status" and not _receipt_work:
+        if doc["status"] == "escalated" and name != "get_ticket_status" and not _receipt_work and not visit_workflow(doc):
             await asyncio.shield(self._schedule_dispatch(sid))
         authorize(doc)
         action = next(a for a in doc["actions"] if a["requestKey"] == key)
@@ -1368,6 +1469,8 @@ class Desk:
             result = {"name": name, "mode": doc["mode"], "success": False, "status": "error", "timestamp": now(), "data": {},
                       "externalId": None, "proofUrl": None, "error": msg,
                       "confirmation": msg if name == "diagnose_or_reset_appliance" else "The action could not be verified."}
+            if isinstance(exc, SlotUnavailable):
+                result["errorCode"] = "slot_unavailable"
             status = "Review needed" if doc["mode"] == "live" else "Failed"
         def finish(current: Doc) -> None:
             item = next(a for a in current["actions"] if a["id"] == aid)

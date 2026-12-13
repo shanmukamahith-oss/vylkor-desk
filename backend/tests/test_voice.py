@@ -61,7 +61,7 @@ async def test_official_sdk_serializes_single_voice_and_waits_for_setup(monkeypa
     detection = folded(setup["realtimeInputConfig"])["automaticactivitydetection"]
     assert detection["startofspeechsensitivity"] == "START_SENSITIVITY_LOW"
     assert detection["endofspeechsensitivity"] == "END_SENSITIVITY_LOW"
-    assert detection["prefixpaddingms"] == 250 and detection["silencedurationms"] == 800
+    assert detection["prefixpaddingms"] == 250 and detection["silencedurationms"] == 1300
     socket.recv.return_value = b'{}'
     with pytest.raises(RuntimeError, match="did not acknowledge"):
         async with voice._connect_gemini("AUTO", {}):
@@ -223,7 +223,7 @@ async def test_failed_tool_returns_failure_without_success_or_audio(bridge):
     await bridge.handle(invoke("diagnose_or_reset_appliance", operation="diagnose", appliance="AC"))
     await settle(bridge)
     result = bridge.live.send_tool_response.await_args.kwargs["function_responses"][0].response
-    assert result["success"] is False and "no current sensor" in result["error"]
+    assert result["success"] is False and result["reasonCode"] == "sensor_unavailable"
     bridge.channel.output.assert_not_awaited()
     assert controls(bridge,"tool_completed")[0]["status"] == "error"
 
@@ -325,3 +325,94 @@ async def test_opt_in_pcm_cadence_reports_timings_after_the_native_audio(bridge,
     assert len(record["call"]) == 16 and record["call"] != bridge.sid
     assert len(record["packets"]) == 1 and record["packets"][0][1] == round(len(PCM) / 48)
     assert record["packets"][0][2] >= 0 and not bridge.packet_times
+
+
+@pytest.mark.parametrize(("initial", "bad", "repaired", "locale"), [
+    ("తెలుగులో మాట్లాడండి.", "దయచేసి മറ്റൊരു సమయం చెప్పండి.", "మీకు ఏ సమయం సరిపోతుంది?", "te"),
+    ("हिंदी में बोलिए।", "कृपया કરવામાં समय बताइए।", "आपको कौन सा समय ठीक लगेगा?", "hi"),
+    ("தமிழில் பேசுங்கள்.", "உங்கள் ಸಮಯ சொல்லுங்கள்.", "உங்களுக்கு எந்த நேரம் வசதியாக இருக்கும்?", "ta"),
+    ("ಕನ್ನಡದಲ್ಲಿ ಮಾತನಾಡಿ.", "ನಿಮ್ಮ ಸಮಯ తెలపండి.", "ನಿಮಗೆ ಯಾವ ಸಮಯ ಅನುಕೂಲ?", "kn"),
+])
+async def test_native_script_gate_discards_unheard_audio_and_releases_only_valid_retry(bridge, initial, bad, repaired, locale):
+    await heard(bridge, initial)
+    assert bridge.lang == locale
+    await bridge.handle(audio())
+    await bridge.handle(content(output_transcription=types.Transcription(text=bad), turn_complete=True))
+    bridge.channel.output.assert_not_awaited()
+    await settle(bridge)
+    bridge.service.agent_text.assert_not_awaited()
+    assert "Rephrase" in bridge.live.send_client_content.await_args.kwargs["turns"].parts[0].text
+    await bridge.handle(audio())
+    bridge.channel.output.assert_not_awaited()
+    await bridge.handle(content(output_transcription=types.Transcription(text=repaired), turn_complete=True))
+    await settle(bridge)
+    bridge.channel.output.assert_awaited_once_with(PCM)
+    bridge.service.agent_text.assert_awaited_once_with("session", repaired)
+    assert len(controls(bridge, "audio_start")) == len(controls(bridge, "audio_end")) == 1
+
+
+async def test_pause_and_a_second_unsolicited_completion_do_not_play(bridge):
+    for phrase in ("Uh, can you help to...", "Let me speak first."):
+        await heard(bridge, phrase)
+        await bridge.handle(audio())
+        await bridge.handle(content(output_transcription=types.Transcription(text="Can I help?"), turn_complete=True))
+    bridge.channel.output.assert_not_awaited()
+    await heard(bridge, "Could you tell me why the fan stopped?")
+    await bridge.handle(audio())
+    await bridge.handle(content(output_transcription=types.Transcription(text="Is the switch on?"), turn_complete=True))
+    await bridge.handle(audio())
+    await bridge.handle(content(output_transcription=types.Transcription(text="Anything else?"), turn_complete=True))
+    await settle(bridge)
+    bridge.channel.output.assert_awaited_once_with(PCM)
+    bridge.service.agent_text.assert_awaited_once_with("session", "Is the switch on?")
+
+
+async def test_unsolicited_priority_receipt_is_not_injected_after_request_to_continue_booking(bridge):
+    receipt = {"priority": "urgent", "reference": "ESC-TEST", "contactMode": "priority_follow_up", "target": "supervisor"}
+    bridge.service.input_text.return_value = {"priorityContact": receipt, "transcript": [
+        {"speaker": "caller", "text": "No, don't ask a senior technician to contact me. Just book ten tomorrow."}]}
+    bridge.service.invoke.side_effect = voice.DeskError("This caller turn did not request staff follow-up.", 422)
+    await heard(bridge, bridge.service.input_text.return_value["transcript"][0]["text"])
+    await bridge.handle(invoke("escalate_to_supervisor", reason="MANUAL_REQUEST"))
+    await settle(bridge)
+    bridge.service.priority_receipt.assert_not_called()
+    bridge.live.send_client_content.assert_not_called()
+    assert bridge.live.send_tool_response.await_args.kwargs["function_responses"][0].response["reasonCode"] == "caller_consent_required"
+
+
+async def test_availability_dispatch_and_structured_reply(bridge):
+    sample = {"slot": "2026-12-14T10:00:00+05:30", "localTime": "10:00 AM", "holdKey": "internal"}
+    bridge.service.available_visit_slots.return_value = {"slots": [sample], "date": "2026-12-14", "timezone": "Asia/Kolkata",
+        "holdExpiresAt": "2026-12-13T14:25:00+05:30", "confirmation": "Internal wording", "status": "success"}
+    await heard(bridge, "What times are free tomorrow?")
+    await bridge.handle(invoke("get_available_visit_slots", date="tomorrow"))
+    await settle(bridge)
+    bridge.service.available_visit_slots.assert_awaited_once_with("session", "tomorrow", bridge.turn.id, bridge.turn.text)
+    facts = bridge.live.send_tool_response.await_args.kwargs["function_responses"][0].response
+    assert facts["slots"] == [{"slot": sample["slot"], "localTime": "10:00 AM"}] and "confirmation" not in facts
+
+
+def test_spontaneous_telugu_and_customer_facts_hide_internal_staff_jargon():
+    assert voice.phrases.language("AUTO", "రేపు సాయంత్రం 5:00 కి చేయండి ప్లీజ్.", "en") == "te"
+    assert voice.phrases.script_issue("ప్రాధాన్యత అనుసరణ హెచ్చరిక ఆమోదించబడింది", "te") == "internal_phrase"
+    receipt = {"priority": "urgent", "reference": "ESC-123", "reason": "MANUAL_REQUEST", "status": "Escalation accepted",
+               "alertAccepted": True, "customerAlertAccepted": False, "confirmation": "Priority follow-up alert accepted"}
+    assert voice.Bridge.model_result(receipt) == {"status": "ok", "reference": "ESC-123", "priority": "urgent",
+        "target": "supervisor", "followUpChannels": ["phone", "email"], "customerEmailSent": False, "staffEmailSent": True}
+
+
+async def test_new_native_caller_speech_stops_paced_validated_audio_after_model_turn_ended(bridge):
+    await heard(bridge, "తెలుగులో మాట్లాడండి.")
+    large = content(model_turn=types.Content(parts=[types.Part(inline_data=types.Blob(data=PCM * 100, mime_type="audio/pcm"))]))
+    await bridge.handle(large)
+    await bridge.handle(content(output_transcription=types.Transcription(text="ఏది ముందుగా చూద్దాం?"), turn_complete=True))
+    await asyncio.sleep(.02)
+    delivered = sum(len(c.args[0]) for c in bridge.channel.output.await_args_list)
+    assert 0 < delivered <= 48000 * .24
+    await heard(bridge, "ఆగండి. ముందు నేను చెప్తాను.")
+    count = bridge.channel.output.await_count
+    await asyncio.sleep(.08)
+    assert bridge.channel.output.await_count == count and bridge.playback_job.cancelled()
+    assert len(controls(bridge, "clear")) == 1
+    await settle(bridge)
+    bridge.service.agent_text.assert_not_awaited()

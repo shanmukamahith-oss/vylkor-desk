@@ -7,7 +7,7 @@ from urllib.parse import quote, urlparse
 
 import httpx
 
-from .common import IST, ToolError, configured, fingerprint, public_ref, slides_from_metrics, slot_time
+from .common import IST, SlotUnavailable, ToolError, configured, fingerprint, public_ref, slides_from_metrics, slot_time
 from .mail import mailbox, send_booking_mail
 from .http import Gateway, ProviderHTTPError, path_id, required_id, resource_id
 from .schema import JSON
@@ -94,6 +94,31 @@ class LiveTools:
         return {"deviceId": device, "appliance": appliance, "operationId": op_id, "resetVerified": True,
                 "sensors": after["sensors"], "sourceMode": "enrolled-home-bridge"}
 
+    async def dispatch_busy(self, start: datetime, end: datetime) -> list[tuple[float, float]]:
+        events = f"{CALENDAR}/calendars/{path_id(configured('GOOGLE_CALENDAR_ID'))}/events"
+        params = {"timeMin": start.isoformat(), "timeMax": end.isoformat(), "singleEvents":"true",
+                  "showDeleted":"false", "maxResults":"250", "timeZone":"Asia/Kolkata",
+                  "fields":"kind,items(status,transparency,start,end),nextPageToken"}
+        busy = []
+        for _ in range(8):
+            page = await self.gateway.workspace("GET", events, params=params)
+            items = page.get("items", [] if page.get("kind") == "calendar#events" else None)
+            if not isinstance(items, list):
+                raise ToolError("Calendar availability could not be verified.")
+            for item in items:
+                if item.get("status") == "cancelled" or item.get("transparency") == "transparent":
+                    continue
+                bounds = []
+                for key in ("start", "end"):
+                    edge = item.get(key) or {}
+                    raw = edge.get("dateTime") or (edge.get("date", "") + "T00:00")
+                    bounds.append(slot_time(raw).timestamp())
+                busy.append((bounds[0], bounds[1]))
+            if not page.get("nextPageToken"):
+                return busy
+            params["pageToken"] = resource_id(page, "nextPageToken")
+        raise ToolError("Calendar availability could not be verified across all result pages.")
+
     async def book_dispatch(self, args: JSON) -> JSON:
         target = configured("GOOGLE_CALENDAR_ID")
         start = slot_time(args.get("slot"))
@@ -101,22 +126,33 @@ class LiveTools:
             raise ToolError("Choose a technician visit in the future.")
         end = start + timedelta(hours=1)
         events = f"{CALENDAR}/calendars/{path_id(target)}/events"
+        event_id = "vd" + fingerprint(target, "dispatch", {"session":self.external_id, "slot":start.isoformat()})[:30]
+        legacy_id = "vd" + fingerprint(target, "dispatch", {"slot":start.isoformat()})[:30]
+        existing = ""
         query = {"timeMin": start.isoformat(), "timeMax": end.isoformat(), "singleEvents": "true",
-                 "showDeleted": "false", "maxResults": "250", "fields": "kind,items(status,transparency),nextPageToken"}
+                 "showDeleted": "false", "maxResults": "250",
+                 "fields": "kind,items(id,status,transparency,extendedProperties/private),nextPageToken"}
         for _ in range(8):
             page = await self.gateway.workspace("GET", events, params=query)
             items = page.get("items", [] if page.get("kind") == "calendar#events" else None)
-            if not isinstance(items, list) or any(
-                not isinstance(item, dict) or (item.get("status") != "cancelled" and item.get("transparency") != "transparent")
-                for item in items
-            ):
-                raise ToolError("The selected calendar did not confirm availability for this slot.")
+            if not isinstance(items, list):
+                raise ToolError("Calendar did not return a verifiable availability response.")
+            for item in items:
+                if not isinstance(item, dict):
+                    raise ToolError("Calendar returned an invalid availability record.")
+                if item.get("status") == "cancelled" or item.get("transparency") == "transparent":
+                    continue
+                if (item.get("id") in {event_id, legacy_id}
+                        and item.get("extendedProperties", {}).get("private", {}).get("vylkorSession") == self.external_id):
+                    existing = item["id"]
+                else:
+                    raise SlotUnavailable("The selected calendar did not confirm availability for this slot.")
             if not page.get("nextPageToken"):
                 break
             query["pageToken"] = resource_id(page, "nextPageToken")
         else:
             raise ToolError("Calendar availability could not be verified across all result pages.")
-        event_id = "vd" + fingerprint(target, "dispatch", {"slot": start.isoformat()})[:30]
+        event_id = existing or event_id
         payload: JSON = {"id": event_id, "summary": f"Technician visit · {args['ticketId']}",
             "start": {"dateTime": start.isoformat(), "timeZone": "Asia/Kolkata"},
             "end": {"dateTime": end.isoformat(), "timeZone": "Asia/Kolkata"},
@@ -124,7 +160,13 @@ class LiveTools:
         email = (self.context.get("customerProfile") or {}).get("email")
         if email:
             payload.update(attendees=[{"email": str(mailbox(email))}], guestsCanInviteOthers=False, guestsCanSeeOtherGuests=False)
-        await self.gateway.workspace("POST", events, body=payload, params={"sendUpdates": "none"})
+        if not existing:
+            try:
+                await self.gateway.workspace("POST", events, body=payload, params={"sendUpdates": "none"})
+            except ToolError:
+                # A timeout can follow a successful insert. Reconcile the deterministic
+                # event before treating the submission as unverified.
+                pass
         read = await self.gateway.workspace("GET", f"{events}/{event_id}")
         if (read.get("id") != event_id or read.get("status") != "confirmed" or
                 read.get("extendedProperties", {}).get("private", {}).get("vylkorSession") != self.external_id or

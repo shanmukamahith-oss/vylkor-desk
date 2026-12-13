@@ -19,10 +19,12 @@ from vylkor_mcp.common import IST
 
 from .callbacks import execute_voice_callback, due_for_phone
 from .field_data import settings
+from .guardrails import priority_declined, priority_kind
 from .operations import active_priority_followup
+from .voice_facts import error_reason, voice_facts
 from vylkor_mcp.phone_numbers import canonical_phone, public_phones
 from .call_menu import TARGETS, conference_request, selected_option
-from .text_intent import callback_requested, confirmed, requested_callback_slot, visit_slot
+from .text_intent import callback_requested, requested_callback_slot, visit_slot
 from .voice_language import language as caller_language
 from .customer_auth import identity_from_connection, is_supervisor, mac, opened, read
 from .service import Desk, DeskError, line, new_call_document
@@ -50,12 +52,6 @@ CLOSING_PART = re.compile(
     r"|dhanyavadalu|dhanyavaadaalu|dhanyavaadagalu|nanni|ధన్యవాదాలు|ధన్యవాదములు|ಧನ್ಯವಾದಗಳು|നന്ദി|ধন্যবাদ"
     r"|धन्यवाद|शुक्रिया|अलविदा|बस इतना ही|நன்றி|மிக்க நன்றி|அவ்வளவுதான்)"
 )
-COMPLAINT_REQUEST = re.compile(
-    r"\b(?:open|create|file|raise|log|register|lodge|record|submit|make)\b.{0,38}\b(?:ticket|complaint|case)\b"
-    r"|\b(?:ticket|complaint) (?:register|open|file|pannu|karo|kar do)\b|शिकायत.{0,18}दर्ज|புகார்.{0,18}பதிவு", re.I
-)
-DECLINE_COMPLAINT = re.compile(r"\b(?:not|no need|never|don['’]?t|do not|without|cancel)\b.{0,25}\b(?:open|creat|rais|fil|log|register|lodge|ticket|complaint)", re.I)
-COMPLAINT_INFORMATION = re.compile(r"\b(?:how|when|why|where|whether|what happens if|tell me (?:about|if))\b.{0,55}\b(?:open|create|raise|file|log|register|lodge|submit|ticket|complaint)\b", re.I)
 
 
 def finished_caller(utterance: str) -> bool:
@@ -378,9 +374,10 @@ class PhoneCall:
                 state = await self.desk.store.get(self.sid)
                 result = self.handoff_view(state, target)
             result.update(pairing=True, verifiedAccount=pairing.get("verified", False),
-                          firstName=pairing.get("firstName", ""), pairingMessage=pairing.get("message", ""))
+                          firstName=pairing.get("firstName", ""))
             if pairing.get("scheduledCallback"):
                 result["scheduledCallback"] = pairing["scheduledCallback"]
+        result["languageCode"] = preferred
         if selection and selection != "continue":
             result["selectedOption"] = selection
         result["offerHumanChoice"] = bool((state.get("handoffOffer") or {}).get("active"))
@@ -403,7 +400,7 @@ class PhoneCall:
                     receipt = await execute_voice_callback(self.desk, self.sid, {}, utterance, turn_key, preferred, recorded=state)
                     result["callbackReceipt"] = {k: receipt[k] for k in ("id", "status", "slot", "localDate", "localTime", "localDay", "emailSent", "emailStatus", "delivery", "deliveryDetails")}
                 except HTTPException as exc:
-                    result["callbackError"] = str(exc.detail)
+                    result["callbackError"] = error_reason(str(exc.detail))
         if finished_caller(utterance):
             ended = await self.desk.end_voice(self.sid)
             result.update(endRequested=True, farewell=closing_words(utterance, ended))
@@ -452,45 +449,24 @@ class PhoneCall:
         if name == "escalate_to_supervisor":
             # Real caller risk or an explicit target is already routed by caller_turn.
             # An inferred tool argument alone must not generate a second or unsolicited alert.
-            if not doc.get("escalation"):
+            caller_lines = [row["text"] for row in doc["transcript"] if row["speaker"] == "caller"]
+            declined = priority_declined(caller_lines[-1]) and priority_kind(caller_lines, doc.get("_refundThreshold", 5000)) not in {"safety", "refund"}
+            if not doc.get("escalation") or declined:
                 raise DeskError("Ask the caller whether they want a technical specialist or a supervisor.", 422)
             return self.handoff_view(doc)
         current_turn = next(t for t in doc["transcript"] if t["id"] == "cx-" + self.turn and t["speaker"] == "caller")
+        if name == "get_available_visit_slots":
+            result = await self.desk.available_visit_slots(self.sid, args["date"], current_turn["id"], current_turn["text"])
+            return voice_facts(result)
         if name == "book_service_visit":
-            return await self.desk.book_requested_visit(self.sid, args, current_turn["id"], current_turn["text"])
+            result = await self.desk.book_requested_visit(self.sid, args, current_turn["id"], current_turn["text"])
+            return voice_facts(result)
         if name == "prepare_service_visit":
             requested = visit_slot(current_turn["text"], datetime.now(IST).date())
             if requested:
                 args = {**args, "slot": requested}
-        elif name == "create_ticket":
-            latest = current_turn["text"]
-            previous = next((t["text"] for t in reversed(doc["transcript"]) if t["speaker"] == "agent"), "")
-            explicit = COMPLAINT_REQUEST.search(latest) or (confirmed(latest) and "?" in previous and
-                                                            COMPLAINT_REQUEST.search(previous))
-            if not explicit or DECLINE_COMPLAINT.search(latest) or COMPLAINT_INFORMATION.search(latest):
-                raise DeskError("Ask whether the caller would like a complaint opened and wait for their agreement.", 422)
         result = await self.desk.invoke(self.sid, name, args, call_id="cx-" + self.turn + "-" + name)
-        return {
-            k: result[k]
-            for k in (
-                "success",
-                "status",
-                "externalId",
-                "confirmation",
-                "spokenConfirmation",
-                "ticketId",
-                "slot",
-                "bookingVerified",
-                "zendeskId",
-                "zendeskTicketId",
-                "zendeskUrl",
-                "sourceMode",
-                "telemetry",
-                "data",
-                "error",
-            )
-            if k in result
-        }
+        return voice_facts(result)
 
     async def activity(self, tool: str, status: str, result: Doc) -> None:
         entry = {

@@ -11,6 +11,8 @@ if TYPE_CHECKING:
 
 from .common import ToolError, fingerprint, slot_time
 from .schema import JSON, TOOLS
+from .categories import APPLIANCE_ALIASES
+from .appointment_time import visit_slot
 
 @cache
 def _validator(name: str) -> Draft202012Validator:
@@ -23,6 +25,10 @@ def validated(name: str, args: JSON, session_id: str) -> JSON:
         raise ToolError("Unknown tool.")
     if not isinstance(session_id, str) or not session_id.strip() or len(session_id) > 128:
         raise ToolError("A valid session identifier is required.")
+    args = args.copy()
+    if isinstance(args.get("appliance"), str):
+        label = " ".join(args["appliance"].split()).casefold()
+        args["appliance"] = APPLIANCE_ALIASES.get(label, args["appliance"])
     errors = list(_validator(name).iter_errors(args))
     if errors:
         issue = errors[0]
@@ -34,7 +40,7 @@ def validated(name: str, args: JSON, session_id: str) -> JSON:
         raise ToolError("Tool arguments must contain finite JSON values.") from exc
     clean_args = args.copy()
     if "slot" in clean_args:
-        clean_args["slot"] = slot_time(clean_args["slot"]).isoformat()
+        clean_args["slot"] = visit_slot(clean_args["slot"]) or slot_time(clean_args["slot"]).isoformat()
     return clean_args
 
 

@@ -260,8 +260,8 @@ async def test_same_reference_announces_each_new_priority_route_once():
         for _ in range(2):
             await bridge.announce_priority(bridge.turn, saved, target)
     assert bridge.send_context.await_count == 2
-    assert "Technical Specialist Priority Desk" in bridge.send_context.await_args_list[0].args[0]
-    assert "Frontline Escalation Supervisor" in bridge.send_context.await_args_list[1].args[0]
+    assert '"target": "specialist"' in bridge.send_context.await_args_list[0].args[0]
+    assert '"target": "supervisor"' in bridge.send_context.await_args_list[1].args[0]
 
 
 async def test_ended_customer_leg_stays_closed_while_staff_case_is_open():

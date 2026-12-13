@@ -92,11 +92,19 @@ def customer_details(profile: JSON) -> list[tuple[str, str]]:
 
 def workspace_links(document: str, ledger: str) -> list[tuple[str, str]]:
     links = [("Service summary", document)] if document else []
-    return links + [
-        ("Service ledger", ledger or f"https://docs.google.com/spreadsheets/d/{required_id('GOOGLE_SHEET_ID')}/edit"),
-        ("Service proof folder", "https://drive.google.com/drive/folders/" + required_id("GOOGLE_PROOF_FOLDER_ID")),
-        ("Weekly operations", f"https://docs.google.com/presentation/d/{required_id('GOOGLE_SLIDES_ID')}/edit"),
-    ]
+    if ledger:
+        links.append(("Service ledger", ledger))
+    for label, key, template in (
+        ("Service ledger", "GOOGLE_SHEET_ID", "https://docs.google.com/spreadsheets/d/{}/edit"),
+        ("Service proof folder", "GOOGLE_PROOF_FOLDER_ID", "https://drive.google.com/drive/folders/{}"),
+        ("Weekly operations", "GOOGLE_SLIDES_ID", "https://docs.google.com/presentation/d/{}/edit"),
+    ):
+        if os.getenv(key) and (label != "Service ledger" or not ledger):
+            try:
+                links.append((label, template.format(required_id(key))))
+            except ToolError:
+                continue
+    return links
 
 
 def message_headers(message: EmailMessage, recipient: str, subject: str, message_id: str,
@@ -171,20 +179,15 @@ def conversation_details(context: JSON) -> list[tuple[str, str]]:
 
 def booking_message(session: str, args: JSON, context: JSON, *, specialist: bool,
                     thread: ZendeskThread | None = None, native: bool = False) -> EmailMessage:
-    from .zendesk import enabled
     profile = customer_profile(context)
     if not all(profile.get(k) for k in ("name", "email", "phone", "address")):
         raise ToolError("The signed-in customer must complete their contact and service profile.")
     proofs = action_proofs(context)
     booking, doc = proofs.get("book_dispatch", {}), proofs.get("create_service_document", {})
     ticket, ref = args["ticketId"], public_ref(session)
-    if booking.get("ticketId") != ticket or booking.get("slot") != args["slot"] or not booking.get("htmlLink") or not doc.get("url"):
-        raise ToolError("Verified calendar and service document links are required before sending.")
+    if booking.get("ticketId") != ticket or booking.get("slot") != args["slot"] or not booking.get("htmlLink"):
+        raise ToolError("A matching confirmed Calendar event is required before sending.")
     policy = (doc.get("policySource") or {}).get("url")
-    if specialist and not policy:
-        raise ToolError("The specialist dispatch requires a verified service policy link.")
-    if not specialist and enabled() and thread is None and not native:
-        raise ToolError("The visit was booked. Its customer email awaits verified Zendesk threading.")
     info: JSON = next((a["payload"]["arguments"] for a in context["actions"] if a["tool"] == "create_ticket"), {})
     appliance, issue = info.get("appliance", "Appliance"), info.get("issue", "A specialist inspection was requested.")
     start = slot_time(args["slot"])
@@ -201,9 +204,9 @@ def booking_message(session: str, args: JSON, context: JSON, *, specialist: bool
             ("Service reference", ref), ("Scheduled visit", date_label)]
     links = [("Navigate to the service address", maps_link(profile)), ("Google Calendar event", booking["htmlLink"]),
              ("Appointment verification", configured("PUBLIC_BASE_URL").rstrip("/")+"/visits/"+ref)]
-    links.extend(workspace_links(doc["url"], proofs.get("append_ledger", {}).get("url", "")))
+    links.extend(workspace_links(doc.get("url", ""), proofs.get("append_ledger", {}).get("url", "")))
     zd = proofs.get("sync_zendesk_booking")
-    if zd and zd.get("zendeskTicketId"):
+    if zd and zd.get("zendeskTicketId") and (thread or specialist):
         number = str(zd["zendeskTicketId"])
         if thread and (thread.number != number or thread.tenant != zd["zendeskTenant"]):
             raise ToolError("The email thread and the verified booking ticket differ.")
@@ -219,7 +222,7 @@ def booking_message(session: str, args: JSON, context: JSON, *, specialist: bool
     else:
         rows.append(("Public Calendar link", "Pending verification. Your specialist appointment is confirmed."))
     links.append(("Add to Google Calendar", calendar))
-    if specialist:
+    if specialist and policy:
         links.append(("Service procedure", policy))
     msg = EmailMessage()
     recipient = (os.getenv("GOOGLE_DISPATCH_TO") or OPERATIONS_CC) if specialist else profile["email"]
@@ -245,17 +248,17 @@ async def send_message(gateway: Gateway, message: EmailMessage) -> JSON:
 
 
 async def send_booking_mail(gateway: Gateway, session: str, args: JSON, context: JSON, *, specialist: bool) -> JSON:
-    from .zendesk import Zendesk, ZendeskAccessUnavailable, enabled
+    from .zendesk import Zendesk, enabled
     profile = customer_profile(context)
     thread = None
     native = False
     if not specialist and enabled():
         receipt = action_proofs(context).get("sync_zendesk_booking") or {}
         native = receipt.get("ticketingMode") == "FIRESTORE NATIVE"
-        if not native:
+        if receipt.get("zendeskTicketId") and not native:
             try:
                 thread = await Zendesk(gateway.client).mail_thread(receipt, profile["email"], args["ticketId"])
-            except ZendeskAccessUnavailable:
+            except (ToolError, OSError, TimeoutError):
                 native = True
     msg = booking_message(session, args, context, specialist=specialist, thread=thread, native=native)
     return {**await send_message(gateway, msg), "ticketId": args["ticketId"], "slot": args["slot"]}

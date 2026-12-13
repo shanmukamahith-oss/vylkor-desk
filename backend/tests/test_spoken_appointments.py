@@ -39,3 +39,22 @@ def test_spoken_minutes_and_negative_diagnostic_answer():
     doc = {"transcript":[{"speaker":"caller","text":"My TV has no display."}]}
     assert intent(doc, "I don't see a picture. I need a specialist.")[3]
     assert intent(doc, "Don't book a specialist.")[3] == ""
+
+
+@pytest.mark.parametrize(("words", "expected"), [
+    ("Like tomorrow or tonight? I mean, today evening 7:00 works best for me.", "2026-12-13T19:00"),
+    ("రేపు సాయంత్రం 5:00 కి చేయండి ప్లీజ్.", "2026-12-14T17:00"),
+    ("రేపు మధ్యాహ్నం 12:00 కి ఎలా ఉంటుంది?", "2026-12-14T12:00"),
+    ("నాకు రేపు పొద్దున 10:00 కి స్లాట్ బుక్ చెయ్.", "2026-12-14T10:00"),
+    ("2026-12-14 10:00", "2026-12-14T10:00"),
+])
+def test_real_appointment_requests_and_ist_iso(words, expected):
+    assert visit_slot(words, date(2026, 12, 13)) == expected + ":00+05:30"
+
+
+@pytest.mark.parametrize(("label", "canonical"), [("fan","air cooler and fans"),("ceiling fan","air cooler and fans"),
+                                                 ("AC","AC"),("fridge","refrigerator")])
+def test_appliance_aliases_at_schema_boundary(label, canonical):
+    from vylkor_mcp import validated
+    args = validated("book_service_visit", {"slot":"2099-01-01 10:00", "appliance":label}, "session")
+    assert args["slot"] == "2099-01-01T10:00:00+05:30" and args["appliance"] == canonical

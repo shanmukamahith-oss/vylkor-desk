@@ -2,6 +2,7 @@ from datetime import datetime, time, timedelta
 from hashlib import sha256
 import json
 import os
+import re
 from zoneinfo import ZoneInfo
 
 from .schema import JSON
@@ -11,6 +12,10 @@ IST = ZoneInfo("Asia/Kolkata")
 
 class ToolError(ValueError):
     """A validation or provider failure safe to show in the execution log."""
+
+
+class SlotUnavailable(ToolError):
+    """The slot was rejected before any Calendar write."""
 
 
 def configured(key: str) -> str:
@@ -36,10 +41,12 @@ def slot_time(value: str | None = None) -> datetime:
     try:
         parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
         if parsed.utcoffset() is None:
-            raise ValueError
+            if not re.fullmatch(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2})?", value):
+                raise ValueError
+            parsed = parsed.replace(tzinfo=IST)
         return parsed.astimezone(IST).replace(microsecond=0)
     except ValueError as exc:
-        raise ToolError("The slot must be an ISO 8601 date/time with an explicit UTC offset.") from exc
+        raise ToolError("Give a calendar date and time in IST, or an ISO 8601 timestamp with a UTC offset.") from exc
 
 
 def slides_from_metrics(metrics: JSON) -> JSON:

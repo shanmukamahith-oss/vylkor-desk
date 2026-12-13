@@ -158,6 +158,18 @@ def test_recorded_india_clock_reaches_the_model_on_a_real_user_turn(monkeypatch)
     assert {"record_call_turn", "end_phone_call", "end_session"} <= set(hidden)
 
 
+def test_native_telugu_turn_overrides_previous_english_lock(monkeypatch):
+    ctx = Context(Part(text="రేపు అందుబాటులో ఉన్న సమయాలు చెప్పండి"))
+    ctx.state["vylkor_voice_locale"] = "en"
+    assert run(monkeypatch, ctx)[0][0] == "record_call_turn"
+    config = SimpleNamespace(system_instruction=SimpleNamespace(parts=[]), hide_tool=lambda _: None)
+    response = {"verifiedAccount": True, "languageCode": "te", "status": "active"}
+    part = Part(function_response=SimpleNamespace(name="record_call_turn", response=response))
+    callbacks.before_model_callback(ctx, SimpleNamespace(config=config, contents=[SimpleNamespace(parts=[part])]))
+    assert ctx.state["vylkor_voice_locale"] == "te"
+    assert "(te)" in config.system_instruction.parts[0][1]
+
+
 def test_phone_release_updates_only_the_existing_number_bound_version(monkeypatch):
     from pathlib import Path
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "infra"))

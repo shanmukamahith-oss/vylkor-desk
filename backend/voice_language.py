@@ -1,5 +1,6 @@
 """Track the caller’s preferred language across native turns and reconnects."""
 import re
+import unicodedata
 
 LANGUAGES = {"HINGLISH": "hi", "HINDI": "hi", "TANGLISH": "ta", "TAMIL": "ta", "TELUGU": "te"}
 SCRIPTS = {"ta": r"[\u0b80-\u0bff]|\b(?:irukku|aagala|venum|pannala|enna|kulir|illai|unga|enakku)\b",
@@ -39,8 +40,50 @@ def language(dialect: str, text: str, previous: str | None = None) -> str:
             if re.search(names, text, re.I):
                 return code
     if current:
+        # A complete turn in a new native script is itself a language switch.
+        letters = [ch for ch in text if ch.isalpha()]
+        for code in ("te", "ta", "kn", "hi"):
+            if code == current or code == "hi" and current == "mr":
+                continue
+            count = sum(bool(re.fullmatch(SCRIPT[code], ch)) for ch in letters)
+            if count >= 4 and count >= len(letters) * .72:
+                return code
         return current
     for code in ("kn", "ml", "gu", "pa", "or", "bn", "ta", "te", "hi"):
         if re.search(SCRIPTS.get(code, SCRIPT[code]), text, re.I):
             return code
     return "en"
+
+
+STRICT_NAMES = {"te": "Telugu", "hi": "Hindi", "ta": "Tamil", "kn": "Kannada"}
+FOREIGN_JARGON = re.compile(
+    r"priority follow.up alert accepted|escalation accepted|ప్రాధాన్యత\s*అనుసరణ\s*హెచ్చరిక|"
+    r"अनुवर्ती अलर्ट स्वीकार|பின்தொடர்தல் எச்சரிக்கை|ಅನುಸರಣಾ ಎಚ್ಚರಿಕೆ", re.I)
+IDENTIFIERS = re.compile(r"(?<![A-Za-z])(?:[A-Z]{1,8}-[A-Z0-9-]+|AC|TV|LED|GPS|IST|AM|PM|Vylkor(?: Desk)?|Google|Gmail)(?![A-Za-z])", re.I)
+UNFINISHED = re.compile(
+    r"^(?:(?:uh|um|erm|hmm|ah|well|actually|okay)[,. ]*)*"
+    r"(?:can you help (?:me )?to|could you (?:help (?:me )?to)?|can you|i (?:would like|want|need) to|"
+    r"wait(?: (?:a moment|a second|please))?|(?:please )?let me (?:finish|speak)(?: (?:first|please|speaking))?)?$", re.I)
+
+
+def wants_floor(text: str) -> bool:
+    value = text.strip().strip(".…?! ,").strip()
+    return bool(value and UNFINISHED.fullmatch(value))
+
+
+def script_issue(text: str, lang: str) -> str:
+    if FOREIGN_JARGON.search(text):
+        return "internal_phrase"
+    if lang not in STRICT_NAMES:
+        return ""
+    value = IDENTIFIERS.sub("", text)
+    own_script = False
+    for ch in value:
+        if not (ch.isalpha() or unicodedata.category(ch).startswith("M")):
+            continue
+        if not re.fullmatch(SCRIPT[lang], ch):
+            return "foreign_script"
+        own_script = True
+    if not own_script and not (text.strip() and IDENTIFIERS.search(text)):
+        return "missing_transcript"
+    return ""

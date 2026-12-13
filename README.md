@@ -4,11 +4,21 @@
 
 Vylkor Desk helps customers troubleshoot appliances, arrange a technical specialist visit, and track an existing complaint by voice or text. Genz Innovators built the service for Build with Google Gemini, PS 03.
 
+The V3 release connects appliance telemetry in Mumbai to the voice service, technician dispatch and customer notifications. Its verification report follows one E4 fault from a paired AC probe to a customer-confirmed appointment and final invoice. [V3 release and A–N verification](docs/final-max-v3-verification.md)
+
 The December 13 visit incident report traces five failed bookings from the customer conversation through the backend consent check. [Visit incident and verification](docs/december-13-visit-incident.md) · [Earlier voice release](docs/final-v2-2026-12-13.md)
 
 The original submission report includes the judge walkthrough and historical customer journeys. [Submission readiness report](docs/submission-readiness.md)
 
 ![Vylkor Desk customer sign-in and supported appliances](docs/customer-portal.png)
+
+## Connected appliances
+
+Pair a Wi-Fi bridge, Android IR bridge or browser collector from **Connected device node**. Each appliance has its own key and command log. Copy the key when it is issued. Rotate or revoke it from the device drawer.
+
+The **Live Hardware Telemetry Probe** lets judges follow an example AC reading through the deployed Pub/Sub subscription, Firestore twin and Gmail alert. Its measurements are labelled as samples. For a physical appliance, use the bridge snippets and the readings from its own sensors. Electrical thresholds in this release assume a 230 V installation. Set a commissioned bridge's permitted actions to match its actual hardware.
+
+Option 4 reads that customer's paired appliance. A remote command has an execution receipt only after its bridge returns an acknowledgement. Use **Talk to Vylkor About This Alert** to open a fault from its email and start a conversation with that device selected.
 
 ## Getting service
 
@@ -59,7 +69,13 @@ flowchart LR
   Bridge <-->|Kore voice and function calls| Vertex[Vertex AI]
   Bridge --> App
   CX[Google CX Agent Studio] <-->|Authenticated Streamable HTTP MCP| App
-  Node[Connected telemetry node] <-->|Fresh sample / command acknowledgement| App
+  Node[Wi-Fi bridge, Android IR, browser or labelled probe] <-->|Key or signed-in session / command ACK| App
+  App -->|Persist measured event| Twin[(Firestore device twin and commands)]
+  App -->|Publish| Topic[Cloud Pub/Sub Mumbai]
+  Topic -->|Authenticated push| Alerts[Cloud Run anomaly rules]
+  Alerts --> Twin
+  Alerts -->|Proactive customer alert| Mail
+  Alerts -->|Critical incident| Supervisor
   App --> Store[(Firestore profiles, calls, tickets and bookings)]
   App --> Zendesk[Zendesk Support via confidential OAuth]
   App --> Providers[Google Workspace under the owner's grant]

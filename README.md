@@ -4,6 +4,8 @@
 
 Vylkor Desk helps customers troubleshoot appliances, arrange a technical specialist visit, and track an existing complaint by voice or text. Genz Innovators built the service for Build with Google Gemini, PS 03.
 
+The final release report records the voice incident, urgent case routing, live test results and remaining verification limits. [December 13 final release](docs/final-v2-2026-12-13.md)
+
 The original submission report includes the judge walkthrough and historical customer journeys. [Submission readiness report](docs/submission-readiness.md)
 
 ![Vylkor Desk customer sign-in and supported appliances](docs/customer-portal.png)

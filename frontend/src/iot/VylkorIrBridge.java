@@ -26,8 +26,6 @@ public final class VylkorIrBridge {
   private final SharedPreferences journal;
   private final Hardware hardware;
   private final String key;
-  private String boot = UUID.randomUUID().toString();
-  private long started = SystemClock.elapsedRealtime();
 
   public static final class Frame {
     public final int frequencyHz;
@@ -39,6 +37,10 @@ public final class VylkorIrBridge {
     Frame resolve(String brand, String model, String kind, JSONObject params) throws Exception;
     // Return observed readings from a connected sensor or manufacturer's device API.
     JSONObject read() throws Exception;
+    // Return the active collector generation and its measured uptime_s in read().
+    String collectorBootId() throws Exception;
+    // Restart the real local collector service/driver; return false if unsupported.
+    boolean restartCollector() throws Exception;
   }
   public VylkorIrBridge(Context context, String deviceKey, Hardware hardware) {
     this.ir = (ConsumerIrManager)context.getSystemService(Context.CONSUMER_IR_SERVICE);
@@ -66,7 +68,7 @@ public final class VylkorIrBridge {
   }
   private JSONObject measured() throws Exception {
     JSONObject r = hardware.read();
-    r.put("uptime_s", (SystemClock.elapsedRealtime() - started) / 1000.0);
+    if (r.optDouble("uptime_s", -1) < 0) throw new IllegalStateException("Collector uptime unavailable");
     r.put("firmware_version", "android-ir-bridge-3"); return r;
   }
   private boolean safe(JSONObject s) {
@@ -108,6 +110,8 @@ public final class VylkorIrBridge {
     String queue = "/api/iot/devices/" + DEVICE + "/commands";
     String retry = journal.getString("ack", "");
     if (!retry.isEmpty()) {ack(queue, journal.getString("id",""), new JSONObject(retry)); return;}
+    String boot = hardware.collectorBootId();
+    if (boot == null || !boot.matches("[A-Za-z0-9_-]{8,120}")) return;
     JSONObject before = measured();
     http("/api/iot/telemetry", new JSONObject().put("deviceId",DEVICE).put("eventId",UUID.randomUUID().toString())
       .put("bootId",boot).put("measuredAtMs",System.currentTimeMillis()).put("readings",before));
@@ -117,7 +121,12 @@ public final class VylkorIrBridge {
     String id = cmd.getString("id"), kind = cmd.getString("type").toUpperCase(Locale.ROOT);
     if (id.equals(journal.getString("id",""))) return;
     if (!journal.edit().clear().putString("id",id).commit()) return;
-    if (kind.equals("SOFT_RESET")) {started = SystemClock.elapsedRealtime(); boot = UUID.randomUUID().toString();}
+    if (kind.equals("SOFT_RESET")) {
+      if (!hardware.restartCollector()) return;
+      String restarted = hardware.collectorBootId();
+      if (restarted == null || !restarted.matches("[A-Za-z0-9_-]{8,120}") || restarted.equals(boot)) return;
+      boot = restarted;
+    }
     else if (!kind.equals("RUN_DIAGNOSTICS")) {
       if (!allowed(kind) || !safe(before)) return;
       Frame frame = hardware.resolve(BRAND, MODEL, kind, p);

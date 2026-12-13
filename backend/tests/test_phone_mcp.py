@@ -232,7 +232,7 @@ async def test_phone_uses_requested_relative_date_and_confirmed_offer(monkeypatc
     assert invocations[-1][0] == "create_ticket"
 
 
-async def test_phone_availability_needs_pairing_and_an_actual_recorded_turn(monkeypatch):
+async def test_phone_availability_previews_before_pairing_and_requires_an_actual_recorded_turn(monkeypatch):
     from backend.phone import PhoneCall
     from backend.service import Desk, DeskError
 
@@ -240,8 +240,11 @@ async def test_phone_availability_needs_pairing_and_an_actual_recorded_turn(monk
     call = PhoneCall(desk, "availability-call", "", "1")
     words = "రేపు అందుబాటులో ఉన్న సమయాలు చెప్పండి"
     await call.caller_turn(words, "")
-    with pytest.raises(DeskError, match="Verify"):
-        await call.action("get_available_visit_slots", {"date": "tomorrow"})
+    from backend.phone_runtime import LiveTools
+    from unittest.mock import AsyncMock
+    monkeypatch.setattr(LiveTools, "dispatch_busy", AsyncMock(return_value=[]))
+    preview = await call.action("get_available_visit_slots", {"date": "tomorrow"})
+    assert preview["slots"] and preview["held"] is False
     await desk.store.update(call.sid, lambda doc: doc.update(customerUid="paired-availability-user"))
 
     async def availability(sid, date, caller_id, caller_text):

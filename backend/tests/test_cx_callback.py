@@ -57,9 +57,13 @@ class Context:
         self.state[name] = value
 
 
+class Reply(list):
+    partial = False
+
+
 def run(monkeypatch, ctx, parts=None):
     monkeypatch.setattr(callbacks, "Part", Part, raising=False)
-    monkeypatch.setattr(callbacks, "LlmResponse", SimpleNamespace(from_parts=lambda p: p), raising=False)
+    monkeypatch.setattr(callbacks, "LlmResponse", SimpleNamespace(from_parts=Reply), raising=False)
     return callbacks.before_model_callback(ctx, SimpleNamespace(config=None, contents=[SimpleNamespace(parts=parts or [ctx.part])]))
 
 
@@ -113,7 +117,7 @@ def test_published_callback_records_before_execution_and_uses_model_for_receipts
 
     catalog = [{"displayName": "Vylkor_Desk_tools_" + name, "mcpTool": {"name": name}} for name in TOOL_NAMES]
     _, wrapped, after = runtime_behavior(catalog)
-    sandbox = {"Part": Part, "LlmResponse": SimpleNamespace(from_parts=lambda p: p)}
+    sandbox = {"Part": Part, "LlmResponse": SimpleNamespace(from_parts=Reply)}
     exec(compile(wrapped[0]["pythonCode"], "<CES callback>", "exec"), sandbox)
     ctx = Context(Part(text="Please review my test refund of 7200 rupees."))
     query = SimpleNamespace(config=None, contents=[SimpleNamespace(parts=[ctx.part])])
@@ -267,7 +271,7 @@ def test_correct_foreign_script_without_reexecuting_a_confirmed_booking(monkeypa
     c.state["vylkor_voice_locale"] = "te"
     receipts.after_tool_callback(SimpleNamespace(name="book_technician_visit"), {}, c, {
         "content": [{"text": json.dumps({"bookingVerified": True, "slot": "2026-12-14T16:00:00+05:30"})}]})
-    monkeypatch.setattr(guard, "LlmResponse", SimpleNamespace(from_parts=lambda p: p), raising=False)
+    monkeypatch.setattr(guard, "LlmResponse", SimpleNamespace(from_parts=Reply), raising=False)
     monkeypatch.setattr(guard, "Part", Part, raising=False)
     response = lambda t: SimpleNamespace(content=SimpleNamespace(parts=[Part(t)]))
     assert guard.after_model_callback(c, response("మీ సందర్శన ఖరారైంది.")) is None
@@ -276,3 +280,16 @@ def test_correct_foreign_script_without_reexecuting_a_confirmed_booking(monkeypa
     tool_part = Part(function_response=SimpleNamespace(name="get_ticket_status", response={}))
     r = SimpleNamespace(content=SimpleNamespace(parts=[tool_part]))
     assert guard.after_model_callback(c, r) is None
+
+
+def test_recorded_availability_routes_directly_and_returns_only_exact_times(monkeypatch):
+    ctx = Context(Part(text="Which slots are free tomorrow?"))
+    ack = run(monkeypatch, ctx)
+    assert ack.partial and ack[0][0] == "text" and ack[1][0] == "record_call_turn"
+    receipt = Part(function_response=SimpleNamespace(name="record_call_turn", response={
+        "verifiedAccount":False,"languageCode":"en","requestedAvailabilityDate":"2026-12-17"}))
+    assert run(monkeypatch,ctx,[receipt]) == [("get_available_visit_slots",{"date":"2026-12-17"})]
+    response = Part(function_response=SimpleNamespace(name="get_available_visit_slots", response={
+        "date":"2026-12-17","slots":[{"slot":"2026-12-17T10:00:00+05:30"}], "calendarVerified":True}))
+    answer = run(monkeypatch,ctx,[response])
+    assert len(answer) == 1 and "10:00" in answer[0][1] and "17/12/2026" in answer[0][1]

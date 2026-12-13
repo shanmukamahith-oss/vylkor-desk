@@ -152,7 +152,7 @@ def phone_mcp(desk: Desk) -> tuple[FastMCP[Any], PhoneEndpoint]:
 
     @server.tool()
     async def get_available_visit_slots(date: str) -> Doc:
-        """List actual IST visit times held briefly for this verified caller. Accept a date or a relative day."""
+        """Read actual IST visit times for the requested day. Any caller can preview open times. Only verified accounts receive a temporary hold."""
         return await run("get_available_visit_slots", lambda c: c.action("get_available_visit_slots", {"date": date}))
 
     @server.tool()

@@ -159,3 +159,63 @@ async def test_delayed_optional_thread_read_falls_back_to_one_real_customer_mail
     assert sent[0]["To"].addresses[0].addr_spec == PROFILE["email"]
     assert [a.addr_spec for a in sent[0]["Cc"].addresses] == [mail.OPERATIONS_CC, "support@example.zendesk.com"]
     assert {part.get_content_type() for part in sent[0].iter_attachments()} == {"text/calendar", "text/plain"}
+
+
+async def test_guest_previews_live_calendar_and_active_holds_without_disclosing_or_reserving(monkeypatch):
+    from datetime import datetime, timedelta
+    from backend import visit_slots
+    from backend.phone_runtime import LiveTools
+    from vylkor_mcp.common import IST
+    from backend.service import DeskError
+    day = (datetime.now(IST) + timedelta(days=2)).date()
+    def at(hr):
+        return datetime.fromisoformat(f"{day.isoformat()}T{hr:02}:00:00+05:30")
+    async def busy(self, low, high):
+        assert low == at(0) and high == at(0) + timedelta(days=1)
+        return [(at(10).timestamp(), at(11).timestamp())]
+    monkeypatch.setattr(LiveTools, "dispatch_busy", busy)
+    store = MemoryStore()
+    key = ("vylkor_dispatch_slots", visit_slots.schedule_key())
+    store.resources[key] = {"visits":[
+        {"sessionId":"private-occupied-session", "start":at(11).timestamp(), "end":at(12).timestamp(),
+         "holdUntil":datetime.now(IST).timestamp() + 600},
+        {"sessionId":"private-expired-session", "start":at(12).timestamp(), "end":at(13).timestamp(),
+         "holdUntil":datetime.now(IST).timestamp() - 5}]}
+    original = deepcopy(store.resources)
+    call = PhoneCall(PhoneDesk(store), "anonymous-service-times", "", "1")
+    turn = await call.caller_turn(f"What technician visit slots are available on {day}?", "")
+    assert turn["requestedAvailabilityDate"] == day.isoformat()
+    before = await store.get(call.sid)
+    # The caller's recorded date wins even when the model proposes a different date.
+    reply = await call.action("get_available_visit_slots", {"date":"2099-01-06"})
+    assert set(reply) == {"status", "date", "timezone", "held", "slots"}
+    assert reply["date"] == day.isoformat() and not reply["held"] and reply["timezone"] == "Asia/Kolkata"
+    returned = {s["slot"] for s in reply["slots"]}
+    assert at(10).isoformat() not in returned and at(11).isoformat() not in returned and at(12).isoformat() in returned
+    assert "private" not in str(reply) and all(set(s) == {"slot", "localTime"} for s in reply["slots"])
+    assert store.resources == original and await store.get(call.sid) == before
+    with pytest.raises(DeskError, match="Verify"):
+        await call.action("book_service_visit", {"slot":at(12).isoformat(),"appliance":"fan"})
+    call.turn = "2"
+    direct = await call.caller_turn(f"Book the available technician visit on {day} at 12 PM.", "")
+    assert "requestedAvailabilityDate" not in direct
+    with pytest.raises(DeskError, match="future day"):
+        await call.action("get_available_visit_slots", {"date":day.isoformat()})
+    call.turn = "3"
+    chat = await call.caller_turn("I have a fan that makes noise.", "")
+    assert "requestedAvailabilityDate" not in chat
+
+
+async def test_anonymous_slot_preview_never_invents_availability_if_calendar_fails(monkeypatch):
+    from backend.phone_runtime import LiveTools
+    from backend.service import DeskError
+    from vylkor_mcp.common import ToolError
+    store = MemoryStore()
+    call = PhoneCall(PhoneDesk(store), "unavailable-service-times", "", "1")
+    await call.caller_turn("What times are available for a technician tomorrow?", "")
+    checker = AsyncMock(side_effect=ToolError("Calendar read unavailable"))
+    monkeypatch.setattr(LiveTools, "dispatch_busy", checker)
+    with pytest.raises(DeskError, match="could not confirm"):
+        await call.action("get_available_visit_slots", {"date":"tomorrow"})
+    checker.assert_awaited_once()
+    assert not any(k[0] == "vylkor_dispatch_slots" for k in store.resources)

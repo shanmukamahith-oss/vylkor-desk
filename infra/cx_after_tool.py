@@ -53,13 +53,17 @@ def after_tool_callback(tool, input, callback_context, tool_response):
             hint = {"kind": "code"}
     if hint:
         callback_context.set_variable("vylkor_speech_hint", json.dumps(hint))
-    if raw in ("record_call_turn", "get_phone_handoff", "escalate_to_supervisor"):
+    if raw in ("record_call_turn", "get_phone_handoff", "escalate_to_supervisor") or (
+        raw == "get_available_visit_slots" and isinstance(data.get("slots"), list) and data.get("date")
+        or raw == "book_technician_visit" and data.get("bookingVerified")
+    ):
         # Never store a raw wrapper, raw tool arguments, contact address or challenge digits.
         keys = ("status", "verifiedAccount", "firstName", "queue", "priority", "routing", "reference",
                 "zendeskTicketId", "supervisorAlertAccepted", "customerAlertAccepted", "directContactAvailable",
                 "callerConnected", "endRequested", "farewell", "selectedOption", "languageCode", "pairing",
                 "scheduledCallback", "callbackReceipt", "callbackError", "serviceTimeIST", "requestedSlotIST",
-                "conferenceUnavailable", "offerHumanChoice", "announcePriority")
+                "conferenceUnavailable", "offerHumanChoice", "announcePriority", "requestedAvailabilityDate",
+                "date", "slots", "holdExpiresAt", "calendarVerified", "bookingVerified", "slot", "reasonCode")
         compact = {k: data[k] for k in keys if k in data}
         value = {"tool": raw, "event": callback_context.get_variable("vylkor_last_turn", ""), "data": compact}
         callback_context.set_variable("vylkor_tool_receipt", json.dumps(value, ensure_ascii=False, default=str))

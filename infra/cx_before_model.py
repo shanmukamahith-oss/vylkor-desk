@@ -51,7 +51,7 @@ def before_model_callback(callback_context, llm_request):
     def continue_with_model(recorded=True):
         if llm_request.config is not None:
             # Only platform events may record a transcript or close a connected service call.
-            hidden = ["record_call_turn", "end_phone_call", "end_session"]
+            hidden = ["record_call_turn", "get_phone_handoff", "end_phone_call", "end_session"]
             if not recorded:
                 hidden += [name for name in tool_names if name not in hidden]
             for name in hidden:
@@ -71,7 +71,7 @@ def before_model_callback(callback_context, llm_request):
     def verified_handoff(data):
         # MCP clients may preserve structuredContent or wrap the same object as JSON text.
         if isinstance(data, dict):
-            if any(key in data for key in ("queue", "verifiedAccount", "callerConnected")):
+            if any(key in data for key in ("queue", "verifiedAccount", "callerConnected", "bookingVerified", "slots", "reasonCode")):
                 return data
             for key in ("text_output", "structuredContent", "structured_content", "output", "result", "response", "data", "content", "text"):
                 if key in data:
@@ -90,9 +90,47 @@ def before_model_callback(callback_context, llm_request):
                 pass
         return {}
 
+    def visit_response(data, booking=False):
+        # Dates/times come only from the actual provider receipt. The numeric 24-hour
+        # clock and localized connective words avoid switching script mid-sentence.
+        labels = {
+            "en": ("Open visit times on", "India time", "Which works for you?", "Your visit is booked for", "How else can I help?", "There are no open visits on"),
+            "hi": ("उपलब्ध समय", "भारतीय समय", "कौन सा समय ठीक रहेगा?", "आपकी सेवा यात्रा तय हो गई है।", "और क्या मदद करूँ?", "इस दिन कोई समय उपलब्ध नहीं है।"),
+            "te": ("అందుబాటులో ఉన్న సమయాలు", "భారత కాలమానం", "మీకు ఏ సమయం అనుకూలం?", "మీ సందర్శన ఖరారైంది.", "ఇంకేమైనా సహాయం కావాలా?", "ఆ రోజున సమయాలు అందుబాటులో లేవు."),
+            "ta": ("கிடைக்கும் நேரங்கள்", "இந்திய நேரப்படி", "எந்த நேரம் உங்களுக்கு வசதி?", "உங்கள் சேவை வருகை உறுதியானது.", "வேறு உதவி வேண்டுமா?", "அன்று நேரம் எதுவும் கிடைக்கவில்லை."),
+            "kn": ("ಲಭ್ಯವಿರುವ ಸಮಯಗಳು", "ಭಾರತೀಯ ಸಮಯ", "ನಿಮಗೆ ಯಾವ ಸಮಯ ಅನುಕೂಲ?", "ನಿಮ್ಮ ಸೇವಾ ಭೇಟಿ ಖಚಿತವಾಗಿದೆ.", "ಇನ್ನೇನು ಸಹಾಯ ಬೇಕು?", "ಆ ದಿನ ಸಮಯ ಲಭ್ಯವಿಲ್ಲ."),
+            "ml": ("ലഭ്യമായ സമയങ്ങൾ", "ഇന്ത്യൻ സമയം", "ഏതു സമയം സൗകര്യമാണ്?", "നിങ്ങളുടെ സന്ദർശനം ഉറപ്പിച്ചു.", "മറ്റെന്തെങ്കിലും സഹായം വേണോ?", "അന്ന് സമയം ലഭ്യമല്ല."),
+            "mr": ("उपलब्ध वेळा", "भारतीय वेळ", "कोणती वेळ सोयीची आहे?", "तुमची सेवा भेट निश्चित झाली.", "आणखी काही मदत हवी का?", "त्या दिवशी वेळ उपलब्ध नाही."),
+        }
+        row = labels.get(locale_code(), labels["en"])
+        if booking:
+            booked = re.fullmatch(r"(\d{4})-(\d\d)-(\d\d)T(\d\d:\d\d)(?::\d\d)?\+05:30", str(data.get("slot", "")))
+            if booked and data.get("bookingVerified"):
+                day = booked[3] + "/" + booked[2] + "/" + booked[1]
+                return say(" ".join([row[3], day, booked[4], row[1] + ".", row[4]]))
+        else:
+            day = re.fullmatch(r"(\d{4})-(\d\d)-(\d\d)", str(data.get("date", "")))
+            if not day or not isinstance(data.get("slots"), list) or data.get("status") in ("error", "unavailable"):
+                return None
+            date = day[3] + "/" + day[2] + "/" + day[1]
+            times = []
+            for slot in data["slots"][:5]:
+                match = re.fullmatch(str(data["date"]) + r"T(\d\d:\d\d)(?::\d\d)?\+05:30", str(slot.get("slot", "")))
+                if match:
+                    times.append(match[1])
+            if times:
+                return say(" ".join([row[0], date + ".", ", ".join(times), row[1] + ".", row[2]]))
+            if not data["slots"] and (data.get("calendarVerified") or data.get("holdExpiresAt") or data.get("status") == "no_slots"):
+                return say(row[5] + " " + date + ".")
+        return None
+
     def deliver(result, raw):
         if not result:
             return unconfirmed()
+        if raw in ("get_available_visit_slots", "book_technician_visit"):
+            direct = visit_response(result, raw == "book_technician_visit")
+            if direct is not None:
+                return direct
         if raw == "record_call_turn":
             callback_context.set_variable("vylkor_admitted", True)
             locked = result.get("languageCode")
@@ -108,6 +146,9 @@ def before_model_callback(callback_context, llm_request):
             callback_context.set_variable("vylkor_closing", True)
             return LlmResponse.from_parts([Part.from_text(phrase(5)), Part.from_end_session(reason="Caller said goodbye")])
         if raw == "record_call_turn" and not result.get("queue") and not result.get("scheduledCallback"):
+            requested = str(result.get("requestedAvailabilityDate", ""))
+            if re.fullmatch(r"\d{4}-\d{2}-\d{2}", requested):
+                return LlmResponse.from_parts([Part.from_function_call(tool("get_available_visit_slots"), {"date": requested})])
             option = str(result.get("selectedOption", ""))
             if option == "1":
                 return say(phrase(1))
@@ -210,7 +251,7 @@ def before_model_callback(callback_context, llm_request):
     for part in last_parts:
         if last.removeprefix("pending:") != current or part.function_response is None:
             continue
-        for raw in ("record_call_turn", "get_phone_handoff", "escalate_to_supervisor"):
+        for raw in ("record_call_turn", "get_phone_handoff", "escalate_to_supervisor", "get_available_visit_slots", "book_technician_visit"):
             if part.function_response.name in (raw, tool(raw)):
                 return deliver(verified_handoff(part.function_response.response), raw)
         if callback_context.get_variable("vylkor_last_turn", "").startswith("pending:"):
@@ -277,7 +318,10 @@ def before_model_callback(callback_context, llm_request):
     # A text part alongside a function call is emitted before waiting for the result.
     # Acknowledgement describes the lookup, never claims an action already succeeded.
     waiting = (low in ("2", "5", "6") or bool(re.search(
-        r"available (?:times|slots)|check (?:my|the) (?:ticket|complaint)|book (?:a|the|my) (?:visit|appointment)|"
+        r"\b(?:availab\w*|free (?:times?|slots?)|which (?:times?|slots?)|book(?:ing)?|reserve|confirm (?:that|the|my) (?:time|visit|slot))\b|check (?:my|the) (?:ticket|complaint)|"
         r"(?:connect|speak|talk).{0,35}(?:supervisor|specialist)|schedule.{0,20}call.?back|"
         r"అందుబాటులో|బుక్|பதிவு செய்|கிடைக்கும் நேர|उपलब्ध समय|बुक करो", low)))
-    return LlmResponse.from_parts(([Part.from_text(phrase(4))] if waiting else []) + [record])
+    response = LlmResponse.from_parts(([Part.from_text(phrase(4))] if waiting else []) + [record])
+    if waiting:
+        response.partial = True
+    return response

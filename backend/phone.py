@@ -10,7 +10,7 @@ import re
 import secrets
 import time
 import unicodedata
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from typing import Any, cast
 
 from fastapi import APIRouter, HTTPException, Request, Response
@@ -18,7 +18,7 @@ from fastapi import APIRouter, HTTPException, Request, Response
 from vylkor_mcp.common import IST
 
 from .callbacks import execute_voice_callback, due_for_phone
-from .phone_runtime import PhoneDesk, phone_lifespan
+from .phone_runtime import PhoneDesk, availability_date, phone_lifespan, preview_visit_slots
 from .field_data import settings
 from .guardrails import priority_declined, priority_kind
 from .operations import active_priority_followup
@@ -86,15 +86,26 @@ def closing_words(utterance: str, state: Doc) -> str:
 
 
 def private_transcript(text: str, prompt: str = "") -> str:
-    # A six-digit refund still needs the same deterministic routing as it does on the web.
+    text = text.strip()
+    service_dates = []
+    for candidate in re.finditer(r"(?<!\d)20\d{2}-\d{2}-\d{2}(?!\d)", text):
+        try:
+            date.fromisoformat(candidate[0])
+        except ValueError:
+            continue
+        service_dates.append(candidate.span())
+
+    # Preserve valid ISO service dates and money, while keeping pairing challenges private.
     def protect(match: re.Match[str]) -> str:
         left = text[: match.start()].rsplit(",", 1)[-1][-36:]
         right = text[match.end() :].split(",", 1)[0][:12]
         if CODE_CONTEXT.search(left):
             return "[private digits]"
+        if any(start <= match.start() and match.end() <= end for start, end in service_dates):
+            return match.group()
         return match.group() if MONEY_CONTEXT.search(left + right) else "[private digits]"
 
-    text = REDACT_CODE.sub(protect, text.strip())
+    text = REDACT_CODE.sub(protect, text)
     if CODE_CONTEXT.search(prompt + " " + text):
         digits = r"(?:zero|oh|one|two|three|four|five|six|seven|eight|nine)"
         text = re.sub(
@@ -422,6 +433,9 @@ class PhoneCall:
         ))
         local_now = datetime.now(IST)
         result["serviceTimeIST"] = local_now.isoformat(timespec="minutes")
+        current_caller: Doc = next((r for r in reversed(state["transcript"]) if r["speaker"] == "caller"), {})
+        if current_caller.get("id") == turn_key and (requested := availability_date(state, current_caller)):
+            result["requestedAvailabilityDate"] = requested.isoformat()
         if slot := visit_slot(utterance, local_now.date()):
             result["requestedSlotIST"] = slot
         if state.get("customerUid") and (state["status"] not in {"completed", "resolved", "supervisor", "escalated"} or active_priority_followup(state)):
@@ -480,7 +494,7 @@ class PhoneCall:
 
     async def action(self, name: str, args: Doc) -> Doc:
         doc = await self.start()
-        if name != "escalate_to_supervisor" and not doc.get("customerUid"):
+        if name not in {"escalate_to_supervisor", "get_available_visit_slots"} and not doc.get("customerUid"):
             raise DeskError("Verify this caller using the signed-in portal code first.", 403)
         if not self.turn or not any(
             t["speaker"] == "caller" and t["id"] == "cx-" + self.turn for t in doc["transcript"]
@@ -496,6 +510,8 @@ class PhoneCall:
             return self.handoff_view(doc)
         current_turn = next(t for t in doc["transcript"] if t["id"] == "cx-" + self.turn and t["speaker"] == "caller")
         if name == "get_available_visit_slots":
+            if not doc.get("customerUid"):
+                return await preview_visit_slots(self.desk.store, self.sid, doc, current_turn)
             result = await self.desk.available_visit_slots(self.sid, args["date"], current_turn["id"], current_turn["text"])
             return voice_facts(result)
         if name == "book_service_visit":

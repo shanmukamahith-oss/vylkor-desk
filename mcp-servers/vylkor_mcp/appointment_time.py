@@ -2,6 +2,7 @@
 from calendar import day_name, month_abbr, month_name
 from datetime import date, datetime, time, timedelta
 import re
+import unicodedata
 
 from .common import IST, slot_time
 
@@ -106,7 +107,18 @@ def visit_slot(line: str, today: date | None = None) -> str | None:
         return None
     text = re.sub(r"([ap])\s*\.\s*m\b\.?", r"\1m", text)
     clocks = list(re.finditer(r"(?<![\d:-])\b(\d{1,2})(?::(\d\d))?\s*(am|pm|baje|mani)?(?![\d:-])", text))
-    for clock in reversed(clocks):
+    choices: set[tuple[int, int]] = set()
+    for clock in clocks:
+        # In Indic ASR, a combining vowel mark before a model digit creates a regex word boundary.
+        preceding = text[clock.start() - 1] if clock.start() else ""
+        if preceding and (preceding.isalnum() or unicodedata.category(preceding).startswith("M")):
+            continue
+        # A bare room, model or ticket number is not a service time.
+        if not (clock[2] or clock[3]) and re.search(
+            r"(?:\b(?:model|room|version|reference|ticket|number|code|unit|floor|option)|मॉडल|कक्ष|मॉडल नंबर|మోడల్|గది|மாடல்|அறை)\s*#?\s*$",
+            text[:clock.start()],
+        ):
+            continue
         hour, minute, mark = int(clock[1]), int(clock[2] or 0), (clock[3] or "").replace(".", "")
         if not mark or mark in {"baje", "mani"}:
             if re.search(r"morning|subah|kaalai|सुबह|காலை|ఉదయం|పొద్దు|ఉదయాన్న|poddu|udayam", text):
@@ -120,5 +132,8 @@ def visit_slot(line: str, today: date | None = None) -> str | None:
                 continue
             hour = hour % 12 + (12 if mark == "pm" else 0)
         if hour <= 23 and minute <= 59:
-            return datetime.combine(day, time(hour, minute), IST).isoformat()
+            choices.add((hour, minute))
+    if len(choices) == 1:
+        hour, minute = choices.pop()
+        return datetime.combine(day, time(hour, minute), IST).isoformat()
     return None

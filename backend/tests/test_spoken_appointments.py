@@ -58,3 +58,15 @@ def test_appliance_aliases_at_schema_boundary(label, canonical):
     from vylkor_mcp import validated
     args = validated("book_service_visit", {"slot":"2099-01-01 10:00", "appliance":label}, "session")
     assert args["slot"] == "2099-01-01T10:00:00+05:30" and args["appliance"] == canonical
+
+
+@pytest.mark.parametrize("ending", ["Model E4", "Room 3", "Ticket #11", "வி3", "వి3", "वी३", "మోడల్ 12"])
+def test_reference_digits_cannot_retime_an_appointment(ending):
+    assert visit_slot(f"Friday, December 18 morning 10:00. {ending}.", date(2026, 12, 13)) == "2026-12-18T10:00:00+05:30"
+    assert visit_slot(f"Friday, December 18 morning. {ending}.", date(2026, 12, 13)) is None
+
+
+@pytest.mark.parametrize("line", ["Book Friday at 10am and 11am", "Friday morning 9:00, 10:00",
+                                  "Friday morning 10 and 11:30"])
+def test_conflicting_service_times_need_a_selection(line):
+    assert visit_slot(line, date(2026, 12, 13)) is None

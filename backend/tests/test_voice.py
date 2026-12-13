@@ -469,3 +469,35 @@ async def test_verified_native_recap_retries_only_speech_and_acknowledges_once(b
     log = capsys.readouterr().out
     assert '"foreignScripts": ["LATIN"]' in log and '"foreignScripts": ["GUJARATI"]' in log
     assert "tomorrow" not in log and "કરવામાં" not in log and "calendar-private" not in log
+
+
+@pytest.mark.parametrize(("lang","native_request","morning","evening","day"), [
+    ("hi", "अब हिंदी में बात कीजिए। सोमवार इक्कीस दिसंबर को सुबह एसी की जांच के लिए कौन से समय उपलब्ध हैं?", "सुबह नौ बजे", "शाम ५:३० बजे","दिसंबर"),
+    ("te", "తెలుగులో మాట్లాడండి. సోమవారం ఉదయం ఏ సమయాలు ఖాళీగా ఉన్నాయి?", "ఉదయం తొమ్మిది గంటలకు", "సాయంత్రం ౫:౩౦ గంటలకు","డిసెంబరు"),
+    ("ta", "தமிழில் பேசுங்கள். திங்கட்கிழமை எந்த நேரங்கள் காலியாக உள்ளன?", "காலை ஒன்பது மணிக்கு", "மாலை ௫:௩௦ மணிக்கு","டிசம்பர்")])
+async def test_available_slots_use_native_clocks_and_preserve_exact_provider_slots(bridge,lang,native_request,morning,evening,day):
+    from datetime import datetime
+    await heard(bridge,native_request)
+    bridge.turn.observed_at=datetime.fromisoformat("2026-12-13T18:30:00+05:30")
+    slots=[{"slot":"2026-12-21T09:00:00+05:30","localTime":"9:00 AM"},
+           {"slot":"2026-12-21T17:30:00+05:30","localTime":"5:30 PM"}]
+    bridge.service.available_visit_slots.return_value={"date":"2026-12-21","status":"available","slots":slots,"success":True}
+    await bridge.handle(invoke("get_available_visit_slots", date="2026-12-21"))
+    await settle(bridge)
+    payload=bridge.live.send_tool_response.await_args.kwargs["function_responses"][0].response
+    assert [row["slot"] for row in payload["slots"]] == [row["slot"] for row in slots]
+    assert [row["localTime"] for row in payload["slots"]] == [morning,evening]
+    assert all(day in row["spokenDate"] for row in payload["slots"])
+    assert slots[0]["localTime"] == "9:00 AM" and not payload.get("bookingVerified")
+    assert voice.phrases.script_issue(morning+" AM",lang)=="foreign_script"
+    assert not voice.phrases.script_issue(morning,lang)
+
+
+def test_hindi_callback_time_keeps_the_corrected_slot_without_latin_markers():
+    from datetime import datetime
+    actual = "2026-12-13T21:15:00+05:30"
+    payload = voice.Bridge.model_result({"success":True, "status":"scheduled", "slot":actual,
+        "localTime":"09:15 PM IST", "localDate":"13 December 2026", "localDay":"today"}, "hi",
+        datetime.fromisoformat("2026-12-13T18:30:00+05:30"))
+    assert payload["slot"] == actual and payload["localTime"] == "रात ९:१५ बजे" and payload["localDay"] == "आज"
+    assert not voice.phrases.script_issue(payload["localDay"]+" "+payload["localTime"],"hi")

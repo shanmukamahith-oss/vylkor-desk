@@ -48,12 +48,40 @@ def appointment_readback(result: Doc, name: str, lang: str, now: datetime) -> st
         return ""
     if date < now.astimezone(IST):
         return ""
-    relative, months, hours, periods, digits, template, email_phrase = SPEECH[lang]
+    day, period, hour = native_date_time(date, lang, now)
+    template, email_phrase = SPEECH[lang][-2:]
+    text = template.format(day=day, hour=hour, period=period)
+    return text + (email_phrase if result.get("customerEmailSent") is True else "")
+
+
+def native_date_time(date: datetime, lang: str, now: datetime) -> tuple[str, str, str]:
+    relative, months, hours, periods, digits, _, _ = SPEECH[lang]
     distance = (date.date() - now.astimezone(IST).date()).days
     numbers = str.maketrans("0123456789", digits)
     day = relative[distance] if 0 <= distance < len(relative) else f"{months.split()[date.month - 1]} {str(date.day).translate(numbers)}"
     h = date.hour
     period = periods[3 if h < 5 or h >= 20 else 0 if h < 12 else 1 if h < 16 else 2]
     hour = hours.split()[(h - 1) % 12] if not date.minute else f"{h % 12 or 12}:{date.minute:02d}".translate(numbers)
-    text = template.format(day=day, hour=hour, period=period)
-    return text + (email_phrase if result.get("customerEmailSent") is True else "")
+    return day, period, hour
+
+
+def localize_appointment_times(payload: Doc, lang: str, now: datetime) -> None:
+    """Attach spoken clocks to the model's copy. Keep provider slot IDs unmodified."""
+    if lang not in SPEECH:
+        return
+    suffix = {"hi":"बजे", "te":"గంటలకు", "ta":"மணிக்கு", "kn":"ಗಂಟೆಗೆ"}[lang]
+    rows = list(payload.get("slots", []))
+    if payload.get("slot") and payload.get("status") == "scheduled":
+        rows.append(payload)
+    for row in rows:
+        try:
+            value = datetime.fromisoformat(row["slot"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if value.tzinfo is None:
+            continue
+        day, period, hour = native_date_time(value.astimezone(IST), lang, now)
+        row.update(localTime=f"{period} {hour} {suffix}", spokenDate=day)
+        if row is payload:
+            row["localDay"] = day
+            row["localDate"] = value.astimezone(IST).date().isoformat()

@@ -381,3 +381,37 @@ async def test_declining_the_visit_itself_is_still_respected(desk, utterance):
     with pytest.raises(DeskError, match="needs a request"):
         await desk.book_requested_visit(sid, {"appliance":"fan"}, "refused", utterance)
     assert not (await desk.store.get(sid))["actions"]
+
+
+async def test_full_telugu_booking_turn_preserves_offered_hour_and_fault_snapshot(desk, monkeypatch):
+    from datetime import datetime
+    from unittest.mock import AsyncMock
+    from vylkor_mcp.common import IST
+
+    class RecordedClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 12, 13, 18, 55, tzinfo=IST).astimezone(tz)
+
+    monkeypatch.setattr("backend.service.datetime", RecordedClock)
+    sid = (await desk.create(customer_profile=PROFILE))["id"]
+    text = ("తెలుగులో మాట్లాడండి. నా ఏసీకి శుక్రవారం, డిసెంబర్ 18వ తేదీ ఉదయం 10:00 గంటలకు టెక్నీషియన్ సందర్శన "
+            "బుక్ చేయండి. ఇది వి3 పరీక్ష కోసం మాత్రమే, ఇంటికి రావాల్సిన అవసరం లేదు.")
+    twin = {"deviceId":"QA-collector", "appliance":"AC", "faultCodes":["E4"], "voltageV":231,
+            "powerWatts":42, "coilTempC":29, "observedAt":"2026-12-13T13:22:35Z"}
+    slot = "2026-12-18T10:00:00+05:30"
+    def arrange(doc):
+        doc["_iotDevice"] = twin
+        doc["_availableVisits"] = {"date":"2026-12-18", "holdExpiresAt":"2026-12-13T13:35:00+00:00",
+            "slots":[{"slot":"2026-12-18T09:00:00+05:30"}, {"slot":slot}]}
+        doc["transcript"] += [
+            {"id":"offer", "speaker":"agent", "time":"2026-12-13T13:23:01Z", "text":
+                "For Friday morning, December 18th, the available technician visit times are 9:00 AM and 10:00 AM. Which slot would you prefer?"},
+            {"id":"customer-choice", "speaker":"caller", "time":"2026-12-13T13:25:06Z", "text":text}]
+    await desk.store.update(sid, arrange)
+    invoke = AsyncMock(return_value={"success":True})
+    monkeypatch.setattr(desk, "invoke", invoke)
+    await desk.book_requested_visit(sid, {"appliance":"AC"}, "customer-choice", text)
+    invoke.assert_awaited_once_with(sid, "book_service_visit", {"appliance":"AC", "slot":slot}, call_id="customer-choice-book_service_visit")
+    offer = (await desk.store.get(sid))["_visitOffer"]
+    assert offer["authorizedTurn"] == "customer-choice" and offer["iotDevice"] == twin

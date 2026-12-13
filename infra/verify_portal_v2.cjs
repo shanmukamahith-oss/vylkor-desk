@@ -81,6 +81,7 @@ function serverHandler(req, res) {
     if (p === '/api/auth/logout') {
       res.setHeader('set-cookie','fixture-role=; Max-Age=0; Path=/; SameSite=Lax');return json({signedOut:true})
     }
+    if (p === '/api/profile/reverse-geocode') return json({address:{},source:'Controlled geolocation fixture'})
     if (p === '/api/profile') {fixture.profile=body;return json(fixture.profile)}
     if (p === '/api/callbacks') {const c={...body,owner:role,id:'callback-fixture',status:'scheduled'};fixture.callbacks=[c];broadcast();return json(c)}
     const cb=fixture.callbacks[0]
@@ -182,10 +183,16 @@ async function main() {
     await heading(p,'Service desk').waitFor()
     assert.equal(await heading(p,'Admin Control Center').count(),0)
     await nav(p,'My profile')
+    await customer.context.grantPermissions(['geolocation','microphone'],{origin})
+    await customer.context.setGeolocation({latitude:28.6139,longitude:77.2090})
+    await button(p,'Detect my location').click()
+    await p.getByRole('button',{name:'Remove location pin'}).waitFor()
+    assert.equal(new URL(await p.locator('a[href*="maps/search"]').getAttribute('href')).searchParams.get('query'),'28.6139,77.209')
     await p.getByLabel('Country calling code').selectOption('+91')
     await p.getByRole('textbox',{name:'Mobile phone number'}).fill('8'.repeat(10))
     await button(p,'Save profile').click();await heading(p,'Service desk').waitFor()
     assert.equal(fixture.profile.phone,'+91'+'8'.repeat(10))
+    assert.deepEqual(fixture.profile.location,{lat:28.6139,lng:77.209})
     await nav(p,'My profile')
     await p.getByLabel('Country calling code').selectOption('+1')
     await p.getByRole('textbox',{name:'Mobile phone number'}).fill('2025550104')
@@ -302,7 +309,7 @@ async function main() {
     await history.context.close()
     assert.deepEqual(errors,[]);assert.deepEqual(external,[])
     console.log(JSON.stringify({result:'PASS',browser:browser.version(),origin:'loopback fixture',productionRequests:0,
-      coverage:['customer-role navigation','US and India profile normalization','mobile width','IST scheduling','reschedule',
+      coverage:['customer-role navigation','US and India profile normalization','controlled browser GPS detection and map pin persistence','mobile width','IST scheduling','reschedule',
         'Firestore-event projection into ring dialog','email deep link, user-initiated answer, permission/autoplay/hidden/anonymous fallback and automatic ready-email answer','seven menu frames',
         'active-call logout and anonymous refresh','ticket OTP display','four technician stages','OTP failure and cost closure',
         'restricted technician inbox','email-only staff replies and customer history','admin settings, staff, QA and ring','Zendesk failover badge']},null,2))

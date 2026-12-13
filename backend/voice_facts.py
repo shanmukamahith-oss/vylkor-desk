@@ -3,6 +3,7 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from .storage import Doc
+from .visit_voice import localize_appointment_times
 
 
 def error_reason(detail: str) -> str:
@@ -28,7 +29,7 @@ def error_reason(detail: str) -> str:
     return "operation_unverified"
 
 
-def voice_facts(result: Doc) -> Doc:
+def voice_facts(result: Doc, language: str = "", observed_at: datetime | None = None) -> Doc:
     if result.get("contactMode") == "priority_follow_up" or result.get("priority") == "urgent" and result.get("reference"):
         target = result.get("target") or ("specialist" if result.get("reason") == "TECHNICAL_SPECIALIST" else "supervisor")
         return {"status": "ok", "reference": result.get("reference"), "target": target,
@@ -70,4 +71,6 @@ def voice_facts(result: Doc) -> Doc:
                               for row in result["sources"][:3] if isinstance(row, dict)]
     if result.get("name") in {"get_warranty", "search_sop"} and result.get("answer"):
         payload["answer"] = result["answer"]
+    if language and observed_at:
+        localize_appointment_times(payload, language, observed_at)
     return payload

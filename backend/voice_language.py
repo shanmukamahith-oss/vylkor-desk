@@ -59,7 +59,7 @@ STRICT_NAMES = {"te": "Telugu", "hi": "Hindi", "ta": "Tamil", "kn": "Kannada"}
 FOREIGN_JARGON = re.compile(
     r"priority follow.up alert accepted|escalation accepted|ప్రాధాన్యత\s*అనుసరణ\s*హెచ్చరిక|"
     r"अनुवर्ती अलर्ट स्वीकार|பின்தொடர்தல் எச்சரிக்கை|ಅನುಸರಣಾ ಎಚ್ಚರಿಕೆ", re.I)
-IDENTIFIERS = re.compile(r"(?<![A-Za-z])(?:[A-Z]{1,8}-[A-Z0-9-]+|AC|TV|LED|GPS|IST|AM|PM|Vylkor(?: Desk)?|Google|Gmail)(?![A-Za-z])", re.I)
+IDENTIFIERS = re.compile(r"(?<![A-Za-z])(?:[A-Z]{1,8}-[A-Z0-9-]+|AC|TV|LED|GPS|Vylkor(?: Desk)?|Google|Gmail)(?![A-Za-z])", re.I)
 UNFINISHED = re.compile(
     r"^(?:(?:uh|um|erm|hmm|ah|well|actually|okay)[,. ]*)*"
     r"(?:can you help (?:me )?to|could you (?:help (?:me )?to)?|can you|i (?:would like|want|need) to|"

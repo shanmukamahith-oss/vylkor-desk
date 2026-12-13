@@ -49,6 +49,7 @@ CUSTOMER_TOOLS = {"get_available_visit_slots", "book_service_visit", "escalate_t
 VOICE_POLICY = (
     "Respond in your own words in one to three short sentences. Do not read tool JSON or describe your process. "
     "If a caller asks which times are free, call get_available_visit_slots for their date, and offer only the returned times. "
+    "For localized availability, speak the returned localTime in the selected language and use spokenDate. "
     "When the caller chooses a returned time, call book_service_visit immediately, reusing the selected slot. "
     "Do not speculate about availability or offer to contact staff after a failed booking. "
     "For an affirmative urgent staff request or mandatory safety/refund escalation, call escalate_to_supervisor "
@@ -407,7 +408,7 @@ class Bridge:
             return
         turn.fallback_sent = True
         await self.send_context("Use these verified results for the caller's last request. Respond once in your own words; "
-                                "do not repeat an executed action. " + json.dumps(self.model_result(result), ensure_ascii=False))
+                                "do not repeat an executed action. " + json.dumps(self.model_result(result, self.strict_language(), turn.observed_at), ensure_ascii=False))
 
     def next_turn(self) -> CallerTurn:
         self.abandon_unheard()
@@ -619,7 +620,7 @@ class Bridge:
             if self.closed or call_id in self.cancelled:
                 continue
             payload: Doc = ({"status": "ok", "customerReadback": turn.appointment_readback}
-                       if result.get("customerReadback") else self.model_result(result))
+                       if result.get("customerReadback") else self.model_result(result, self.strict_language(), turn.observed_at))
             recap = appointment_readback(payload, name, self.strict_language(), turn.observed_at)
             if recap:
                 turn.appointment_readback = recap

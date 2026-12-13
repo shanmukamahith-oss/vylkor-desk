@@ -48,7 +48,7 @@ class Context:
         return [Part(text="Is the compressor running?")]
 
     def remove_variable(self, name):
-        self.state.pop(name, None)
+        del self.state[name]  # The CES callback sandbox raises KeyError for missing variable names.
 
     def get_variable(self, name, default):
         return self.state.get(name, default)

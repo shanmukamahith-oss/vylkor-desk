@@ -223,7 +223,8 @@ def before_model_callback(callback_context, llm_request):
     if not current or current == last:
         return continue_with_model()
     callback_context.set_variable("vylkor_last_turn", current)
-    callback_context.remove_variable("vylkor_speech_hint")
+    if callback_context.get_variable("vylkor_speech_hint", ""):
+        callback_context.remove_variable("vylkor_speech_hint")
 
     if callback_context.get_variable("vylkor_closing", False):
         return LlmResponse.from_parts([])

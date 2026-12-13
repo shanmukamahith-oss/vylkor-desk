@@ -116,7 +116,7 @@ class PcmPlayback extends AudioWorkletProcessor {
     super()
     this.ring = new Int16Array(24000 * 32)
     this.rate = 24000
-    this.targetMs = 70
+    this.targetMs = 100
     this.generation = 0
     this.reset()
     this.port.onmessage = ({data}) => {
@@ -133,7 +133,8 @@ class PcmPlayback extends AudioWorkletProcessor {
       }
       if (data.end) {
         this.ended = true
-        this.starvedAt = -1
+        // A queued final packet can still contain speech after a measured mid-turn gap.
+        if (!this.available) this.starvedAt = -1
         if (!this.available && !this.playing) this.port.postMessage({idle: true})
         return
       }
@@ -148,17 +149,12 @@ class PcmPlayback extends AudioWorkletProcessor {
         return
       }
       if (this.starvedAt >= 0) {
-        const gapMs = Math.max(0, Math.round((currentFrame - this.starvedAt) * 1000 / sampleRate))
-        if (gapMs > 0) {
-          this.targetMs = Math.min(100, Math.max(this.targetMs + 5, 70 + gapMs))
-          this.port.postMessage({underrunMs: gapMs, targetMs: this.targetMs})
-        }
-        this.starvedAt = -1
+        this.targetMs = 100
       }
       // Adapt to variation between packet delivery and its encoded sample duration.
       if (this.available && this.lastArrival !== null && this.lastGeneration === this.generation) {
         const jitter = Math.max(0, (currentFrame - this.lastArrival) * 1000 / sampleRate - this.lastDurationMs)
-        this.targetMs = Math.min(100, Math.max(70, this.targetMs * .95 + (70 + jitter) * .05))
+        this.targetMs = Math.min(100, Math.max(90, this.targetMs * .97 + (90 + jitter) * .03))
       }
       this.lastArrival = currentFrame
       this.lastDurationMs = incoming.length * 1000 / rate
@@ -176,6 +172,7 @@ class PcmPlayback extends AudioWorkletProcessor {
     this.head = 0
     this.available = 0
     this.fraction = 0
+    this.edgeGain = 1
     this.playing = false
     this.firstFrame = 0
     this.lastArrival = null
@@ -190,9 +187,23 @@ class PcmPlayback extends AudioWorkletProcessor {
       this.flushed = 0
       return true
     }
-    if (!this.playing && this.available &&
-        (this.ended || this.available >= this.rate * this.targetMs / 1000 || currentFrame - this.firstFrame >= sampleRate * (this.targetMs + 10) / 1000)) {
-      this.playing = true
+    if (!this.playing && this.available) {
+      const bufferedMs = this.available * 1000 / this.rate
+      const waitedMs = (currentFrame - this.firstFrame) * 1000 / sampleRate
+      const recovering = this.starvedAt >= 0
+      // One large first packet can satisfy the PCM threshold immediately. Keep a
+      // short clock reserve so a later 20–30ms burst does not drain the speaker.
+      const primed = recovering ? bufferedMs >= 40 || waitedMs >= 16 :
+        bufferedMs >= this.targetMs && waitedMs >= 35
+      if (this.ended || primed || waitedMs >= 140) {
+        this.playing = true
+        if (recovering) {
+          const gapMs = Math.round((currentFrame - this.starvedAt) * 1000 / sampleRate)
+          this.port.postMessage({underrunMs: gapMs, targetMs: this.targetMs})
+          this.starvedAt = -1
+          this.edgeGain = 0
+        }
+      }
     }
     if (!this.playing) return true
     for (let i = 0; i < out.length; i++) {
@@ -204,7 +215,11 @@ class PcmPlayback extends AudioWorkletProcessor {
       }
       const a = this.ring[this.head]
       const b = this.available > 1 ? this.ring[(this.head + 1) % this.ring.length] : a
-      out[i] = (a + (b - a) * this.fraction) / 32768
+      // Ease the last two milliseconds and restart smoothly after an actual
+      // late packet. Consecutive buffered packets retain their normal gain.
+      const gain = Math.min(1, this.available / (this.rate * .002))
+      this.edgeGain = Math.min(gain, this.edgeGain + 1 / (sampleRate * .002))
+      out[i] = (a + (b - a) * this.fraction) * this.edgeGain / 32768
       this.fraction += this.rate / sampleRate
       const step = Math.min(this.available, Math.floor(this.fraction))
       this.fraction -= step

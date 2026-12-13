@@ -5,7 +5,9 @@ import asyncio
 import copy
 import os
 from collections import Counter
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator, Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from functools import cached_property
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Protocol, cast
@@ -19,6 +21,21 @@ Change = Callable[[Doc], None]
 FIELDS = ("calls", "completed", "knownOutcomes", "fixed", "latencySum", "latencyCount")
 RESOURCE_COLLECTIONS = {"vylkor_staff_updates", "vylkor_urgent_email_routes", "tickets", "bookings", "vylkor_dispatch_slots", "appliances", "appliance_diagnostics",
                         "vylkor_admin", "vylkor_resolutions", "vylkor_staff", "scheduled_callbacks", "users", "vylkor_phone_activity", "vylkor_phone_codes", "vylkor_geocode_limits"}
+
+
+# Scoped to one customer scheduling request. A successful provider call never
+# relies on a cached read alone: Firestore must accept the exact version claim.
+_callback_versions: ContextVar[dict[tuple[int, str], tuple[Doc, datetime]] | None] = ContextVar(
+    "callback_versions", default=None)
+
+
+@contextmanager
+def callback_journal() -> Iterator[None]:
+    token = _callback_versions.set({})
+    try:
+        yield
+    finally:
+        _callback_versions.reset(token)
 
 
 def now() -> str:
@@ -348,6 +365,15 @@ class FirestoreStore:
             raise ValueError("Unknown resource collection.")
         from google.cloud import firestore
         ref = self.client.collection(collection).document(key)
+        versions = _callback_versions.get() if collection == "scheduled_callbacks" else None
+        if versions is not None:
+            version_key = (id(self), key)
+            known = versions.pop(version_key, None)
+            accepted = await asyncio.to_thread(self._write_callback, ref, change, known)
+            if accepted is not None:
+                row, version = accepted
+                versions[version_key] = (copy.deepcopy(row), version)
+                return row
         def commit(transaction: Any) -> Doc:
             snapshot = ref.get(transaction=transaction)
             current = (snapshot.to_dict() or {}) if snapshot.exists else {}
@@ -361,6 +387,42 @@ class FirestoreStore:
             return result
 
         return cast(Doc, await asyncio.to_thread(firestore.transactional(commit), self.client.transaction()))
+
+    def _write_callback(self, ref: Any, change: Change, known: tuple[Doc, datetime] | None) -> tuple[Doc, datetime] | None:
+        """Replace the extra begin/read RPCs with an update-time precondition on this one document."""
+        from google.api_core.exceptions import Aborted, AlreadyExists, FailedPrecondition, NotFound
+        from google.cloud import firestore
+
+        if known is None:
+            snap = ref.get()
+            current, version = snap.to_dict() or {}, snap.update_time
+        else:
+            current, version = known
+        updated = copy.deepcopy(current)
+        try:
+            change(updated)
+        except Exception:
+            if known is None:
+                raise
+            # An older version cannot authorize a rejection either. Retry in the transaction.
+            return None
+        if updated == current:
+            if known is not None:
+                return None  # Validate an apparent no-op against the live document.
+            if version is None:
+                raise KeyError(ref.id)
+            return updated, version
+        try:
+            if version is None:
+                written = ref.create(updated)
+            else:
+                patch = {self.client.field_path(k): v for k, v in updated.items() if k not in current or current[k] != v}
+                patch.update({self.client.field_path(k): firestore.DELETE_FIELD for k in current.keys() - updated.keys()})
+                written = ref.update(patch, option=self.client.write_option(last_update_time=version))
+            return updated, written.update_time
+        except (Aborted, AlreadyExists, FailedPrecondition, NotFound):
+            # A concurrent reschedule or task won. Re-evaluate the original claim on the latest row.
+            return None
 
     async def record_booking(self, booking: Doc) -> None:
         from google.cloud import firestore

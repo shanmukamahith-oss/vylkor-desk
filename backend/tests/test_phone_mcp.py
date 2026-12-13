@@ -174,6 +174,9 @@ async def test_voice_and_phone_transcript_policy_agree(utterance, expected_queue
 @pytest.mark.parametrize("words,expected", [
     ("Thank you for the help, I appreciate it, bye.", True),
     ("No, nothing else, thanks.", True), ("That’s all for today.", True),
+    ("I have no further questions. Goodbye.", True), ("No further questions for today, thanks.", True),
+    ("I have no further questions about that. Can I book a visit?", False),
+    ("I have no further questions. Goodbye, but first check my ticket.", False),
     ("Dhanyavaad!", True), ("நன்றி!", True), ("धन्यवाद", True),
     ("Thanks, but the AC is still leaking.", False), ("Thanks! Where can I find the ticket?", False),
     ("Could you say goodbye to the technician for me?", False), ("Goodbye for now, but first check my ticket", False),

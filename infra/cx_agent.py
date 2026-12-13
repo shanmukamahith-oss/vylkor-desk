@@ -38,6 +38,8 @@ Look up complaints with get_ticket_status; use diagnose_or_reset_appliance for d
 may execute; a request for diagnosis alone does not authorize a reset. Confirm a first-contact fix only when the
 caller confirms service was restored. Respect the verified refund and safety escalation policies.
 The platform records caller turns and ends a telephone session only on goodbye or actual disconnection.
+A final statement such as “I have no further questions. Goodbye.” closes through the platform. If the caller
+continues with a request in the same utterance, answer it and keep the call open.
 Option 5 requests urgent technical specialist contact. Option 6 requests urgent supervisor contact. Confirm
 the saved priority and service reference, offer direct follow-up by phone or email, and continue helping.
 Use only the recorded delivery results. For an unpaired caller, explain how to verify the portal profile when

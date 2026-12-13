@@ -21,7 +21,7 @@ from .cloud_auth import adc_token
 from .customer_auth import Input, mac, opened, signed
 from .field_data import CALLBACKS, doc_read, effect, rows, settings
 from .operations import active_priority_followup
-from .storage import Doc, Store, now
+from .storage import Doc, Store, callback_journal, now
 from pydantic import Field
 
 if TYPE_CHECKING:
@@ -328,7 +328,8 @@ async def schedule(store: Store, uid: str, body: Appointment, *, defer_notice: b
         row.update(inputs, id=i, customerUid=uid, customerName=profile["name"], email=profile["email"],
                    phone=profile["phone"], generation=1, status="scheduled", createdAt=now(), updatedAt=now(), _request=inputs,
                    _namedProvision=bool(os.getenv("VYLKOR_FCR_TASK_QUEUE")))
-    return await provision(store, await store.resource(CALLBACKS, i, reserve), defer_notice=defer_notice)
+    with callback_journal():
+        return await provision(store, await store.resource(CALLBACKS, i, reserve), defer_notice=defer_notice)
 
 
 class AppointmentNotProvisioned(HTTPException):
@@ -361,7 +362,8 @@ async def reschedule(store: Store, uid: str, i: str, slot: str, *, defer_notice:
                    _namedProvision=bool(os.getenv("VYLKOR_FCR_TASK_QUEUE")))
         for key in ("calendarUrl","sessionId","answerChannel"):
             row.pop(key,None)
-    return await provision(store, await store.resource(CALLBACKS, i, move), defer_notice=defer_notice)
+    with callback_journal():
+        return await provision(store, await store.resource(CALLBACKS, i, move), defer_notice=defer_notice)
 
 
 async def ring(store: Store, i: str, generation: int | None) -> Doc:

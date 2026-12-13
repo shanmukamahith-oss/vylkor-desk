@@ -19,7 +19,8 @@ for name in tracked:
         continue
     path = Path(name)
     if (path.parent in (Path("backend"), Path("mcp-servers/vylkor_mcp")) and path.suffix == ".py"
-        or path.parent == Path("frontend/src") and path.suffix in {".ts", ".tsx", ".css"}):
+        or path.parent == Path("frontend/src") and path.suffix in {".ts", ".tsx", ".css"}
+        or path.parent == Path("frontend/src/iot") and path.suffix in {".ts", ".tsx", ".css", ".ino", ".java"}):
         paths.add(name)
 with tarfile.open(sys.argv[1], "w:gz") as out:
     for name in sorted(paths):

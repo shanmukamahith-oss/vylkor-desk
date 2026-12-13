@@ -307,6 +307,14 @@ class LiveTools:
             created = await self.gateway.workspace("POST", DOCS, body={"title": title})
             doc_id = resource_id(created, "documentId")
             text = service_outcome or args["summary"]
+        device = (self.context.get("_visitOffer") or {}).get("iotDevice") or {}
+        if args.get("slot") and device.get("appliance") == args.get("appliance"):
+            # Service documents can be link-shared. Include technical evidence without custom room/model labels.
+            readings = [f"{device[k]} {unit}" for k, unit in (("powerWatts","W"), ("coilTempC","°C coil"), ("voltageV","V")) if k in device]
+            if codes := device.get("faultCodes"):
+                readings.append("Fault codes " + ", ".join(codes))
+            if readings:
+                text += "\nDevice telemetry (" + device["source"] + ", " + str(device["observedAt"]) + "): " + ", ".join(readings)
         url = f"{DOCS}/{path_id(doc_id)}"
         try:
             await self.gateway.workspace("POST", f"{url}:batchUpdate",

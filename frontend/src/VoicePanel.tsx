@@ -32,7 +32,7 @@ type Created = Session & { accessToken: string };
 import Hotline from "./Hotline";
 
 export type VoicePanelControls = {
-  start: () => void; answer: (id: string, audio?: ReturnType<typeof unlockCallAudio>) => void; stop: () => void;
+  start: (deviceId?: string) => void; answer: (id: string, audio?: ReturnType<typeof unlockCallAudio>) => void; stop: () => void;
 };
 const states: Record<VoiceState, string> = {
   closed: "Ready to call",
@@ -200,9 +200,9 @@ export function VoicePanel({
     void connect();
     return stop;
   }, [access, uid]);
-  async function getCall(callbackId?: string, signal?: AbortSignal): Promise<Access> {
+  async function getCall(callbackId?: string, signal?: AbortSignal, deviceId?: string): Promise<Access> {
     if (creating.current) return creating.current;
-    if (!callbackId && credentials.current && !current.current) {
+    if (!callbackId && !deviceId && credentials.current && !current.current) {
       const c = credentials.current;
       try {
         accept(await request<Session>(sessionUrl(c.id), { token: c.token }));
@@ -212,7 +212,7 @@ export function VoicePanel({
       }
     }
     if (
-      !callbackId &&
+      !callbackId && !deviceId &&
       credentials.current &&
       current.current &&
       current.current.id !== endedCall.current &&
@@ -222,7 +222,7 @@ export function VoicePanel({
       return credentials.current;
     const endpoint = callbackId ? "/api/callbacks/" + encodeURIComponent(callbackId) + "/answer" : "/api/sessions";
     creating.current = request<Created>(endpoint, {
-      data: callbackId ? {} : { dialect }, signal,
+      data: callbackId ? {} : { dialect, ...(deviceId ? {deviceId} : {}) }, signal,
     }).then((next) => {
       if (!mounted.current || signal?.aborted) throw new Error("The call panel has closed.");
       const c = { id: next.id, token: next.accessToken };
@@ -245,10 +245,10 @@ export function VoicePanel({
       creating.current = null;
     }
   }
-  async function startCall(callbackId?: string, readyAudio?: ReturnType<typeof unlockCallAudio>) {
+  async function startCall(callbackId?: string, readyAudio?: ReturnType<typeof unlockCallAudio>, deviceId?: string) {
     if (starting.current || connection.current || sending.current) {
       if (readyAudio) void readyAudio.context.close().catch(() => {});
-      if (callbackId) setError("Finish the current interaction before joining another call.");
+      if (callbackId || deviceId) setError("Finish the current interaction before joining another call.");
       return;
     }
     starting.current = true;
@@ -275,7 +275,7 @@ export function VoicePanel({
       unlocked = readyAudio ?? unlockCallAudio(); // The browser gesture is still active here, before any network request.
       await unlocked.resumed;
       if (!still()) { await unlocked.context.close(); return; }
-      const c = await getCall(callbackId, ctl.signal);
+      const c = await getCall(callbackId, ctl.signal, deviceId);
       if (!still()) {
         await unlocked.context.close();
         return;
@@ -353,7 +353,7 @@ export function VoicePanel({
     }
   }
   useImperativeHandle(ref, () => ({
-    start: () => void startCall(),
+    start: deviceId => void startCall(undefined, undefined, deviceId),
     answer: (id, audio) => void startCall(id, audio),
     stop: stopCall,
   }));

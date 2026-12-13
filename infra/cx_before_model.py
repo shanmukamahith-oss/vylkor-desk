@@ -192,7 +192,7 @@ def before_model_callback(callback_context, llm_request):
         if raw == "record_call_turn" and llm_request.config is not None:
             # Minimize the published schema sent to the model after a definitive receipt.
             if result.get("verifiedAccount") is False:
-                for private in ("book_technician_visit", "get_ticket_status", "diagnose_or_reset_appliance",
+                for private in ("book_technician_visit", "get_ticket_status", "diagnose_or_reset_appliance", "send_appliance_remote_command",
                                 "record_first_contact_fix", "schedule_callback", "create_ticket", "get_available_visit_slots"):
                     llm_request.config.hide_tool(tool(private))
             if result.get("announcePriority") or result.get("callbackReceipt"):

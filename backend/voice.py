@@ -44,7 +44,8 @@ HEARTBEAT_SECONDS = 15
 HEARTBEAT_TIMEOUT = 45
 VOICE_NAME = "Kore"
 CUSTOMER_TOOLS = {"get_available_visit_slots", "book_service_visit", "escalate_to_supervisor", "get_ticket_status", "get_warranty",
-                  "search_sop", "record_first_contact_fix", "create_ticket", "diagnose_or_reset_appliance"}
+                  "search_sop", "record_first_contact_fix", "create_ticket", "diagnose_or_reset_appliance",
+                  "send_appliance_remote_command"}
 VOICE_POLICY = (
     "Respond in your own words in one to three short sentences. Do not read tool JSON or describe your process. "
     "If a caller asks which times are free, call get_available_visit_slots for their date, and offer only the returned times. "
@@ -83,6 +84,8 @@ def customer_context(record: Doc) -> Doc:
     if record.get("status") == "escalated" and record.get("escalation"):
         case = record["escalation"]
         context["waitingEscalation"] = {k:case[k] for k in ("route", "status", "alertAccepted") if k in case}
+    if device := record.get("_iotDevice"):
+        context["selectedDevice"] = device
     if callback := record.get("_scheduledCallback"):
         context["scheduledCallback"] = {k: callback[k] for k in ("appliance", "issue", "language", "customerName") if callback.get(k)}
     return context

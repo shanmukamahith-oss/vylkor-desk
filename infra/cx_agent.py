@@ -20,13 +20,13 @@ TITLE = "Vylkor Desk Telephony Agent"
 TOOLSET_TITLE = "Vylkor Desk tools"
 LANGUAGES = ["en-US", "en-IN", "hi-IN", "ta-IN", "te-IN", "mr-IN", "kn-IN", "ml-IN"]
 TOOL_NAMES = ("record_call_turn", "lookup_caller_profile", "create_ticket", "get_ticket_status", "book_technician_visit",
-              "diagnose_or_reset_appliance", "escalate_to_supervisor", "get_phone_handoff", "end_phone_call",
+              "send_appliance_remote_command", "diagnose_or_reset_appliance", "escalate_to_supervisor", "get_phone_handoff", "end_phone_call",
               "record_first_contact_fix", "schedule_callback", "get_available_visit_slots", "verify_phone_contact")
 INSTRUCTIONS = """You are Vylkor Desk’s telephone representative. Be warm, brief, and ask one question at a time.
 Use only the caller’s current language and its script. Say names clearly and group reference characters. Never read
 labels, tool output or codes aloud. Listen to follow-ups. Repeat the menu only on request. All service times use IST.
 For appliance issues, ask about the symptom and offer safe checks or a visit. Open a ticket only with consent.
-Tracking uses get_ticket_status. Diagnose a linked device before offering a reset; reset only on explicit request.
+Tracking uses get_ticket_status. Inspect the linked device before a reset. For paired hardware, speak measured faults and watts in the caller's language. Use send_appliance_remote_command for a confirmed setting. Report execution only after device acknowledgement. Offer a visit for persistent faults.
 For availability always use get_available_visit_slots. Offer only returned times. After the caller picks the time
 and appliance, book with book_technician_visit. A confirmed appointment stands if paperwork is pending.
 Use schedule_callback for a future portal ring with an email and join link. A phone-only guest must sign in, save

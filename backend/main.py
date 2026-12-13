@@ -20,6 +20,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 from .field_ops import ops_router
 from .fcr_receipts import receipt_router
 from .devices import device_bearer_request, device_router
+from .iot_routes import iot_router, machine_request
 from .phone import phone_router
 from .service import Desk, DeskError
 from .storage import Doc, Store, configured_store
@@ -39,6 +40,7 @@ class Body(BaseModel):
 
 
 class NewCall(Body):
+    deviceId: str | None = Field(default=None, pattern=r'^IOT-[0-9a-f]{32}$')
     dialect: str = Field(default="AUTO", min_length=1, max_length=20)
 
 
@@ -110,7 +112,7 @@ def create_app(store: Store | None = None) -> FastAPI:
                 str(request.base_url).rstrip("/") != canonical):
             suffix = "?" + request.url.query if request.url.query else ""
             return RedirectResponse(canonical + request.url.path + suffix, 307, headers={"Cache-Control": "no-store"})
-        if request.method not in {"GET", "HEAD", "OPTIONS"} and request.url.path.startswith("/api/") and not device_bearer_request(request):
+        if request.method not in {"GET", "HEAD", "OPTIONS"} and request.url.path.startswith("/api/") and not (device_bearer_request(request) or machine_request(request)):
             try:
                 verify_csrf(request)
             except HTTPException as exc:
@@ -152,7 +154,7 @@ def create_app(store: Store | None = None) -> FastAPI:
         if not voice_configured():
             raise HTTPException(503, "The voice service is temporarily unavailable.")
         await reserve_customer_call(desk.store, check_only=True)
-        return await desk.create(dialect, live=True, customer_profile={**profile, "uid": identity["uid"], "email": identity["email"]})
+        return await desk.create(dialect, live=True, customer_profile={**profile, "uid": identity["uid"], "email": identity["email"]}, device_id=body.deviceId)
 
     @api.get("/api/sessions/{session_id}")
     async def read_call(session_id: Annotated[str, Depends(owner)]) -> Doc:
@@ -206,6 +208,7 @@ def create_app(store: Store | None = None) -> FastAPI:
     api.include_router(ops_router(desk))
     api.include_router(phone_router(desk))
     api.include_router(device_router(desk.store))
+    api.include_router(iot_router(desk))
     api.include_router(auth_router(desk.store))
     api.include_router(supervisor_router(desk))
     api.include_router(make_voice_router(desk))

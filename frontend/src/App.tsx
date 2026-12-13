@@ -25,7 +25,7 @@ import type { Callback, Items } from "./operations";
 import { stopAllVoice, type unlockCallAudio } from "./voice";
 import "./operations.css";
 import History from "./History";
-import DeviceNode from "./DeviceNode";
+import { Workspace, ConnectedBadge } from "./iot/Workspace";
 import { VoicePanel } from "./VoicePanel";
 import type { VoicePanelControls } from "./VoicePanel";
 import Supervisor from "./Supervisor";
@@ -227,6 +227,7 @@ function Portal({
           )}
           {complete && account.profile && (
             <div hidden={page !== "desk"}>
+              <ConnectedBadge visible={page === "desk" && !signingOut} start={deviceId => callPanel.current?.start(deviceId)}/>
               <VoicePanel
                 ref={callPanel}
                 uid={user.uid}
@@ -253,7 +254,7 @@ function Portal({
             onAlerts={() => void alerts.enable()} alertsEnabled={alerts.enabled} onSaved={callbacks.refresh}/>}
           {page === "admin" && supervisor && <AdminCenter admin={role === "admin"}/>}
           {page === "technician" && technician && <Technician initialRef={new URLSearchParams(location.search).get("escalation") || ""}/>}
-          {page === "device-node" && <DeviceNode />}
+          {page === "device-node" && <Workspace />}
           {page === "tickets" && (<>
             <History onService={() => go("desk")}/>
             <CustomerJobs/>

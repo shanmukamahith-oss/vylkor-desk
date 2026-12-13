@@ -63,6 +63,9 @@ function TechnicianJob({ job, onChanged }: { job: Job; onChanged: () => void }) 
   return <article className="card ops-card"><div className="ops-item-heading"><h2>{job.appliance || "Service visit"}</h2>
     <span className="status-pill">{job.status}</span></div><small>{job.reference}{job.ticketId && " · " + job.ticketId}</small>
     <p><strong>{job.customerName}</strong>{job.slot && " · " + visitTime(job.slot)}</p><p>{job.issue}</p>
+    {job.iotDevice && <aside className="iot-job"><strong>Connected Devices · {job.iotDevice.name}</strong>
+      <span>{[job.iotDevice.source, job.iotDevice.faultCodes?.length ? "Fault " + job.iotDevice.faultCodes.join(", ") : "", job.iotDevice.voltageV != null ? job.iotDevice.voltageV + " V" : "", job.iotDevice.powerWatts != null ? job.iotDevice.powerWatts + " W" : "", job.iotDevice.coilTempC != null ? "Coil " + job.iotDevice.coilTempC + " °C" : ""].filter(Boolean).join(" · ")}</span>
+      {job.iotDevice.observedAt && <small>Recorded {new Date(job.iotDevice.observedAt).toLocaleString()}</small>}</aside>}
     <div className="button-line">{job.phone && /^\+[1-9]\d{7,14}$/.test(job.phone) && <a className="neutral-btn" href={"tel:" + job.phone}>
       <Phone size={15}/>Call customer</a>}{maps && <a href={maps} target="_blank" rel="noreferrer" className="neutral-btn"><MapPinned size={15}/>Navigate in Google Maps</a>}</div>
     <Stepper status={job.status}/>

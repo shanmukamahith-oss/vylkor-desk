@@ -140,15 +140,24 @@ def phone_mcp(desk: Desk) -> tuple[FastMCP[Any], PhoneEndpoint]:
 
     @server.tool()
     async def diagnose_or_reset_appliance(
-        appliance: str, operation: Literal["diagnose", "soft_reset"] = "diagnose"
+        appliance: str, operation: Literal["diagnose", "soft_reset"] = "diagnose", device_id: str = ""
     ) -> Doc:
         """Read the verified caller's linked device or submit its requested, acknowledged soft reset."""
         return await run(
             "diagnose_or_reset_appliance",
             lambda c: c.action(
-                "diagnose_or_reset_appliance", {"appliance": appliance, "operation": operation}
+                "diagnose_or_reset_appliance", {"appliance": appliance, "operation": operation, **({"device_id":device_id} if device_id else {})}
             ),
         )
+
+    @server.tool()
+    async def send_appliance_remote_command(appliance: str, operation: Literal["POWER_CYCLE", "IR_POWER_TOGGLE", "IR_SET_TEMP", "IR_SET_MODE", "IR_SET_FAN_SPEED"],
+                                            device_id: str = "", temperature_c: int | None = None, mode: str = "", fan_speed: str = "") -> Doc:
+        """Send the verified caller's exact confirmed command to the inspected device. Report only its acknowledged result and latency."""
+        args: Doc = {"appliance": appliance, "operation": operation}
+        args.update({k:v for k,v in {"device_id":device_id, "temperature_c":temperature_c, "mode":mode, "fan_speed":fan_speed}.items()
+                     if v is not None and v != ""})
+        return await run("send_appliance_remote_command", lambda c: c.action("send_appliance_remote_command", args))
 
     @server.tool()
     async def get_available_visit_slots(date: str) -> Doc:

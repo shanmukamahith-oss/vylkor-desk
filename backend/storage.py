@@ -21,7 +21,7 @@ if TYPE_CHECKING:
 Doc = dict[str, Any]
 Change = Callable[[Doc], None]
 FIELDS = ("calls", "completed", "knownOutcomes", "fixed", "latencySum", "latencyCount")
-RESOURCE_COLLECTIONS = {"vylkor_staff_updates", "vylkor_urgent_email_routes", "tickets", "bookings", "vylkor_dispatch_slots", "appliances", "appliance_diagnostics",
+RESOURCE_COLLECTIONS = {"iot_alerts", "vylkor_staff_updates", "vylkor_urgent_email_routes", "tickets", "bookings", "vylkor_dispatch_slots", "appliances", "appliance_diagnostics",
                         "vylkor_admin", "vylkor_resolutions", "vylkor_staff", "scheduled_callbacks", "users", "vylkor_phone_activity", "vylkor_phone_codes", "vylkor_geocode_limits"}
 
 
@@ -45,6 +45,8 @@ def now() -> str:
 
 
 def counters(doc: Doc) -> dict[str, int]:
+    if doc.get("sourceChannel") == "iot":
+        return dict(calls=0, completed=0, knownOutcomes=0, fixed=0, latencySum=0, latencyCount=0)
     resolved = doc["status"] in {"completed", "resolved"}
     qualified = resolved and (doc.get("_fixed") is not None or bool(doc.get("escalation")))
     fixed = qualified and not doc.get("escalation") and doc.get("_fixed") is True

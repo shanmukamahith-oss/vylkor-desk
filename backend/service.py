@@ -39,7 +39,7 @@ from .guardrails import evaluate, priority_declined, priority_kind
 from .field_data import settings as field_settings
 from .storage import Doc, Store, now
 from vylkor_mcp.appointment_time import dated_text
-from . import visit_slots
+from . import iot_voice, visit_slots
 from .text_intent import AVAILABLE, BOOK_WORD, VISIT_REFUSAL, VISIT_TOPIC, appliance_in, booking_clause, callback_requested, held_selection
 from .text_intent import APPLIANCES, CANCEL, INDIC_VISIT, NO_ACTION, VISIT, complaint_authorized, confirmed, intent, resolved_text, visit_slot
 
@@ -135,7 +135,7 @@ class Desk:
         self._dispatch_tasks: dict[str, asyncio.Task[Doc]] = {}
         self._metric_cache: dict[str, tuple[float, Doc]] = {}
 
-    async def create(self, dialect: str = "AUTO", live: bool = True, *, customer_profile: Doc | None = None) -> Doc:
+    async def create(self, dialect: str = "AUTO", live: bool = True, *, customer_profile: Doc | None = None, device_id: str | None = None) -> Doc:
         if not live:
             raise DeskError("Service requires live providers.", 422)
         profile = copy.deepcopy(customer_profile or {})
@@ -143,6 +143,9 @@ class Desk:
         recent = await self.store.read_customer_records(owner) if owner else []
         token = secrets.token_urlsafe(32)
         doc = new_call_document(uid(), dialect, profile, recent, self.store.name, token)
+        if device_id:
+            from .iot_gateway import get_device
+            doc["_iotDevice"] = iot_voice.snapshot(await get_device(self.store, owner, device_id))
         doc["_refundThreshold"] = (await field_settings(self.store))["refundThreshold"]
         await self.store.create(doc)
         return {**await self.snapshot(doc), "accessToken": token}
@@ -657,6 +660,10 @@ class Desk:
         case = doc["escalation"]
         if not is_connected(doc) or self.store.name != "firestore":
             raise ToolError("Live escalation routing requires Firestore and enabled connectors.")
+        if channel == "customer_email" and doc.get("sourceChannel") == "iot":
+            from .iot_alerts import send_alert_mail
+            iot_binding: Doc = next((r["data"] for r in case["dispatches"] if r["name"] == "zendesk" and r.get("success")), {})
+            return await send_alert_mail(self.store, doc["_iotAlertId"], {**iot_binding, "priority": "urgent"})
         if channel == "ticket":
             return await upsert_service_ticket(self.store, doc, case)
         async with httpx.AsyncClient(timeout=12, follow_redirects=False) as client:
@@ -970,7 +977,8 @@ class Desk:
         if not direct_turn and (len(turns) < 2 or not any(t["speaker"] == "agent" for t in doc["transcript"])):
             raise ToolError("Ask the customer a diagnostic question and confirm their preferred appointment time.")
         ref = public_ref(sid)
-        offer = {"arguments":args, "callerTurn":turns[-1]["id"], "callerCount":len(turns), "profileVersion":fingerprint(sid,"contact",profile)}
+        device = iot_voice.evidence(doc, args["appliance"])
+        offer = {"arguments":args, **({"iotDevice":device} if device else {}), "callerTurn":turns[-1]["id"], "callerCount":len(turns), "profileVersion":fingerprint(sid,"contact",profile)}
         if direct_turn:
             offer["authorizedTurn"] = direct_turn
         await self.store.update(sid, lambda current: current.update(_visitOffer=offer, customerProfile=profile))
@@ -1107,6 +1115,10 @@ class Desk:
         started = time.monotonic()
         await self._reserve_slot(sid,args["slot"])
         issue = offered.get("issue") or next((t["text"] for t in turns if t["text"].strip().casefold() not in {"hi", "hello"}), "Technical specialist visit requested.")
+        device = offer.get("iotDevice") or {}
+        if device:
+            note = iot_voice.service_note(device)[:410]
+            issue = issue[:497 - len(note)] + " | " + note
         ticket = await step("create_ticket", {"appliance":args["appliance"], "issue":issue[:500]})
         parts: list[Doc] = [ticket]
         booking: Doc = {}
@@ -1122,6 +1134,7 @@ class Desk:
                 summary = "Specialist visit scheduled."
                 await self.store.record_booking({"customerUid":owner, "sessionId":sid, "reference":ref,
                     "ticketId":tid, "appliance":args["appliance"], "slot":booking["slot"], "status":"scheduled",
+                    **({"iotDevice":device} if device else {}),
                     "eventId":booking["eventId"], "queue":"Technical Specialist Dispatch", "latestUpdate":summary, "updatedAt":now(),
                     **({"workspaceStatus":"pending"} if os.getenv("VYLKOR_FCR_TASK_QUEUE") else {})})
                 if os.getenv("VYLKOR_FCR_TASK_QUEUE"):
@@ -1274,7 +1287,13 @@ class Desk:
             return await self._book(sid,args,"live")
         if name == "get_ticket_status":
             raw = await self._ticket_status(args,doc)
-        elif name == "diagnose_or_reset_appliance":
+        elif name in {"diagnose_or_reset_appliance", "send_appliance_remote_command"}:
+            observed = await iot_voice.device_action(self.store, doc, args, sid, remote=name == "send_appliance_remote_command")
+            if observed is not None:
+                result = normalized(name, observed, "live", TOOLS[name]["provider"])
+                if observed.get("success") is False:
+                    result.update(success=False, status="needs_input" if observed["state"] == "needs_input" else "pending")
+                return result
             raw = await diagnose_or_reset(self.store, doc, args, sid)
         elif name == "record_first_contact_fix":
             raw = await self._record_resolution(sid,args,doc)
@@ -1389,7 +1408,8 @@ class Desk:
                                                             call_id=call_id, model_args=args))
         aid = uid()
         reads = {"check_appliance_sensors", "get_warranty", "search_sop", "get_ticket_status", "prepare_service_visit", "generate_slides"}
-        if name == "diagnose_or_reset_appliance" and args["operation"] == "diagnose":
+        if name == "send_appliance_remote_command" or (name == "diagnose_or_reset_appliance" and
+                (args["operation"] == "diagnose" or (await self.store.get(sid)).get("_iotDevice"))):
             reads.add(name)
         once = {"book_service_visit", "create_ticket", "book_dispatch", "publish_visit_reference", "append_ledger", "create_service_document", "send_receipt", "send_dispatch", "sync_zendesk_booking"}
         once.update(COMPLAINT_STEPS)

@@ -36,7 +36,7 @@ def voice_facts(result: Doc) -> Doc:
                 "customerEmailSent": bool(result.get("customerAlertAccepted")),
                 "staffEmailSent": bool(result.get("alertAccepted"))}
     keys = ("success", "state", "found", "operation", "sourceMode", "liveReadingAvailable", "sensorReadings",
-            "resetVerified", "delivery", "scheduledAt", "externalId", "ticketId", "reference", "id", "slot",
+            "resetVerified", "iotDevice", "deviceChoices", "commandStatus", "commandType", "roundTripMs", "delivery", "scheduledAt", "externalId", "ticketId", "reference", "id", "slot",
             "localDate", "localTime", "localDay", "localWeekday", "emailSent", "emailStatus", "bookingVerified",
             "zendeskTicketId", "zendeskStatus", "appliance", "pending", "date", "holdExpiresAt", "timezone",
             "calendarVerified", "customerEmailSent", "requiredFields", "needs", "requiredField", "nextAction")

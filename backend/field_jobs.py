@@ -74,6 +74,8 @@ async def contacts(store: Store, row: Doc) -> Doc:
 def view(row: Doc, customer: bool) -> Doc:
     result = {k: row.get(k, "") for k in ("reference","ticketId","slot","customerName","phone","mapsUrl","appliance",
                                             "issue","technicianEmail","partsCost","serviceCost","updatedAt","receiptStatus")}
+    if row.get("iotDevice"):
+        result["iotDevice"] = row["iotDevice"]
     for key in ("partsCost","serviceCost"):
         if row.get(key) not in (None,""):
             result[key] = float(row[key])

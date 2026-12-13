@@ -18,6 +18,7 @@ TOOLS = {
     "get_available_visit_slots",
     "get_phone_handoff",
     "diagnose_or_reset_appliance",
+    "send_appliance_remote_command",
     "book_technician_visit",
     "schedule_callback",
     "escalate_to_supervisor",

@@ -5,6 +5,7 @@ export const languages = ["English", "Hindi", "Tamil", "Telugu", "Kannada", "Mal
 export type Callback = { id: string; slot: string; appliance: string; issue: string; language: string;
   status: string; calendarUrl?: string; answerChannel?: string };
 export type Job = { reference: string; ticketId?: string; slot?: string; status: string; customerName?: string;
+  iotDevice?: {deviceId: string; name: string; source: string; appliance: string; faultCodes?: string[]; voltageV?: number; powerWatts?: number; coilTempC?: number; observedAt?: string; severity?: string};
   phone?: string; mapsUrl?: string; appliance?: string; issue?: string; technicianEmail?: string;
   completionOtp?: string; receiptStatus?: string; partsCost?: number; serviceCost?: number };
 export type Items<T> = { items: T[] };

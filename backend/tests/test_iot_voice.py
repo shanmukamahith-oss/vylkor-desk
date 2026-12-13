@@ -129,3 +129,16 @@ async def test_confirmed_reset_requires_inspection_and_ack_or_remains_pending(mo
     verified = voice_facts(await desk.invoke(sid, "diagnose_or_reset_appliance", {**args,"operation":"diagnose"}))
     assert verified["commandStatus"] == "EXECUTED" and verified["resetVerified"] and verified["roundTripMs"] >= 0
     assert verified["iotDevice"]["faultCodes"] == ["E4"]
+
+
+@pytest.mark.parametrize("line", [
+    "నా ఏసీకి శుక్రవారం, డిసెంబర్ 18వ తేదీ ఉదయం 10:00 గంటలకు టెక్నీషియన్ సందర్శన బుక్ చేయండి.",
+    "शुक्रवार, 18 दिसंबर सुबह 10:00 बजे एसी तकनीशियन बुक करें।",
+    "வெள்ளிக்கிழமை டிசம்பர் 18ஆம் தேதி காலை 10:00 மணிக்கு வருகையை பதிவு செய்யுங்கள்.",
+])
+def test_named_visit_day_in_native_transcription(line):
+    from datetime import date
+    from vylkor_mcp.appointment_time import visit_slot
+    assert visit_slot(line, date(2026, 12, 13)) == "2026-12-18T10:00:00+05:30"
+    assert visit_slot(line.replace("శుక్రవారం", "సోమవారం").replace("शुक्रवार","सोमवार").replace("வெள்ளிக்கிழமை","திங்கட்கிழமை"),
+                      date(2026, 12, 13)) is None

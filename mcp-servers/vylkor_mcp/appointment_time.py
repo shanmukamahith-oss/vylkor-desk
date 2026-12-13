@@ -19,6 +19,22 @@ NAMED_DATE = re.compile(
     r"\b(?:,?\s+(?P<year>\d{4})\b)?"
 )
 WEEKDAYS = {word.casefold(): index for index, word in enumerate(day_name)}
+# Native ASR can emit a weekday and month in script, then an Arabic numeral with a local ordinal suffix.
+_NATIVE_MONTHS = (
+    ("जनवरी","జనవరి","ஜனவரி"), ("फरवरी","फ़रवरी","ఫిబ్రవరి","பிப்ரவரி"), ("मार्च","మార్చి","மார்ச்"),
+    ("अप्रैल","ఏప్రిల్","ஏப்ரல்"), ("मई","మే","மே"), ("जून","జూన్","ஜூன்"), ("जुलाई","జూలై","ஜூலை"),
+    ("अगस्त","ఆగస్టు","ஆகஸ்ட்"), ("सितंबर","सितम्बर","సెప్టెంబర్","సెప్టెంబరు","செப்டம்பர்"),
+    ("अक्टूबर","అక్టోబర్","అక్టోబరు","அக்டோபர்"), ("नवंबर","नवम्बर","నవంబర్","నవంబరు","நவம்பர்"),
+    ("दिसंबर","दिसम्बर","డిసెంబర్","డిసెంబరు","டிசம்பர்"),
+)
+_NATIVE_DAYS = (
+    ("सोमवार","సోమవారం","திங்கட்கிழமை"), ("मंगलवार","మంగళవారం","செவ்வாய்க்கிழமை"),
+    ("बुधवार","బుధవారం","புதன்கிழமை"), ("गुरुवार","बृहस्पतिवार","గురువారం","வியாழக்கிழமை"),
+    ("शुक्रवार","శుక్రవారం","வெள்ளிக்கிழமை"), ("शनिवार","శనివారం","சனிக்கிழமை"), ("रविवार","ఆదివారం","ஞாயிற்றுக்கிழமை"),
+)
+_NATIVE_CALENDAR = {label: month_name[i].casefold() for i, labels in enumerate(_NATIVE_MONTHS, 1) for label in labels}
+_NATIVE_CALENDAR.update({name: day_name[i].casefold() for i, names in enumerate(_NATIVE_DAYS) for name in names})
+_NATIVE_CALENDAR_PATTERN = re.compile(r"(?<!\w)(" + "|".join(sorted(_NATIVE_CALENDAR, key=len, reverse=True)) + r")(?!\w)")
 CLOCK_WORD = re.compile(r"\b(" + "|".join(HOUR_WORDS) + r")\b")
 CLOCK_UNITS = ["", *HOUR_WORDS[:9]]
 CLOCK_MINUTES = {word: n for n, word in enumerate(["ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen",
@@ -29,6 +45,8 @@ CLOCK_MINUTES.update({"oh " + word: n for n, word in enumerate(CLOCK_UNITS) if w
 COMPOUND_CLOCK = re.compile(r"\b(" + "|".join(HOUR_WORDS) + r")\s+(" + "|".join(sorted(CLOCK_MINUTES, key=len, reverse=True)) + r")\b")
 def dated_text(text: str, today: date) -> tuple[date, str] | None:
     """Return the chosen day and remaining clock text, excluding day and year numerals."""
+    text = _NATIVE_CALENDAR_PATTERN.sub(lambda hit: _NATIVE_CALENDAR[hit[0]], text)
+    text = re.sub(r"(?<=\d)(?:వ|ஆம்|ஆவது|वीं|वाँ|वें)(?=\s|$|[,.;])", "", text)
     weekday = re.search(r"\b(" + "|".join(WEEKDAYS) + r")\b", text)
     named = NAMED_DATE.search(text)
     iso = re.search(r"\b\d{4}-\d\d-\d\d\b", text)

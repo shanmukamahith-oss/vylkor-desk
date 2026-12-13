@@ -12,7 +12,8 @@ from backend.storage import MemoryStore
     ("I want a refund of ₹5,500", True), ("refund ₹5,000.50 please", True),
     ("refund 6.5k please", True), ("₹६५०० रिफंड चाहिए", True),
     ("refund five thousand five hundred rupees", True),
-    ("AC model 6700 isn't cooling", False), ("gas leak from the unit", True),
+    ("The refrigerator is smoking", True), ("The plug just started smoking", True),
+    ("I stopped smoking yesterday", False), ("AC model 6700 isn't cooling", False), ("gas leak from the unit", True),
     ("wire se chingari aa rahi hai", True), ("there is a burning smell", True),
 ])
 def test_policy(phrase, risk):

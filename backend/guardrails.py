@@ -9,6 +9,9 @@ CLAIM = re.compile(r"refund|reimburse|compensat|claim|money back|paise wapas|pai
 HAZARD = re.compile(
     r"spark|burning (?:smell|odor|odour)|smell (?:of )?(?:gas|burning)|gas (?:leak|smell)|"
     r"electric(?:al)? shock|electrocut|on fire|caught fire|smoke|short[ -]?circuit|"
+    r"\b(?:it|appliance|unit|fridge|refrigerator|freezer|washer|machine|dryer|oven|stove|hob|dishwasher|"
+    r"microwave|heater|chimney|purifier|fan|pump|inverter|air conditioner|ac|tv|plug|outlet|socket|wiring|motor)"
+    r"(?:['’]s| is| was| started| keeps| has started| just started) (?:still |now )?smoking\b|"
     r"chingari|chingaari|jalne ki (?:boo|badbu)|current lag|gas ki (?:boo|badbu)|"
     r"चिंगारी|धुआँ|धुआं|गैस लीक|जलने की बदबू|மின்சாரம் தாக்க|தீப்பொறி|எரியும் வாசனை|గ్యాస్ లీక్", re.I)
 MANUAL = re.compile(r"(?:speak|talk|connect|transfer|escalate|call|need|want|bring|contact|reach).{0,30}(?:manager|supervisor|human agent)|supervisor (?:please|chahiye|se baat)|manager se baat|^(?:escalate|supervisor)(?: please)?[.! ]*$|supervisor.{0,20}(?:callback|call me back)", re.I)

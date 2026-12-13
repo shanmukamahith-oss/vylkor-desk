@@ -2,6 +2,7 @@
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
+from .phone_periods import period_for_hour
 from .storage import Doc
 
 IST = ZoneInfo("Asia/Kolkata")
@@ -60,7 +61,7 @@ def native_date_time(date: datetime, lang: str, now: datetime) -> tuple[str, str
     numbers = str.maketrans("0123456789", digits)
     day = relative[distance] if 0 <= distance < len(relative) else f"{months.split()[date.month - 1]} {str(date.day).translate(numbers)}"
     h = date.hour
-    period = periods[3 if h < 5 or h >= 20 else 0 if h < 12 else 1 if h < 16 else 2]
+    period = periods[("morning", "afternoon", "evening", "night").index(period_for_hour(h))]
     hour = hours.split()[(h - 1) % 12] if not date.minute else f"{h % 12 or 12}:{date.minute:02d}".translate(numbers)
     return day, period, hour
 

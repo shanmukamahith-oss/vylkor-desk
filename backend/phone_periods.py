@@ -15,6 +15,10 @@ _BEFORE_NOT = re.compile(r"(?:\bnot|\bno|\bexcept|\bexcluding|\bavoid|other than
 _AFTER_NOT = re.compile(r"^[^,.;!?]{0,10}?(?:नहीं|छोड़कर|வேண்டாம்|தவிர|వద్దు|తప్ప|ಬೇಡ|ಬಿಟ್ಟು|\b(?:nahi|nahi[n]?|vaddu|vendaam)\b)", re.I)
 
 
+def period_for_hour(hour: int) -> str:
+    return "morning" if 5 <= hour < 12 else "afternoon" if 12 <= hour < 17 else "evening" if 17 <= hour < 21 else "night"
+
+
 @dataclass(frozen=True)
 class Daypart:
     include: frozenset[str]
@@ -30,7 +34,7 @@ class Daypart:
         return "except_" + "_or_".join(key for key in _PATTERNS if key in self.exclude) if self.exclude else ""
 
     def allows(self, hour: int) -> bool:
-        part = "morning" if 5 <= hour < 12 else "afternoon" if 12 <= hour < 17 else "evening" if 17 <= hour < 21 else "night"
+        part = period_for_hour(hour)
         return (not self.include or part in self.include) and part not in self.exclude
 
 

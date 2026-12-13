@@ -415,3 +415,45 @@ async def test_full_telugu_booking_turn_preserves_offered_hour_and_fault_snapsho
     invoke.assert_awaited_once_with(sid, "book_service_visit", {"appliance":"AC", "slot":slot}, call_id="customer-choice-book_service_visit")
     offer = (await desk.store.get(sid))["_visitOffer"]
     assert offer["authorizedTurn"] == "customer-choice" and offer["iotDevice"] == twin
+
+
+@pytest.mark.parametrize(("spoken","expected_hours"), [
+    ("अब हिंदी में बात कीजिए। सोमवार, 21 दिसंबर को सुबह एसी की जांच के लिए कौन से समय उपलब्ध हैं? अभी केवल समय बताइए।", [9,10,11]),
+    ("ఏసీకి సోమవారం 21 డిసెంబర్ సాయంత్రం ఏ సమయాలు అందుబాటులో ఉన్నాయి?", [17]),
+    ("Which times are available Monday December 21 in the evening except at night?", [17]),
+])
+async def test_web_availability_applies_actual_callers_window_before_holding_five_times(desk, monkeypatch, spoken, expected_hours):
+    from datetime import datetime
+    from unittest.mock import AsyncMock
+    from backend import visit_slots
+    from vylkor_mcp.common import IST
+
+    class RecordedClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 12, 13, 18, 55, tzinfo=IST).astimezone(tz)
+
+    monkeypatch.setattr("backend.service.datetime", RecordedClock)
+    monkeypatch.setattr(visit_slots, "busy_intervals", AsyncMock(return_value=[]))
+    sid = (await desk.create(customer_profile=PROFILE))["id"]
+    await desk.input_text(sid, spoken, "period")
+    await desk.store.update(sid, lambda d: d["transcript"][-1].update(time="2026-12-13T13:25:06Z"))
+    receipt = await desk.available_visit_slots(sid, "2026-12-21", "period", spoken)
+    held = (await desk.store.get(sid))["_availableVisits"]["slots"]
+    assert receipt["slots"] == held and [datetime.fromisoformat(r["slot"]).hour for r in held] == expected_hours
+
+
+async def test_full_morning_never_offers_afternoon_as_morning(desk, monkeypatch):
+    from backend import visit_slots
+    from vylkor_mcp.common import IST
+    sid = (await desk.create(customer_profile=PROFILE))["id"]
+    spoken = "Which times are available tomorrow morning?"
+    await desk.input_text(sid, spoken, "morning")
+    async def morning_busy(sid, start, end):
+        assert start.hour==9 and end.hour==12
+        return [(start.timestamp(), end.timestamp())]
+    monkeypatch.setattr(visit_slots, "busy_intervals", morning_busy)
+    result = await desk.available_visit_slots(sid, "tomorrow", "morning", spoken)
+    assert result["status"]=="no_slots" and result["slots"] == [] and result["requestedPeriod"]=="morning"
+    assert result["reasonCode"]=="no_slots_in_requested_period"
+    assert not (await desk.store.get(sid))["_availableVisits"]["slots"]

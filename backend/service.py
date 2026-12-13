@@ -896,7 +896,7 @@ class Desk:
                     day = proposed if proposed and supplied and proposed[0] == supplied[0] else None
             if not day or day[0] < moment.date():
                 raise DeskError("Ask which future day the customer wants to check.", 422)
-            result = await visit_slots.offer(self.store, sid, day[0], await field_settings(self.store), moment)
+            result = await visit_slots.offer(self.store, sid, day[0], await field_settings(self.store), moment, request_text=caller_text)
         except (ToolError, ValueError) as exc:
             raise DeskError("The dispatch calendar could not confirm availability for that day.", 422) from exc
         def remember(record: Doc) -> None:
@@ -908,9 +908,14 @@ class Desk:
         if existing := self._existing_visit_availability(updated):
             return existing
         labels = ", ".join(row["localTime"] for row in result["slots"])
-        return normalized("get_available_visit_slots", {**result, "externalId": public_ref(sid),
-            "confirmation": f"Available times on {result['date']} in India: {labels}." if labels else "No available visits on that day."},
+        empty_message = ("No available visits in the requested part of that day." if result.get("requestedPeriod")
+                         else "No available visits on that day.")
+        receipt = normalized("get_available_visit_slots", {**result, "externalId": public_ref(sid),
+            "confirmation": f"Available times on {result['date']} in India: {labels}." if labels else empty_message},
             doc["mode"], "Google Calendar and Firestore")
+        if result.get("reasonCode") == "no_slots_in_requested_period":
+            receipt["status"] = "no_slots"
+        return receipt
 
     async def book_requested_visit(self, sid: str, args: Doc, caller_id: str, caller_text: str) -> Doc:
         doc = await self.store.get(sid)

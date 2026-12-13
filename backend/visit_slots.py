@@ -9,6 +9,7 @@ import httpx
 
 from vylkor_mcp.common import IST, SlotUnavailable, ToolError, fingerprint
 from vylkor_mcp.live import LiveTools
+from .phone_periods import requested_daypart
 from .storage import Doc, Store
 
 HOLD_MINUTES = 10
@@ -38,8 +39,9 @@ def active_rows(doc: Doc, now_ts: float) -> list[Doc]:
     return [r for r in doc.get("visits", []) if r["end"] > now_ts and r.get("holdUntil", r["end"]) > now_ts]
 
 
-async def offer(store: Store, sid: str, day: date, hours: Doc, moment: datetime) -> Doc:
-    starts = working_slots(day, hours, moment)
+async def offer(store: Store, sid: str, day: date, hours: Doc, moment: datetime, *, request_text: str = "") -> Doc:
+    period = requested_daypart(request_text)
+    starts = [at for at in working_slots(day, hours, moment) if period.allows(at.hour)]
     external = await busy_intervals(sid, starts[0], starts[-1] + timedelta(hours=1)) if starts else []
     until = moment + timedelta(minutes=HOLD_MINUTES)
     def hold(doc: Doc) -> None:
@@ -64,6 +66,8 @@ async def offer(store: Store, sid: str, day: date, hours: Doc, moment: datetime)
     held = sorted(datetime.fromtimestamp(r["start"], IST) for r in document["visits"]
                   if r["sessionId"] == sid and "holdUntil" in r)
     return {"date":day.isoformat(), "timezone":"Asia/Kolkata", "holdExpiresAt":until.isoformat(),
+            **({"requestedPeriod":period.label} if period.label else {}),
+            **({"reasonCode":"no_slots_in_requested_period"} if period.label and not held else {}),
             "slots":[{"slot":s.isoformat(), "localTime":s.strftime("%I:%M %p").lstrip("0")} for s in held]}
 
 

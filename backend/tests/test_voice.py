@@ -501,3 +501,12 @@ def test_hindi_callback_time_keeps_the_corrected_slot_without_latin_markers():
         datetime.fromisoformat("2026-12-13T18:30:00+05:30"))
     assert payload["slot"] == actual and payload["localTime"] == "रात ९:१५ बजे" and payload["localDay"] == "आज"
     assert not voice.phrases.script_issue(payload["localDay"]+" "+payload["localTime"],"hi")
+
+
+@pytest.mark.parametrize(("hour","word"), [(4,"रात"),(5,"सुबह"),(16,"दोपहर"),(17,"शाम"),(20,"शाम"),(21,"रात")])
+def test_spoken_period_matches_the_offered_window(hour, word):
+    from datetime import datetime
+    from backend.visit_voice import native_date_time
+    from backend.phone_periods import requested_daypart
+    moment=datetime.fromisoformat(f"2026-12-21T{hour:02d}:00:00+05:30")
+    assert native_date_time(moment, "hi", moment)[1] == word and requested_daypart(word).allows(hour)

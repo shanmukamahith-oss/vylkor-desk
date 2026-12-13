@@ -39,7 +39,7 @@ def voice_facts(result: Doc, language: str = "", observed_at: datetime | None = 
     keys = ("success", "state", "found", "operation", "sourceMode", "liveReadingAvailable", "sensorReadings",
             "resetVerified", "iotDevice", "deviceChoices", "commandStatus", "commandType", "roundTripMs", "delivery", "scheduledAt", "externalId", "ticketId", "reference", "id", "slot",
             "localDate", "localTime", "localDay", "localWeekday", "emailSent", "emailStatus", "bookingVerified",
-            "zendeskTicketId", "zendeskStatus", "appliance", "pending", "date", "holdExpiresAt", "timezone",
+            "zendeskTicketId", "zendeskStatus", "appliance", "pending", "date", "requestedPeriod", "holdExpiresAt", "timezone",
             "calendarVerified", "customerEmailSent", "requiredFields", "needs", "requiredField", "nextAction")
     payload = {key: result[key] for key in keys if key in result}
     if status := result.get("status"):

@@ -46,6 +46,12 @@ PLAYBACK_DRAIN_TIMEOUT = 38
 HEARTBEAT_SECONDS = 15
 HEARTBEAT_TIMEOUT = 45
 VOICE_NAME = "Kore"
+ADVICE_THANKS = re.compile(
+    r"^\s*(?:thank you|thanks)(?: (?:so|very) much)? for (?:(?:the|your) )?"
+    r"(?:(?:cleaning|maintenance|safety) )?advice\b[\s.,!?:;…–—-]*(?:and\s+)?", re.I)
+EXPLICIT_SIGNOFF = re.compile(
+    r"\b(?:good\s?bye|bye|that(?:['’]s| is) all|nothing else|no (?:further|more) questions|"
+    r"hang up|end (?:the|this|my) call|disconnect)\b", re.I)
 CUSTOMER_TOOLS = {"get_available_visit_slots", "book_service_visit", "escalate_to_supervisor", "get_ticket_status", "get_warranty",
                   "search_sop", "record_first_contact_fix", "create_ticket", "diagnose_or_reset_appliance",
                   "send_appliance_remote_command"}
@@ -138,6 +144,14 @@ async def _connect_gemini(dialect: str, context: Doc) -> AsyncIterator[AsyncSess
             if live.setup_complete is None:
                 raise RuntimeError("Gemini Live did not acknowledge setup.")
             yield live
+
+
+def finished_web_caller(utterance: str) -> bool:
+    prefix = ADVICE_THANKS.match(utterance)
+    if prefix:
+        remainder = utterance[prefix.end():]
+        return bool(EXPLICIT_SIGNOFF.search(remainder)) and finished_caller(remainder)
+    return finished_caller(utterance)
 
 
 async def first(*work: Awaitable[Any]) -> None:
@@ -753,7 +767,7 @@ class Bridge:
             self.write(lambda: self.service.agent_text(self.sid, text))
         await asyncio.sleep(max(0, self.play_until - time.monotonic()))
         self.playing = False
-        if turn is self.turn and finished_caller(turn.text) and not self.finish_job:
+        if turn is self.turn and finished_web_caller(turn.text) and not self.finish_job:
             self.finish_job = self.spawn(self.end_after_playback(turn))
 
     async def finish_protected_audio(self, lang: str) -> None:
@@ -851,7 +865,7 @@ class Bridge:
                         self.turn.response_ended = True
                     self.flush_agent()
                     self.playing = False
-                    if self.turn.text and finished_caller(self.turn.text) and not self.finish_job:
+                    if self.turn.text and finished_web_caller(self.turn.text) and not self.finish_job:
                         self.finish_job = self.spawn(self.end_after_playback(self.turn))
                 if self.cadence_enabled:
                     self.report_cadence("turn_complete")

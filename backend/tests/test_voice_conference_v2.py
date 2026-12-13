@@ -276,7 +276,25 @@ async def test_ended_customer_leg_stays_closed_while_staff_case_is_open():
     assert not await desk.start_voice(sid, created["accessToken"], transport="new-leg", client_key="same-browser")
 
 
-def test_farewell_last_pcm_then_drain_then_normal_close_before_slow_finalization(sockets, monkeypatch):
+@pytest.mark.parametrize(("utterance", "expected"), [
+    ("Thanks for your safety advice, and goodbye.", True),
+    ("Thank you for the maintenance advice. That’s all for today.", True),
+    ("Thank you for the cleaning advice.", False),
+    ("Thank you for the cleaning advice. Thanks.", False),
+    ("Thank you for the cleaning advice. Check my ticket. Goodbye.", False),
+    ("Thank you for the cleaning advice. Goodbye, but first book a visit.", False),
+    ("Thanks.", True),
+])
+def test_web_advice_farewell_requires_a_complete_signoff(utterance, expected):
+    assert voice.finished_web_caller(utterance) is expected
+
+
+@pytest.mark.parametrize("utterance", [
+    "Goodbye.",
+    "Thank you. Goodbye.",
+    "Thank you for the cleaning advice. That is all for today. Goodbye.",
+])
+def test_farewell_last_pcm_then_drain_then_normal_close_before_slow_finalization(sockets, monkeypatch, utterance):
     from google.genai import types
 
     client, desk, call, native, _, _ = sockets
@@ -290,7 +308,7 @@ def test_farewell_last_pcm_then_drain_then_normal_close_before_slow_finalization
 
     async def farewell():
         yield types.LiveServerMessage(server_content=types.LiveServerContent(
-            input_transcription=types.Transcription(text="Thank you. Goodbye.", finished=True),
+            input_transcription=types.Transcription(text=utterance, finished=True),
             model_turn=types.Content(parts=[types.Part(inline_data=types.Blob(data=tail, mime_type="audio/pcm;rate=24000"))]),
             output_transcription=types.Transcription(text="Goodbye."), turn_complete=True))
         await asyncio.Future()

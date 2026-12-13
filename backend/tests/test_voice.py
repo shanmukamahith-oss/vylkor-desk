@@ -416,3 +416,56 @@ async def test_new_native_caller_speech_stops_paced_validated_audio_after_model_
     assert len(controls(bridge, "clear")) == 1
     await settle(bridge)
     bridge.service.agent_text.assert_not_awaited()
+
+
+@pytest.mark.parametrize(("lang", "tomorrow", "five", "ten"), [
+    ("te", "రేపు", "ఐదు", "పది"), ("hi", "कल", "पाँच", "दस"),
+    ("ta", "நாளை", "ஐந்து", "பத்து"), ("kn", "ನಾಳೆ", "ಐದು", "ಹತ್ತು")])
+def test_verified_readback_uses_native_day_and_clock_without_provider_ids(lang, tomorrow, five, ten):
+    from datetime import datetime
+    from backend.visit_voice import appointment_readback
+    now = datetime.fromisoformat("2026-12-13T15:28:00+05:30")
+    for time, word in (("17:00", five), ("10:00", ten)):
+        slot = f"2026-12-14T{time}:00+05:30"
+        booking = {"bookingVerified":True, "slot":slot, "customerEmailSent":True, "externalId":"private-provider-id"}
+        recap = appointment_readback(booking, "book_service_visit", lang, now)
+        assert tomorrow in recap and word in recap and not voice.phrases.script_issue(recap, lang)
+        row = {"kind":"booking", "slot":slot, "status":"scheduled", "latestUpdate":"private staff words"}
+        lookup = appointment_readback({"found":True, "records":[row]}, "get_ticket_status", lang, now)
+        assert lookup and recap.startswith(lookup) and lookup != recap
+        assert not appointment_readback({"found":True, "records":[{**row, "status":"cancelled"}]}, "get_ticket_status", lang, now)
+        assert not appointment_readback({"slot":slot, "bookingVerified":False}, "book_service_visit", lang, now)
+
+
+async def test_verified_native_recap_retries_only_speech_and_acknowledges_once(bridge, capsys):
+    from datetime import datetime
+    await heard(bridge, "రేపు సాయంత్రం ఐదు గంటలకు బుక్ చేయండి.")
+    bridge.turn.observed_at = datetime.fromisoformat("2026-12-13T15:28:00+05:30")
+    bridge.service.book_requested_visit.return_value = {"slot":"2026-12-14T17:00:00+05:30", "bookingVerified":True,
+        "success":True, "messageId":"gmail-private", "externalId":"calendar-private", "ticketId":"private-ticket"}
+    await bridge.handle(invoke("book_service_visit", appliance="AC"))
+    await settle(bridge)
+    payload = bridge.live.send_tool_response.await_args.kwargs["function_responses"][0].response
+    recap = payload["customerReadback"]
+    assert list(sorted(payload)) == ["bookingVerified", "customerReadback", "status"]
+    assert "రేపు సాయంత్రం ఐదు గంటలకు" in recap and "ఈమెయిల్" in recap
+    for mixed in ("రేపు tomorrow అని", "రేపు કરવામાં అని"):
+        await bridge.handle(audio())
+        await bridge.handle(content(output_transcription=types.Transcription(text=mixed), turn_complete=True))
+        bridge.channel.output.assert_not_awaited()
+        assert recap in bridge.live.send_client_content.await_args.kwargs["turns"].parts[0].text
+    # Even a mistaken model-side *different* mutating tool on the repair turn cannot execute.
+    await bridge.handle(invoke("create_ticket", ident="invented", appliance="AC", issue="Example"))
+    await settle(bridge)
+    bridge.service.invoke.assert_not_awaited()
+    await bridge.handle(audio())
+    await bridge.handle(content(output_transcription=types.Transcription(text=recap), turn_complete=True))
+    await bridge.handle(audio())
+    await bridge.handle(content(output_transcription=types.Transcription(text=recap), turn_complete=True))
+    await settle(bridge)
+    bridge.channel.output.assert_awaited_once_with(PCM)
+    bridge.service.book_requested_visit.assert_awaited_once()
+    bridge.service.agent_text.assert_awaited_once_with("session", recap)
+    log = capsys.readouterr().out
+    assert '"foreignScripts": ["LATIN"]' in log and '"foreignScripts": ["GUJARATI"]' in log
+    assert "tomorrow" not in log and "કરવામાં" not in log and "calendar-private" not in log

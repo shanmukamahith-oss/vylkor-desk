@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import json
 import os
+import random
 from collections import Counter
 from collections.abc import AsyncGenerator, Callable, Iterator
 from contextlib import contextmanager
@@ -327,7 +329,9 @@ class FirestoreStore:
         return self.value(await asyncio.to_thread(self.sessions.document(sid).get))
 
     async def update(self, sid: str, change: Change) -> Doc:
+        from google.api_core.exceptions import Aborted
         from google.cloud import firestore
+        from google.cloud.firestore_v1.base_transaction import MAX_ATTEMPTS
         ref = self.sessions.document(sid)
 
         def commit(transaction: Any) -> Doc:
@@ -347,7 +351,20 @@ class FirestoreStore:
                                     {k: firestore.Increment(v) for k, v in delta.items()}, merge=True)
             return updated
 
-        return cast(Doc, await asyncio.to_thread(firestore.transactional(commit), self.client.transaction()))
+        async def run_transaction() -> Doc:
+            return cast(Doc, await asyncio.to_thread(firestore.transactional(commit), self.client.transaction()))
+
+        try:
+            return await run_transaction()
+        except ValueError as exc:
+            # The pinned SDK raises this pair only after the server rejected all five
+            # commit attempts. A deadline, validation error, or unknown outcome must propagate.
+            if not isinstance(exc.__cause__, Aborted) or str(exc) != f"Failed to commit transaction in {MAX_ATTEMPTS} attempts.":
+                raise
+        print(json.dumps({"event":"firestore_session_contention_retry", "sdkAttempts":MAX_ATTEMPTS}), flush=True)
+        await asyncio.sleep(random.uniform(0.12, 0.45))
+        # A fresh transaction re-reads the current session and repeats only Firestore changes.
+        return await run_transaction()
 
     async def totals(self, mode: str) -> dict[str, int]:
         def read() -> dict[str, int]:

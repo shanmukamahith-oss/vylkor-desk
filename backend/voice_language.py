@@ -71,6 +71,22 @@ def wants_floor(text: str) -> bool:
     return bool(value and UNFINISHED.fullmatch(value))
 
 
+def foreign_scripts(text: str, lang: str) -> list[str]:
+    """Diagnostic script classes only. A single unexpected letter can identify an account or reference."""
+    if lang not in STRICT_NAMES:
+        return []
+    classes = set()
+    for ch in IDENTIFIERS.sub("", text):
+        if (ch.isalpha() or unicodedata.category(ch).startswith("M")) and not re.fullmatch(SCRIPT[lang], ch):
+            if ch.isascii():
+                classes.add("LATIN")
+            else:
+                family = unicodedata.name(ch, "OTHER").split()[0]
+                classes.add(family if family in {"LATIN", "GREEK", "CYRILLIC", "ARABIC", "MALAYALAM", "GUJARATI",
+                            "DEVANAGARI", "TELUGU", "TAMIL", "KANNADA", "BENGALI", "GURMUKHI", "ORIYA"} else "OTHER")
+    return sorted(classes)
+
+
 def script_issue(text: str, lang: str) -> str:
     if FOREIGN_JARGON.search(text):
         return "internal_phrase"

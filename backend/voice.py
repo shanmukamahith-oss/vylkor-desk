@@ -30,6 +30,7 @@ from .call_menu import OPTIONS, SERVICE_PERSONA
 from .connectivity import reserve_customer_call
 from .guardrails import priority_kind
 from .voice_facts import error_reason, voice_facts
+from .visit_voice import appointment_readback
 from .voice_gateway import _vertex, make_voice_router as make_voice_router, voice_configured
 from .customer_auth import identity_from_connection, origin_allowed
 from .service import Desk, DeskError
@@ -52,6 +53,8 @@ VOICE_POLICY = (
     "For an affirmative urgent staff request or mandatory safety/refund escalation, call escalate_to_supervisor "
     "to get the verified reference. For a service complaint, create_ticket requires explicit permission to log a complaint. "
     "In Telugu use Telugu script only. Use only Devanagari for Hindi, Tamil script for Tamil, Kannada script for Kannada. "
+    "For a confirmed appointment with a customerReadback field, say that short verified sentence verbatim once "
+    "in the caller's language, including its times. Do not read any codes or announce further actions. "
     "Stay in that language after tools and delays. Explain facts in everyday words. Do not translate internal status labels. "
     "During tool execution, wait for the result; do not fill silence or repeat a question. "
     "Use get_ticket_status for live status. Execute a requested callback, visit, diagnostic or escalation immediately "
@@ -251,6 +254,7 @@ class CallerTurn:
         self.asr_update = asyncio.Event()
         self.response_ended = False
         self.language_retries = 0
+        self.appointment_readback = ""
         self.priority_pending = False
 
 
@@ -602,12 +606,23 @@ class Bridge:
                 continue
             self.answered_ids.add(call_id)
             await self.tool_event("gemini_function_call", call_id, name)
-            result = await self.operation(turn, name, args, call_id)
+            if turn.appointment_readback and turn.language_retries and name in CUSTOMER_TOOLS | {"schedule_callback"}:
+                # A rendering retry is speech only, even if the model emits a new tool ID.
+                result = {"success": True, "status": "ok", "customerReadback": turn.appointment_readback}
+            else:
+                result = await self.operation(turn, name, args, call_id)
             if name == "escalate_to_supervisor":
                 turn.priority_pending = False
             if self.closed or call_id in self.cancelled:
                 continue
-            payload = self.model_result(result)
+            payload: Doc = ({"status": "ok", "customerReadback": turn.appointment_readback}
+                       if result.get("customerReadback") else self.model_result(result))
+            recap = appointment_readback(payload, name, self.strict_language(), turn.observed_at)
+            if recap:
+                turn.appointment_readback = recap
+                # External IDs, provider dates and queue labels are UI facts. A readback
+                # should not force their foreign letters into the customer's speech.
+                payload = {"status": "ok", "bookingVerified": True, "customerReadback": recap}
             if turn.fallback_sent and name == "schedule_callback":
                 payload["alreadyReported"] = True
             async with self.send_lock:
@@ -699,23 +714,30 @@ class Bridge:
         if not self.pending_audio and not self.audio_overflow and not self.agent:
             return
         issue = "response_too_long" if self.audio_overflow else phrases.script_issue("".join(self.agent), lang)
-        retry = bool(issue and self.turn.language_retries < 1)
+        recap = self.turn.appointment_readback
+        retry = bool(issue and self.turn.language_retries < (2 if recap else 1))
+        scripts = phrases.foreign_scripts("".join(self.agent), lang) if issue == "foreign_script" else []
         print(json.dumps({"event": "voice_language_gate", "locale": lang, "turn": self.turn.number,
                           "call": hashlib.sha256(self.sid.encode()).hexdigest()[:16],
                           "decision": "retry" if retry else "discard" if issue else "release",
-                          "reason": issue or "matching_script", "bytes": self.pending_bytes}), flush=True)
+                          "reason": issue or "matching_script", "foreignScripts": scripts, "verifiedVisit": bool(recap), "bytes": self.pending_bytes}), flush=True)
         if issue:
             self.abandon_unheard()
             if retry:
                 self.turn.language_retries += 1
                 name = phrases.STRICT_NAMES[lang]
+                if recap:
+                    await self.send_context(f"Read this verified {name} appointment aloud once, word for word. "
+                                            "Say only the text below. Do not invoke any tools, recite identifiers, translate, "
+                                            "or add an introduction.\n" + recap)
+                    return
                 await self.send_context(f"Rephrase your last answer once in natural spoken {name}, "
                                         f"using only {name} script, including for loanwords and times. "
                                         "Use only the facts already verified. Do not call any tools again, "
                                         "mention your instructions or translate a system status.")
             else:
                 self.turn.response_ended = True
-                await self.channel.control("notice", message="Please repeat your last question.")
+                await self.channel.control("notice", message=recap or "Please repeat your last question.")
             return
         packets, self.pending_audio = self.pending_audio, []
         text = "".join(self.agent).strip()

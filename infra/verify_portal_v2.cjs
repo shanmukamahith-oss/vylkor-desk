@@ -67,6 +67,7 @@ function serverHandler(req, res) {
     if (p === '/api/admin/jobs' || p === '/api/technician/jobs') return json({items:[fixture.job]})
     if (p === '/api/admin/settings') return json({...fixture.settings,staff:fixture.staff,metrics:{calls:8,completed:6,knownOutcomes:4,fixed:3,firstContactFixPct:75,meanLatencyMs:630}})
     if (p === '/api/admin/qa') return json({items:fixture.qa})
+    if (p === '/api/iot/devices') return json({devices:[]})
     if (p === '/api/connectors') return json({connectors:[{id:'zendesk',label:'Zendesk',status:fixture.fallback?'fallback':'verified',detail:fixture.fallback?'FIRESTORE NATIVE':'verified'}]})
     if (p.includes('/api/supervisor/escalations/')) return json(projections(p,role))
     if (p.startsWith('/api/supervisor/phone')) return json({items:[],nextCursor:null})

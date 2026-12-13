@@ -100,6 +100,8 @@ def capabilities(data: Enrollment) -> list[str]:
         if data.appliance == "air cooler and fans":
             allowed.add("IR_SET_FAN_SPEED")
     chosen = set(data.capabilities) if data.capabilities is not None else BASE_CAPABILITIES
+    if chosen - BASE_CAPABILITIES and not data.probe and not data.model:
+        raise HTTPException(422, "Supply the exact model before commissioning appliance controls.")
     if chosen - allowed:
         raise HTTPException(422, "This command is unsupported for the selected appliance, brand or bridge.")
     return sorted(chosen | {"RUN_DIAGNOSTICS"})
@@ -246,11 +248,13 @@ def command_block(row: Doc, kind: str) -> str:
     if kind == "RUN_DIAGNOSTICS":
         return ""
     reading = row["readings"]
-    if row.get("safetyLock") or classify(row, reading)["severity"] == "CRITICAL_SAFETY":
+    live_severity = classify(row, reading)["severity"]
+    recorded_severity = (row.get("activeAlert") or {}).get("severity")
+    if row.get("safetyLock") or "CRITICAL_SAFETY" in (live_severity, recorded_severity):
         return "A safety interlock is active. Request on-site service."
     if kind == "SOFT_RESET":
         return ""   # Restarts the collector firmware only.
-    if (row.get("activeAlert") or {}).get("severity") in {"HIGH_FAULT", "CRITICAL_SAFETY"} or reading.get("fault_codes"):
+    if "HIGH_FAULT" in (live_severity, recorded_severity) or reading.get("fault_codes"):
         return "Investigate the active fault before appliance control."
     if source(row) == "hardware" and not (reading.get("local_interlock_ok") is True
             and reading.get("fault_codes") == [] and 180 <= reading.get("voltage_v", -1) <= 260):
@@ -293,6 +297,7 @@ async def queue_command(store: Store, uid: str, did: str, kind: str, parameters:
             raise HTTPException(409, "Another command is awaiting acknowledgement.")
         ts = millis()
         commands[cid] = dict(id=cid, deviceId=did, type=kind, parameters=params, status="QUEUED", source=source(row),
+                             appliance=row["appliance"], brand=row["brand"], model=row["model"], bridgeMode=row["bridgeMode"],
                              createdAt=now(), createdMs=ts, deadlineMs=ts + COMMAND_TTL_MS, _keyEpoch=row["_keyEpoch"])
         trim_commands(row, cid)
     device = await mutate_device(store, did, enqueue, command_id=cid)

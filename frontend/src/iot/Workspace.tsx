@@ -47,7 +47,7 @@ export function Workspace() {
     </section>
     {feed.error && <p className="iot-error" role="alert">{feed.error} <button className="iot-inline" onClick={refresh}>Retry</button></p>}
     {feed.data && <Twin key={feed.data.device.id} detail={feed.data} refresh={refreshFeed} registryChanged={refreshDevices} keyDelivery={setKey}/>}
-    <Probe key={current?.id || "empty"} device={feed.data?.device} refresh={refresh} pair={() => setPair("probe")}/></>}
+    <Probe key={"probe-" + (current?.id || "empty")} device={feed.data?.device} refresh={refresh} pair={() => setPair("probe")}/></>}
     {pair && <Pairing initialProbe={pair === "probe"} complete={paired} close={() => setPair(null)}/>}
     {key && <KeyDelivery result={key} close={() => setKey(null)}/>}</div>;
 }

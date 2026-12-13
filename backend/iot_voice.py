@@ -14,7 +14,12 @@ from .storage import Doc, Store
 from .text_intent import appliance_in
 
 # Reject questions about what would happen, negatives and attempts to quote someone else.
-DENIED = re.compile(r"\b(?:not|never|don.t|dont|without|no|stop|avoid|cancel|why|how|should|might|maybe|if|instead|said|told|example|either|or|later|after|tomorrow)\b|नहीं|मत\s|नको|வேண்டாம்|வேணாம்|వద్దు|కాదు", re.I)
+DENIED = re.compile(r"\b(?:not|never|don.t|dont|without|no|stop|avoid|cancel|why|how|should|might|maybe|if|instead|said|told|example|either|or)\b|नहीं|मत\s|नको|வேண்டாம்|வேணாம்|వద్దు|కాదు", re.I)
+DEFERRED = re.compile(r"\b(?:later|after|tomorrow|when|unless|tonight|at \d|in \d+ (?:seconds?|minutes?|hours?|days?))\b|बाद|कल|जब|பிறகு|பின்னர்|நாளை|తర్వాత|రేపు|వచ్చాక", re.I)
+REPORT = re.compile(r"^(?:and |then |and then )?(?:after (?:acknowledg(?:e)?ment|completion|confirmed execution|it (?:finishes|completes))[, ]+)?"
+                    r"(?:please )?(?:tell me|report|read back|confirm|give me|let me know) "
+                    r"(?:(?:the|its|measured|reset|observed|command|device|latest|actual|execution|elapsed|new|and) )*"
+                    r"(?:latency|duration|time|result|outcome|readings|status)(?: in milliseconds)?$", re.I)
 PATTERNS = {
     "SOFT_RESET": r"\b(?:soft[ -])?(?:reset|restart|reboot)\b|रीसेट|रीस्टार्ट|ரீசெட்|மீட்டமை|ரீஸ்டார்ட்|రీసెట్|రీస్టార్ట్",
     "POWER_CYCLE": r"\bpower[ -]cycl(?:e|ing)\b|पावर साइ[कक्]ल|பவர் சைக்கிள்|పవర్ సైకిల్",
@@ -91,8 +96,17 @@ def explicit_command(doc: Doc, kind: str, params: Doc) -> bool:
     utterance = str(latest.get("text", "")).strip().replace("’", "'")
     if not utterance or DENIED.search(utterance):
         return False
-    if ACT.search(utterance) and _matches_command(utterance, kind, params):
-        return True
+    if ACT.search(utterance):
+        # A caller can request an immediate action followed by a status report.
+        # A timing condition in the action clause itself must never become immediate consent.
+        clauses = [clause.strip(" ,") for clause in re.split(r"[.!?।;]+", utterance) if clause.strip(" ,")]
+        if not clauses:
+            return False
+        clause, *following = clauses
+        if any(not REPORT.fullmatch(extra) and not re.fullmatch(r"(?:please|now|thank you|thanks)", extra, re.I) for extra in following):
+            return False
+        if not DEFERRED.search(clause) and _matches_command(clause, kind, params):
+            return True
     if not AFFIRM.fullmatch(utterance):
         return False
     # "Yes" applies only to the immediately preceding single, exact spoken offer.

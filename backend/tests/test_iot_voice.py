@@ -65,6 +65,13 @@ async def test_web_preload_is_owned_and_multi_device_selection_uses_actual_utter
 @pytest.mark.parametrize(("spoken","kind","params","expected"),[
     ("Please soft reset my Living Room AC", "SOFT_RESET", {}, True),
     ("If the AC fails, reset it tomorrow", "SOFT_RESET", {}, False),
+    ("Please soft reset my AC telemetry collector now. After acknowledgement tell me the measured latency.", "SOFT_RESET", {}, True),
+    ("Please soft reset my AC telemetry collector after the technician arrives", "SOFT_RESET", {}, False),
+    ("Reset the AC. Tomorrow morning.", "SOFT_RESET", {}, False),
+    ("Reset the AC. After I get home.", "SOFT_RESET", {}, False),
+    ("मेरा एसी रीसेट कर दो। कल सुबह।", "SOFT_RESET", {}, False),
+    ("என் ஏசியை நாளை ரீசெட் செய்யுங்கள்", "SOFT_RESET", {}, False),
+    ("నా ఏసీ రేపు రీసెట్ చేయండి", "SOFT_RESET", {}, False),
     ("Do not reset the collector", "SOFT_RESET", {}, False),
     ("मेरा एसी रीसेट कर दो", "SOFT_RESET", {}, True),
     ("என் ஏசியை ரீசெட் செய்யுங்கள்", "SOFT_RESET", {}, True),

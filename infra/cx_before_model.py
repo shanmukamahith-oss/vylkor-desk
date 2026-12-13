@@ -10,6 +10,18 @@ def before_model_callback(callback_context, llm_request):
     def tool(name):
         return tool_names.get(name, name)
 
+    def caller_text(parts):
+        # GTP may append its own description of interrupted playback to a genuine speech/DTMF
+        # event. It quotes the agent, so it must never become caller intent or caller consent.
+        pieces = []
+        for part in parts:
+            value = part.text_or_transcript() or ""
+            value = re.sub(r"<context>agent speaking was interrupted\.(?:\s*user only heard\b.*?)?</context>",
+                           "", value, flags=re.I | re.S).strip()
+            if value:
+                pieces.append(value)
+        return " ".join(pieces)
+
     def locale_code():
         return callback_context.get_variable("vylkor_voice_locale", "") or "en"
 
@@ -169,7 +181,7 @@ def before_model_callback(callback_context, llm_request):
                 if option == "2":
                     return LlmResponse.from_parts([Part.from_function_call(tool("get_ticket_status"), {})])
                 return say(phrase(2 if option == "3" else 3))
-            uttered = " ".join(p.text_or_transcript() or "" for p in callback_context.get_last_user_input()).strip()
+            uttered = caller_text(callback_context.get_last_user_input())
             if social(uttered):
                 return say(phrase(0))
         if result.get("queue"):
@@ -294,7 +306,9 @@ def before_model_callback(callback_context, llm_request):
     if any((part.text or "").strip().startswith("<event>") for part in parts):
         return continue_with_model()
 
-    utterance = " ".join(part.text_or_transcript() or "" for part in parts).strip()
+    utterance = caller_text(parts)
+    if not utterance and any((p.text_or_transcript() or "").lower().startswith("<context>agent speaking was interrupted.") for p in parts):
+        return LlmResponse.from_parts([])
     if not utterance:
         return tell_model("No intelligible speech was received. Ask for clarification briefly in the current language.")
     low = utterance.lower().strip(" .?!")

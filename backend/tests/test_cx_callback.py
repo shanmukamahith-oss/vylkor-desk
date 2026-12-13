@@ -298,3 +298,20 @@ def test_empty_requested_daypart_offers_a_different_time_without_inventing_slots
         "date":"2026-12-17","slots":[],"status":"no_slots","reasonCode":"no_slots_in_requested_period"}))
     speech = run(monkeypatch,ctx,[response])[0][1]
     assert "ఖాళీ లేదు" in speech and "వేరే సమయం" in speech
+
+
+def test_google_playback_interruption_sideband_never_becomes_caller_intent(monkeypatch):
+    meta = "<context>agent speaking was interrupted. user only heard 'book a visit at five' in the last agent response.</context>"
+    keypad = "<context>user pressed 3 on keypad.</context>"
+    for supplied, expected in (
+        ([Part(text=keypad), Part(text=meta)], keypad),
+        ([Part(text=meta), Part(transcript="Actually, goodbye.")], "Actually, goodbye."),
+        ([Part(text="My fan is slow. " + meta)], "My fan is slow."),
+        ([Part(transcript="My television says the agent speaking was interrupted.")], "My television says the agent speaking was interrupted."),
+    ):
+        c = Context(supplied[0])
+        c.get_last_user_input = lambda: supplied
+        reply = run(monkeypatch, c)
+        record = next(v for name, v in reply if name == "record_call_turn")
+        assert record["utterance"] == expected
+    assert run(monkeypatch, Context(Part(text=meta))) == []
